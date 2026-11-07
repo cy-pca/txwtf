@@ -19,7 +19,7 @@ import unittest
 
 from sqlmodel import select
 
-from tests.utils import reset_test_database
+from tests.utils import ensure_users, reset_test_database
 from txwtf.core import oidc_flow
 from txwtf.core.db import get_engine, get_session
 from txwtf.core.model import OIDCRefreshToken, OIDCToken
@@ -35,6 +35,9 @@ class TestSecretRotationRevokes(unittest.IsolatedAsyncioTestCase):
             use_null_pool=True,
         )
         self.addAsyncCleanup(self._engine.dispose)
+        # The users the tests issue tokens for (oidc_token.user_id is a
+        # foreign key that PostgreSQL and MySQL enforce).
+        await ensure_users(self._engine, 1, 2, 3)
 
     async def _client(self, name="rp", confidential=True):
         async with get_session(self._engine) as session:

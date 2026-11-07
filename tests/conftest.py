@@ -185,7 +185,10 @@ def pytest_sessionstart(session):
     if db_url in _WORKER_DB_BASES:
         _create_worker_database(db_url, _WORKER_DB_BASES[db_url])
 
-    if "postgresql" in db_url:
+    from txwtf.core.db import db_backend
+
+    backend = db_backend(db_url)
+    if backend == "postgresql":
         from txwtf.core.db import get_engine, reset_db, ensure_system_user, init_db
 
         async def _reset():
@@ -198,7 +201,7 @@ def pytest_sessionstart(session):
         # Run the async function synchronously
         asyncio.run(_reset())
 
-    elif "sqlite" in db_url and "memory" not in db_url:
+    elif backend == "sqlite" and "memory" not in db_url:
         # For file-based SQLite, remove old database files to start fresh
         # Extract the file path from the URL (e.g., sqlite+aiosqlite:///./test.db)
         if ":///" in db_url:

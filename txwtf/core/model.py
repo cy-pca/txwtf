@@ -1243,7 +1243,12 @@ class EmailVerification(SystemObject, table=True):
     attempts: int = Field(default=0)
     max_attempts: int = Field(default=5)
     verified: bool = Field(default=False)
-    verified_at: Optional[datetime] = Field(default=None)
+    # timezone=True as migration h7i8j9k0l2 creates it. Without it,
+    # create_all made a naive column that PostgreSQL refused aware
+    # datetimes for (login 2FA, password reset).
+    verified_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     ip_address: Optional[str] = Field(sa_type=String(64), default=None)
 
 
