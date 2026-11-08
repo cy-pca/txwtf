@@ -35,9 +35,10 @@ class TestSecretRotationRevokes(unittest.IsolatedAsyncioTestCase):
             use_null_pool=True,
         )
         self.addAsyncCleanup(self._engine.dispose)
-        # The users the tests issue tokens for (oidc_token.user_id is a
-        # foreign key that PostgreSQL and MySQL enforce).
-        await ensure_users(self._engine, 1, 2, 3)
+        # The users the tests issue tokens for: 1-3 get access tokens, 7 a
+        # refresh token. oidc_token.user_id and oidc_refresh_token.user_id
+        # are foreign keys that PostgreSQL and MySQL enforce.
+        await ensure_users(self._engine, 1, 2, 3, 7)
 
     async def _client(self, name="rp", confidential=True):
         async with get_session(self._engine) as session:
