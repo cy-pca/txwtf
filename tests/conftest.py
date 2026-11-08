@@ -185,9 +185,15 @@ def pytest_sessionstart(session):
     if db_url in _WORKER_DB_BASES:
         _create_worker_database(db_url, _WORKER_DB_BASES[db_url])
 
-    from txwtf.core.db import db_backend
+    # The URL's scheme names the backend, as txwtf.core.db.db_backend reads
+    # it. Read it with SQLAlchemy directly rather than through that helper:
+    # this hook runs before pytest-cov's own pytest_sessionstart, which is
+    # where it starts measuring in an xdist worker, so importing any txwtf
+    # module here hides the whole package's import-time lines from coverage
+    # (model.py measured 1% and the unit lane missed its fail_under).
+    from sqlalchemy.engine import make_url
 
-    backend = db_backend(db_url)
+    backend = make_url(db_url).get_backend_name()
     if backend == "postgresql":
         from txwtf.core.db import get_engine, reset_db, ensure_system_user, init_db
 
