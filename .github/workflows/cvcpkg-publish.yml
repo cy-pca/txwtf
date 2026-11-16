@@ -9,9 +9,11 @@ name: cvcpkg publish
 #   - workflow_dispatch: build and pack only (bundles kept as an artifact);
 #     with `publish` ticked and run from a v* tag, publish as well.
 #
-# Owner-side prerequisites: the `atxcf` organization on cvcpkg.org, a
-# publisher token for it in the repository secret CVCPKG_PUBLISHER_TOKEN, and
-# the `cvcpkg-publish` label on the catx-03 runners.
+# Owner-side prerequisites: the `atxcf` organization on cvcpkg.org, and a
+# publisher token for it in the secret CVCPKG_PUBLISHER_TOKEN of this
+# repository's `cvcpkg-publish` environment. That environment admits only v*
+# tags, so no pull request or branch can read the token. The job runs on a
+# GitHub-hosted runner.
 #
 # The recipes are never pushed to the server: `cvcpkg recipe push` of a
 # vendored-source recipe uploads the whole source tree of this private
@@ -45,16 +47,17 @@ jobs:
   publish:
     name: Build, pack and publish
     timeout-minutes: 120
-    runs-on: [self-hosted, Linux, X64, cvcpkg-publish]
+    runs-on: ubuntu-24.04
+    # Holds CVCPKG_PUBLISHER_TOKEN; deployment is limited to v* tags.
+    environment: cvcpkg-publish
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # Keep pip/cvcpkg scratch, the build prefixes included, on the ramdisk:
-      # not /tmp, $HOME or RUNNER_TEMP, which are on the host's root
-      # filesystem.
+      # Keep pip/cvcpkg scratch, the build prefixes included, in one per-job
+      # directory (the ramdisk where there is one, else RUNNER_TEMP).
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
