@@ -487,9 +487,14 @@ class TestTwoDomainFederation(_MultiDomainTest):
         # beta runs a live federated search; it fans out to alpha's real S2S
         # endpoint. Only the public object comes back, trust-stamped from
         # beta's own view of alpha.
+        #
+        # Both instances share this process's event loop, so a loaded CI
+        # runner can stall alpha's answer past a tight budget (5s once
+        # gave peers_responded == 0). The fan-out returns as soon as alpha
+        # answers, so a generous budget costs nothing on a healthy run.
         async with get_session(self.domains["beta.example"].engine) as s:
             out = await fed_search.federated_search(
-                s, "zcash", fetch=self._search_fetch, timeout=5.0
+                s, "zcash", fetch=self._search_fetch, timeout=60.0
             )
         self.assertEqual(out["peers_queried"], 1)
         self.assertEqual(out["peers_responded"], 1)

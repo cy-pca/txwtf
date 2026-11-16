@@ -4,7 +4,10 @@
 # - PR push: Unit tests + Integration tests (PostgreSQL/Redis/Bitcoin/Mail)
 # - Master merge: Full test matrix including SQLite, MySQL, and SeaweedFS S3 storage
 #
-# Uses self-hosted runners for the atx-crypto-club organization.
+# Every job runs on GitHub-hosted runners. This repository is public, and a
+# pull request from a fork runs its own copy of these workflows, so no
+# self-hosted runner may be attached to it. The Lint job fails if any workflow
+# asks for one.
 
 name: CI Pipeline
 
@@ -15,8 +18,8 @@ on:
     branches: ["master"]
 
 # Only keep the newest run per PR/branch alive. Pushing a new commit cancels
-# any still-queued or in-progress run for the same ref so the single-slot
-# self-hosted runner pool is never backlogged draining superseded commits.
+# any still-queued or in-progress run for the same ref, so runners are never
+# spent draining superseded commits.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -38,7 +41,7 @@ jobs:
   lint:
     name: Lint (black)
     timeout-minutes: 20
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     steps:
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -50,6 +53,16 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: No self-hosted runners
+        run: |
+          # A fork's pull request can point any job at any runner label this
+          # repository can reach, so the public repository uses GitHub-hosted
+          # runners only. Prod deploys live in a private operations repository.
+          if grep -rnE '^[^#]*runs-on:.*self-hosted' .github/workflows/; then
+            echo "::error::a workflow asks for a self-hosted runner; use a GitHub-hosted one"
+            exit 1
+          fi
 
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
@@ -116,7 +129,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     timeout-minutes: 300
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     steps:
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -282,7 +295,7 @@ jobs:
   build-image:
     name: Build test image
     timeout-minutes: 90
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     # integration-postgres / integration-seaweedfs-s3 / frontend-tests all run the
     # IDENTICAL Dockerfile.test-suite image. They used to EACH `docker compose
     # build` it against the one shared Docker daemon on a self-hosted host; two
@@ -428,7 +441,7 @@ jobs:
     # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
     # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
     timeout-minutes: 300
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     needs: [unit-tests, build-image]
     # Long-running integration suite; runs on merges to master, matching the
     # other DB / storage integration jobs below. Skipped on PRs to keep
@@ -605,7 +618,7 @@ jobs:
     # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
     # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
     timeout-minutes: 300
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     needs: unit-tests
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
     env:
@@ -701,7 +714,7 @@ jobs:
     # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
     # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
     timeout-minutes: 300
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     needs: unit-tests
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
     env:
@@ -840,7 +853,7 @@ jobs:
     # 300, like the other DB lanes: the second step runs the whole suite on
     # PostgreSQL again, with S3 storage.
     timeout-minutes: 300
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     needs: [unit-tests, build-image]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
     env:
@@ -1023,7 +1036,7 @@ jobs:
     # takes the job. That trades wall-clock for determinism: the runner that
     # produces the good result already takes ~62 minutes.
     timeout-minutes: 110
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     # Needs build-image (the fast, image-only job) but deliberately NOT
     # unit-tests, unlike the integration lanes. Those gate on the backend suite
     # so a broken backend does not burn container builds. These test the SPA and
@@ -1225,7 +1238,7 @@ jobs:
   ci-summary:
     name: CI Summary
     timeout-minutes: 10
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     # `lint` is included deliberately: it was previously omitted, which made a
     # red lint structurally invisible to this job.
     needs:
@@ -1344,7 +1357,7 @@ jobs:
     needs: [integration-postgres, integration-seaweedfs-s3, frontend-tests]
     if: always()
     timeout-minutes: 10
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     permissions:
       actions: write
     steps:
