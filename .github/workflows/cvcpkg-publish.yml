@@ -1,23 +1,23 @@
 name: cvcpkg publish
 
 # Builds txwtf-client-cp311/-cp312/-cp313 and txwtf-cp312 from this checkout
-# (recipes/) and publishes them to cvcpkg.org under the private organization
-# `atxcf`.
+# (recipes/) and publishes them to cvcpkg.org under the public organization
+# `cy-pca`.
 #
 #   - push of a v* tag: build, pack and publish. The tag must equal the
 #     version in pyproject.toml and in every recipes/*/recipe.yaml.
 #   - workflow_dispatch: build and pack only (bundles kept as an artifact);
 #     with `publish` ticked and run from a v* tag, publish as well.
 #
-# Owner-side prerequisites: the `atxcf` organization on cvcpkg.org, and a
+# Owner-side prerequisites: the `cy-pca` organization on cvcpkg.org, and a
 # publisher token for it in the secret CVCPKG_PUBLISHER_TOKEN of this
 # repository's `cvcpkg-publish` environment. That environment admits only v*
 # tags, so no pull request or branch can read the token. The job runs on a
 # GitHub-hosted runner.
 #
 # The recipes are never pushed to the server: `cvcpkg recipe push` of a
-# vendored-source recipe uploads the whole source tree of this private
-# repository. Consumers resolve them from a checkout of recipes/.
+# vendored-source recipe uploads the whole source tree. Consumers that build
+# from source resolve them from a checkout of recipes/.
 
 on:
   push:
@@ -40,7 +40,7 @@ env:
   # cy-pca/cvcpkg master, 2026-10-12 (keep in step with cvcpkg-validate.yml).
   CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
   CVCPKG_SERVER: https://cvcpkg.org
-  CVCPKG_ORG: atxcf
+  CVCPKG_ORG: cy-pca
   CVC_JOBS: "4"
 
 jobs:
@@ -102,8 +102,9 @@ jobs:
 
       - name: Build and pack
         env:
-          # Read access to the private org: --bump looks up the highest
-          # published +cvc.N, and txwtf-cp312 resolves txwtf-client-cp312.
+          # Optional here (cy-pca reads anonymously): --bump looks up the
+          # highest published +cvc.N, and txwtf-cp312 resolves
+          # txwtf-client-cp312.
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_PUBLISHER_TOKEN }}
         run: |
           set -euo pipefail

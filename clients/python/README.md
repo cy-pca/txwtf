@@ -1,6 +1,6 @@
 # txwtf-client
 
-Async Python client for the [txwtf](https://github.com/atx-crypto-club/txwtf) API.
+Async Python client for the [txwtf](https://github.com/cy-pca/txwtf) API.
 It needs only [httpx](https://www.python-httpx.org/); the `ws` extra adds
 `websockets` for live event streams (`client.ws`).
 

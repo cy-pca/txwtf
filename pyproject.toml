@@ -83,8 +83,8 @@ postgres = ["asyncpg>=0.29.0", "psycopg2>=2.9.9"]
 txwtf = "txwtf.__main__:root"
 
 [project.urls]
-Homepage = "https://github.com/atx-crypto-club/txwtf"
-Repository = "https://github.com/atx-crypto-club/txwtf"
+Homepage = "https://github.com/cy-pca/txwtf"
+Repository = "https://github.com/cy-pca/txwtf"
 
 [tool.poetry]
 # [project] metadata needs Poetry 2; Poetry 1.x cannot read this file.

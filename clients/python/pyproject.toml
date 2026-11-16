@@ -15,8 +15,8 @@ dependencies = ["httpx>=0.28.1"]
 ws = ["websockets>=13.1"]
 
 [project.urls]
-Homepage = "https://github.com/atx-crypto-club/txwtf"
-Repository = "https://github.com/atx-crypto-club/txwtf"
+Homepage = "https://github.com/cy-pca/txwtf"
+Repository = "https://github.com/cy-pca/txwtf"
 
 [tool.poetry]
 packages = [{ include = "txwtf_client" }]

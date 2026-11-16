@@ -4,7 +4,7 @@
 # Streamed over ssh by the deploy workflow (`ssh host 'bash -s -- <version>
 # <label>' < deploy/systemd/deploy.sh`), so the host keeps no source checkout:
 # the backend, its interpreter and every dependency come from the cvcpkg bundle.
-#   1. Installs atxcf/txwtf-cp312==<version> into a fresh prefix under
+#   1. Installs cy-pca/txwtf-cp312==<version> into a fresh prefix under
 #      $PREFIX_ROOT/releases/.
 #   2. Imports txwtf with the bundle's interpreter, so a missing native
 #      dependency fails before anything changes.
@@ -30,7 +30,7 @@ PREFIX_ROOT="${TXWTF_PREFIX_ROOT:-/opt/txwtf}"
 RELEASES="$PREFIX_ROOT/releases"
 CURRENT="$PREFIX_ROOT/current"
 KEEP_RELEASES=3
-COMPONENT="atxcf/txwtf-cp312"
+COMPONENT="cy-pca/txwtf-cp312"
 CVCPKG="${CVCPKG:-$HOME/.local/bin/cvcpkg}"
 TOKEN_FILE="${TXWTF_TOKEN_FILE:-$HOME/.config/txwtf/cvcpkg-token}"
 UNIT_DST="/etc/systemd/system/txwtf-backend.service"
@@ -44,7 +44,6 @@ log "=== Deploy started: $COMPONENT $VERSION ($LABEL) ==="
 [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "invalid version: $VERSION"
 [[ "$LABEL" =~ ^[0-9A-Za-z._-]{1,40}$ ]] || die "invalid label: $LABEL"
 [[ -x "$CVCPKG" ]] || die "cvcpkg CLI not found at $CVCPKG"
-[[ -r "$TOKEN_FILE" ]] || die "atxcf org reader token not found at $TOKEN_FILE"
 [[ -r "$STATE_DIR/txwtf.env" ]] || die "$STATE_DIR/txwtf.env missing"
 PORT="$(sed -n 's/^TXWTF_BACKEND_PORT=//p' "$STATE_DIR/txwtf.env" | tail -n 1)"
 PORT="${PORT:-8086}"
@@ -59,8 +58,12 @@ log "Previous release: ${PREV_TARGET:-none}"
 # --- 1. Install ---
 NEW="$RELEASES/$VERSION-${LABEL:0:12}-$(date +%Y%m%d%H%M%S)"
 log "Installing $COMPONENT==$VERSION into $NEW"
-if ! CVCPKG_TOKEN="$(cat "$TOKEN_FILE")" "$CVCPKG" install "$COMPONENT==$VERSION" \
-        --org atxcf --prefix "$NEW" 2>&1 | tail -15 | tee -a "$DEPLOY_LOG"; then
+# cy-pca reads anonymously; a token file, if present, is still passed (for a
+# server that asks for one).
+token=""
+[[ -r "$TOKEN_FILE" ]] && token="$(cat "$TOKEN_FILE")"
+if ! CVCPKG_TOKEN="$token" "$CVCPKG" install "$COMPONENT==$VERSION" \
+        --org cy-pca --prefix "$NEW" 2>&1 | tail -15 | tee -a "$DEPLOY_LOG"; then
     rm -rf "$NEW"
     die "cvcpkg install failed; nothing changed"
 fi

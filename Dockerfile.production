@@ -44,7 +44,7 @@ FROM python:3.12-slim
 ARG TXWTF_RELEASE=unknown
 ENV TXWTF_RELEASE=${TXWTF_RELEASE}
 LABEL org.opencontainers.image.title="txwtf-backend" \
-      org.opencontainers.image.source="https://github.com/atx-crypto-club/txwtf" \
+      org.opencontainers.image.source="https://github.com/cy-pca/txwtf" \
       org.opencontainers.image.version="${TXWTF_RELEASE}"
 
 WORKDIR /app
