@@ -23,7 +23,7 @@ cvcpkg affects you in three places:
 | | |
 |---|---|
 | Packages | `txwtf-cp312` (server, `txwtf` CLI, migrations, deploy scripts); `txwtf-client-cp311`, `-cp312` and `-cp313` (the API client) |
-| Registry | [cvcpkg.org](https://cvcpkg.org), private organization `atxcf` (installing needs a token) |
+| Registry | [cvcpkg.org](https://cvcpkg.org), public organization `cy-pca` (installing needs no token) |
 | Recipes | [`recipes/`](../recipes) in this repository. They build from this checkout and are never pushed to the server. |
 | Version scheme | `<version>+cvc.<N>`, for example `0.4.0+cvc.1` |
 | Platforms | linux-x86_64 only. macOS should resolve but is untested; Windows is not supported. |
@@ -37,11 +37,9 @@ You need:
 - The cvcpkg CLI: `curl -fsSL https://cvcpkg.org/install.sh | sh` installs it to
   `~/.local/bin/cvcpkg`. Other options are in cvcpkg's
   [install guide](https://github.com/cy-pca/cvcpkg/blob/master/docs/pypi-install.md).
-- A reader token for the `atxcf` organization. An org owner can issue one.
 
 ```bash
-export CVCPKG_TOKEN=cvctok_...   # atxcf reader token
-cvcpkg install atxcf/txwtf-cp312==0.5.0 --org atxcf --prefix ./txwtf-0.5.0
+cvcpkg install cy-pca/txwtf-cp312==0.5.0 --org cy-pca --prefix ./txwtf-0.5.0
 ./txwtf-0.5.0/bin/python3.12 -I -m txwtf version
 ```
 
@@ -62,7 +60,7 @@ These are not in the bundle and must be provided by the operator:
   allow it to be redistributed.
 
 Other projects get the client the same way. For example,
-`cvcpkg install atxcf/txwtf-client-cp312==0.5.0 --org atxcf --prefix ./deps`
+`cvcpkg install cy-pca/txwtf-client-cp312==0.5.0 --org cy-pca --prefix ./deps`
 installs it with httpx and websockets.
 
 ## How dependencies are locked
@@ -176,7 +174,7 @@ cvcpkg.
    - Packs each package as `<version>+cvc.<N>`, where N is one more than the
      highest revision already published.
    - Keeps the bundles as a workflow artifact for 30 days and publishes them to
-     `atxcf`.
+     `cy-pca`.
 
 For a dry run, start **cvcpkg publish** from the Actions tab with **publish**
 unticked. It builds and packs the bundles and keeps them as an artifact without

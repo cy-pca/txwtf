@@ -7,7 +7,7 @@ name: systemd rehearsal
 # releases. Apart from the scripts under test, everything comes from cvcpkg
 # packages: no pip install of txwtf, no Docker, no source checkout on the "host".
 #
-# Needs CVCPKG_PUBLISHER_TOKEN (it can read the private `atxcf` org).
+# Needs no secrets: txwtf-cp312 is installed from the public `cy-pca` org.
 on:
   pull_request:
     paths:
@@ -18,7 +18,7 @@ on:
     inputs:
       version:
         description: "txwtf-cp312 version to deploy"
-        default: "0.4.0"
+        default: "0.5.0"
         type: string
 
 permissions:
@@ -28,7 +28,7 @@ env:
   # cy-pca/cvcpkg master, 2026-10-12 (as in cvcpkg-publish.yml): the CLI on
   # this throwaway runner. A host runs cvcpkg's release binary instead.
   CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
-  VERSION: ${{ inputs.version || '0.4.0' }}
+  VERSION: ${{ inputs.version || '0.5.0' }}
   TXWTF_STATE_DIR: /srv/txwtf
 
 jobs:
@@ -51,20 +51,12 @@ jobs:
           ln -sf "$RUNNER_TEMP/cvcpkg-cli/bin/cvcpkg" "$HOME/.local/bin/cvcpkg"
           "$HOME/.local/bin/cvcpkg" --version
 
-      - name: Host prerequisites (service account, state dir, txwtf.env, token)
-        env:
-          CVCPKG_TOKEN: ${{ secrets.CVCPKG_PUBLISHER_TOKEN }}
+      - name: Host prerequisites (service account, state dir, txwtf.env)
         run: |
           set -euo pipefail
-          if [ -z "${CVCPKG_TOKEN:-}" ]; then
-            echo "::error::CVCPKG_PUBLISHER_TOKEN is not available to this run"
-            exit 1
-          fi
           sudo useradd --system --home-dir "$TXWTF_STATE_DIR" --shell /usr/sbin/nologin txwtf
           sudo install -d -o "$USER" -m 0755 /opt/txwtf
           sudo install -d -o "$USER" -m 0750 "$TXWTF_STATE_DIR"
-          install -d -m 0700 "$HOME/.config/txwtf"
-          ( umask 077; printf '%s\n' "$CVCPKG_TOKEN" > "$HOME/.config/txwtf/cvcpkg-token" )
           pw="$(openssl rand -hex 16)"
           ( umask 077; {
             echo "POSTGRES_USER=txwtf"

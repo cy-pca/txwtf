@@ -2,7 +2,7 @@
 
 The production deployment without containers, source checkouts or pip: the
 backend, its CPython and every Python dependency come from the `txwtf-cp312`
-cvcpkg bundle (private org `atxcf`), and PostgreSQL and Valkey from the
+cvcpkg bundle (public org `cy-pca`), and PostgreSQL and Valkey from the
 public `postgresql-server`, `postgresql-client` and `valkey` packages. Each runs
 as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
 
@@ -28,8 +28,9 @@ as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
 ## Prerequisites (once per host)
 
 - A `txwtf` system account (the services run as it) and a deploy account with
-  the cvcpkg CLI (`$CVCPKG`, default `~/.local/bin/cvcpkg`) and an `atxcf`
-  org reader token in `~/.config/txwtf/cvcpkg-token` (mode 0600).
+  the cvcpkg CLI (`$CVCPKG`, default `~/.local/bin/cvcpkg`). No token is
+  needed; `deploy.sh` passes `~/.config/txwtf/cvcpkg-token` (mode 0600) to
+  cvcpkg if that file exists.
 - `/opt/txwtf` owned by the deploy account.
 - `/srv/txwtf/txwtf.env`: the variables `docker-compose.production.yml` gives
   the backend container, in systemd's `KEY=VALUE` format, plus the database

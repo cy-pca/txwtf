@@ -39,7 +39,7 @@ the project.
 You need Python 3.11 to 3.13 and Poetry 2.
 
 ```bash
-git clone https://github.com/atx-crypto-club/txwtf.git
+git clone https://github.com/cy-pca/txwtf.git
 cd txwtf
 poetry install --with dev --all-extras
 poetry run txwtf backend --init-db --db-file dev.db --root-password 'Devpass1$'
@@ -61,18 +61,17 @@ cvcpkg changes three things about working on txwtf:
   `cvcpkg-validate` check fails the PR.
 - **Releases are tags.** Pushing a `v<version>` tag builds `txwtf-cp312` and
   `txwtf-client-cp311`, `-cp312` and `-cp313` from [`recipes/`](recipes). It
-  then publishes them to the private `atxcf` organization on cvcpkg.org.
+  then publishes them to the public `cy-pca` organization on cvcpkg.org.
 - **Deployment is moving to cvcpkg.** Production runs on Docker Compose today.
   Its replacement runs txwtf, PostgreSQL and Valkey from cvcpkg packages under
   systemd ([deploy/systemd](deploy/systemd/README.md)). The Docker deploy path
   is removed at the cutover, which leaves cvcpkg as the only way txwtf is built
   and deployed.
 
-To install a release, you need linux-x86_64 and an `atxcf` reader token:
+To install a release, you need linux-x86_64 and the cvcpkg CLI (no token):
 
 ```bash
-export CVCPKG_TOKEN=cvctok_...
-cvcpkg install atxcf/txwtf-cp312==0.5.0 --org atxcf --prefix ./txwtf-0.5.0
+cvcpkg install cy-pca/txwtf-cp312==0.5.0 --org cy-pca --prefix ./txwtf-0.5.0
 ./txwtf-0.5.0/bin/python3.12 -I -m txwtf version
 ```
 

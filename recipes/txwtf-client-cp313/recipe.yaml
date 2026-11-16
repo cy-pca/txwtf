@@ -7,9 +7,9 @@ recipe:
   upstream_version: "0.5.0"
   cvc_revision: 1
 
-  maintainer: "atx crypto club"
-  maintainer_url: "https://github.com/atx-crypto-club"
-  homepage: https://github.com/atx-crypto-club/txwtf
+  maintainer: "CyberPC Angel, LLC"
+  maintainer_url: "https://github.com/cy-pca"
+  homepage: https://github.com/cy-pca/txwtf
   license: "MIT"
   tags: [python, source, txwtf]
   description: >-
@@ -62,15 +62,15 @@ package:
     - { glob: "lib/python3.13/site-packages/txwtf_client-*.dist-info/", platforms: [any] }
 
 notes:
-  - title: "Private package, built from a private repository"
+  - title: "Published by this repository"
     platforms: [any]
     description: >-
-      Published to the private cvcpkg organization `atxcf` by this
-      repository's cvcpkg-publish workflow. The recipe is never pushed to the
-      server (`cvcpkg recipe push` would upload the vendored source tree), so
-      a consumer resolves it from a checkout of this repository's recipes/
-      (`--recipes-dir`) or installs the published bundle with an `atxcf`
-      token.
+      Published to the public cvcpkg organization `cy-pca` by this
+      repository's cvcpkg-publish workflow on each v* tag; installing
+      needs no token. The recipe is not pushed to the server (`cvcpkg
+      recipe push` would upload the whole vendored source tree), so a
+      consumer that builds from source uses a checkout of this
+      repository's recipes/ (`--recipes-dir`).
   - title: "POSIX layout only"
     platforms: [any]
     description: >-

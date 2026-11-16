@@ -20,7 +20,7 @@ changes and releases, see [CVCPKG.md](CVCPKG.md).
 ## Set up
 
 ```bash
-git clone https://github.com/atx-crypto-club/txwtf.git
+git clone https://github.com/cy-pca/txwtf.git
 cd txwtf
 poetry install --with dev --all-extras
 ```
