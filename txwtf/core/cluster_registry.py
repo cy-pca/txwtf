@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
 
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import ClusterNode
 
 logger = logging.getLogger(__name__)
@@ -53,7 +53,7 @@ async def register_node(
     status: str = "online",
 ) -> None:
     """Create or update the durable ``ClusterNode`` row for ``node_id``."""
-    async with get_session(engine) as session:
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         result = await session.execute(
             select(ClusterNode).where(ClusterNode.node_id == node_id)
         )
@@ -105,7 +105,7 @@ async def heartbeat(
             logger.warning("cluster heartbeat: redis set failed: %s", exc)
 
     # Durable observability row.
-    async with get_session(engine) as session:
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         result = await session.execute(
             select(ClusterNode).where(ClusterNode.node_id == node_id)
         )
@@ -120,7 +120,7 @@ async def heartbeat(
 
 async def mark_status(engine, node_id: str, status: str) -> None:
     """Set the coarse ``status`` (e.g. ``draining``/``offline``) for a node."""
-    async with get_session(engine) as session:
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         result = await session.execute(
             select(ClusterNode).where(ClusterNode.node_id == node_id)
         )
@@ -174,7 +174,7 @@ async def list_nodes(
     live_ids = await _live_node_ids(redis_client)
     cutoff = _utcnow() - timedelta(seconds=stale_after_seconds)
 
-    async with get_session(engine) as session:
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         result = await session.execute(
             select(ClusterNode).order_by(ClusterNode.node_id)
         )

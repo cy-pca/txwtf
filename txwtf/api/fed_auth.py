@@ -40,7 +40,7 @@ from txwtf.core import fed_auth
 from txwtf.core import federation as fed
 from txwtf.core.codes import ErrorCode
 from txwtf.core import oidc as core_oidc
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.errors import FederationError
 from txwtf.api.federation import _http_exc, verify_peer_request
 
@@ -80,7 +80,7 @@ def get_fed_auth_router(
         has any relationship with us. It exposes posture only -- never which
         peers we trust or which identities we hold.
         """
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             enabled = await fed_auth.is_auth_enabled(session)
             body = {
                 "domain": await fed.get_local_domain(session),
@@ -112,7 +112,7 @@ def get_fed_auth_router(
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="Body must be a JSON object")
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 peer = await verify_peer_request(
                     session,
@@ -147,7 +147,7 @@ def get_fed_auth_router(
         if not logout_token:
             raise HTTPException(status_code=400, detail="logout_token is required")
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 claims, provider = await _verify_logout_token(session, logout_token)
             except FederationError as err:
@@ -228,7 +228,7 @@ def get_fed_auth_router(
     @router.get("/auth/federated/providers")
     async def federated_providers():
         """List the instances a user may sign in from (the instance chooser)."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             if not await fed_auth.is_auth_enabled(session):
                 return JSONResponse(content={"enabled": False, "providers": []})
             providers = await fed_auth.list_providers(session, enabled_only=True)
@@ -255,7 +255,7 @@ def get_fed_auth_router(
         session cookie and sends it on to ``return_to``.
         """
         address = (payload.address or "").strip()
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 if "@" in address:
                     login_hint, domain = fed_auth.parse_address(address)

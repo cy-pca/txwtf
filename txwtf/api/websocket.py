@@ -51,7 +51,7 @@ from txwtf.core import (
     authorized_sessions_live,
     _get_users_permissions,
 )
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.codes import PermissionCode
 from txwtf.core.defaults import DEFAULT_JWT_ALGORITHM
 from txwtf.core.errors import TXWTFError
@@ -319,7 +319,7 @@ class SessionWatcher:
         if not targets:
             return 0
         try:
-            async with get_session(self._engine) as session:
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
                 live = await authorized_sessions_live(
                     session, targets, self._jwt_secret
                 )
@@ -378,7 +378,7 @@ async def _session_is_live(
     """Whether an ``AuthorizedSession`` is still usable: known, signed with
     this secret, unexpired, not revoked, and its user still enabled."""
     try:
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             await authorized_session_verify(session, session_uuid, jwt_secret)
         return True
     except TXWTFError as e:
@@ -560,7 +560,7 @@ async def _refuse_ticket(websocket: WebSocket) -> None:
 async def get_user_permission_names(engine: AsyncEngine, user_id: int) -> Set[str]:
     """Get permission names for a user."""
     try:
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             perms = await _get_users_permissions(session, user_id)
             return {PermissionCode(p).name for p in perms}
     except Exception as e:

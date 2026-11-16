@@ -2602,9 +2602,9 @@ async def propagate_backchannel_logout(
     whole batch is bounded, because this runs after the user's logout response
     and a slow RP must not keep a worker alive indefinitely.
     """
-    from txwtf.core.db import get_session
+    from txwtf.core.db import get_session, SYSTEM_USER_ID
 
-    async with get_session(engine) as session:
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         clients = await clients_to_notify_on_logout(
             session, user_id, exclude_client_id=exclude_client_id
         )
@@ -2642,7 +2642,7 @@ async def propagate_backchannel_logout(
         )
 
     if delivered:
-        async with get_session(engine) as audit_session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as audit_session:
             await _audit(
                 audit_session,
                 SystemLogEventCode.OIDCSessionEnded,

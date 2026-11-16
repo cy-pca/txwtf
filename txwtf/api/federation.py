@@ -31,7 +31,7 @@ from txwtf.core import fed_value
 from txwtf.core import fed_search
 from txwtf.core import fed_routing
 from txwtf.core.codes import ErrorCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.defaults import FEDERATION_REQUEST_MAX_SKEW_SECONDS
 from txwtf.core.errors import FederationError
 from txwtf.core.model import FederatedPeer, FederatedPeerStatus
@@ -182,7 +182,7 @@ def get_federation_router(
     @router.get("/.well-known/txwtf")
     async def federation_descriptor():
         """Return the federation descriptor for this domain."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             descriptor = await fed.build_descriptor(session)
         return JSONResponse(content=descriptor)
 
@@ -191,7 +191,7 @@ def get_federation_router(
         resource: str = Query(..., description="acct:user@domain to resolve"),
     ):
         """Resolve an ``acct:user@domain`` resource to its actor links."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 doc = await fed.build_webfinger(session, resource)
             except FederationError as e:
@@ -204,7 +204,7 @@ def get_federation_router(
     @router.get("/federation/keys/{fingerprint}")
     async def federation_key(fingerprint: str):
         """Return the published public signing key for ``fingerprint``."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             public_pem = await fed.get_public_key_pem(session)
             key_id = await fed.get_key_id(session)
         if fed.key_fingerprint(public_pem) != fingerprint:
@@ -225,7 +225,7 @@ def get_federation_router(
             envelope = await request.json()
         except Exception:
             raise HTTPException(status_code=400, detail="Body is not valid JSON")
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 local_domain = await fed.get_local_domain(session)
@@ -248,7 +248,7 @@ def get_federation_router(
         object_ids = body.get("object_ids", [])
         if not isinstance(object_ids, list):
             raise HTTPException(status_code=400, detail="object_ids must be a list")
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 await _verify_peer_request(
@@ -281,7 +281,7 @@ def get_federation_router(
                 raise HTTPException(
                     status_code=400, detail="categories must be a string or list"
                 )
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(
@@ -317,7 +317,7 @@ def get_federation_router(
         advertisements = body.get("advertisements", [])
         if not isinstance(advertisements, list):
             raise HTTPException(status_code=400, detail="advertisements must be a list")
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(
@@ -343,7 +343,7 @@ def get_federation_router(
         domain would push to the requesting neighbor (itself plus best routes,
         with split-horizon/poison-reverse applied) so peers can pull routing
         state during anti-entropy."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(
@@ -360,7 +360,7 @@ def get_federation_router(
     async def federation_object(object_id: str, request: Request):
         """Fetch a single object body (pull / lazy cache fill)."""
         path = f"/federation/object/{object_id}"
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 await _verify_peer_request(session, request, "GET", path)
@@ -375,7 +375,7 @@ def get_federation_router(
     async def federation_thread(object_id: str, request: Request):
         """Fetch a thread/conversation (root object plus its direct replies)."""
         path = f"/federation/thread/{object_id}"
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 await _verify_peer_request(session, request, "GET", path)
@@ -399,7 +399,7 @@ def get_federation_router(
         """Gossip sync: list Object-IDs received since a watermark so a peer can
         pull anything it missed during an outage."""
         path = "/federation/anti-entropy"
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 await _verify_peer_request(session, request, "GET", path)
@@ -426,7 +426,7 @@ def get_federation_router(
         per-peer inbound rate limit. Only public content is ever returned;
         private/group/follower-only objects are never federated in search."""
         path = "/federation/search"
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(session, request, "GET", path)
@@ -456,7 +456,7 @@ def get_federation_router(
             envelope = json.loads(raw)
         except Exception:
             raise HTTPException(status_code=400, detail="Body is not valid JSON")
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(
@@ -485,7 +485,7 @@ def get_federation_router(
         from txwtf.core.errors import E2EEError
 
         path = f"/federation/e2ee/prekeys/{username}"
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 await _verify_peer_request(session, request, "GET", path)
@@ -516,7 +516,7 @@ def get_federation_router(
             envelope = json.loads(raw)
         except Exception:
             raise HTTPException(status_code=400, detail="Body is not valid JSON")
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(
@@ -579,7 +579,7 @@ def get_federation_router(
             envelope = json.loads(raw)
         except Exception:
             raise HTTPException(status_code=400, detail="Body is not valid JSON")
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(
@@ -630,7 +630,7 @@ def get_federation_router(
         from txwtf.core.storage import get_storage_backend
 
         path = f"/federation/media/blob/{object_id}"
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 peer = await _verify_peer_request(session, request, "GET", path)
@@ -668,7 +668,7 @@ def get_federation_router(
     @router.get("/federation/swap-rates")
     async def federation_swap_rates(request: Request):
         """Return the published currency-swap rates this domain honors."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
                 rates = await fed_value.list_swap_rates(session)

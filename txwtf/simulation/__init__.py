@@ -39,7 +39,7 @@ from txwtf.core import (
 )
 from txwtf.core.bank import Bank
 from txwtf.core.codes import PermissionCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.mkt import Market
 
 if TYPE_CHECKING:
@@ -257,7 +257,7 @@ class Simulator:
 
     async def setup_permissions(self, engine) -> None:
         """Set up default group permissions for trading."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             from txwtf.core import set_setting, get_default_group
 
             # Disable email deliverability verification for test users
@@ -320,7 +320,7 @@ class Simulator:
     async def create_users(self, engine) -> None:
         """Create root user and random test users in batches."""
         # Create root superuser (needs its own session for id=1 logic)
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 root_user = await register_user(
                     session,
@@ -344,7 +344,7 @@ class Simulator:
 
         for batch_start in range(0, self.config.num_users, batch_size):
             batch_end = min(batch_start + batch_size, self.config.num_users)
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 for i in range(batch_start, batch_end):
                     try:
                         fake_user = gen_user()

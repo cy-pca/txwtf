@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import select, func, col
 
 from txwtf.core.codes import SystemLogEventCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import User, Notification
 
 logger = logging.getLogger(__name__)
@@ -68,7 +68,9 @@ class NotificationEmailJobManager:
                 total_emails_sent = 0
                 errors = []
 
-                async with get_session(inner_self._engine) as session:
+                async with get_session(
+                    inner_self._engine, user_id=SYSTEM_USER_ID
+                ) as session:
                     # Check if SMTP is configured and email is enabled
                     email_config = await get_email_config_from_settings(session)
                     if not email_config.email_enabled:

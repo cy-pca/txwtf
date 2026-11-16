@@ -34,7 +34,7 @@ from txwtf.core.billing import (
     resume_contract,
 )
 from txwtf.core.codes import PermissionCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import OrderStatus, SKUKind
 from txwtf.core.scrip import (
     SCRIP_SYMBOL,
@@ -451,7 +451,7 @@ def get_billing_router(
 
             # Credit scrip in an admin session — bank.transfer between
             # __bank__ / __scrip_reserve__ requires elevated bank perms.
-            async with get_session(engine) as admin_session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as admin_session:
                 try:
                     await credit_order(admin_session, order.id)
                 except BillingError as exc:

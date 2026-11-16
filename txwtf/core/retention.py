@@ -23,7 +23,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncEngine
 
 from txwtf.core.codes import ErrorCode, PermissionCode, SystemLogEventCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import (
     ExchangeLog,
     LedgerEntry,
@@ -571,7 +571,9 @@ class RetentionJobManager:
                 total_deleted = 0
                 results = {}
 
-                async with get_session(inner_self._engine) as session:
+                async with get_session(
+                    inner_self._engine, user_id=SYSTEM_USER_ID
+                ) as session:
                     for data_type in RETENTION_DATA_TYPES:
                         try:
                             # Check if enabled

@@ -30,7 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from txwtf.core.codes import PermissionCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.mail_crypto import decrypt_password, encrypt_password
 from txwtf.core.mailbox import (
     MailboxClient,
@@ -1305,7 +1305,9 @@ def get_mailbox_router(
                         # Persist via a fresh root session so the perm
                         # check in set_setting (which would deny regular
                         # users) is bypassed for this bootstrap write.
-                        async with get_session(engine) as sys_session:
+                        async with get_session(
+                            engine, user_id=SYSTEM_USER_ID
+                        ) as sys_session:
                             await save_miab_config_to_settings(sys_session, cfg)
                         domains = fetched
                 return MailDomainsResponse(

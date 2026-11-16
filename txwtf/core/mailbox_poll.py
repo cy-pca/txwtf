@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import select
 
 from txwtf.core.codes import SystemLogEventCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.mailbox import (
     MailboxClient,
     MailboxError,
@@ -89,7 +89,9 @@ class MailboxPollJobManager:
                 mailboxes_polled = 0
                 errors: list[str] = []
 
-                async with get_session(inner_self._engine) as session:
+                async with get_session(
+                    inner_self._engine, user_id=SYSTEM_USER_ID
+                ) as session:
                     try:
                         cfg = await get_miab_config_from_settings(session)
                     except Exception as e:  # pragma: no cover - defensive
