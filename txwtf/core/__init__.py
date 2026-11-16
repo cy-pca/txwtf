@@ -6675,7 +6675,7 @@ async def initialize_system(
     Returns:
         dict with initialization results
     """
-    from txwtf.core.db import init_db, ensure_system_user, get_session
+    from txwtf.core.db import init_db, ensure_system_user, get_session, SYSTEM_USER_ID
 
     results = {
         "tables_created": False,
@@ -6710,7 +6710,7 @@ async def initialize_system(
 
     # Step 3: Create default user group
     try:
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             default_group = await get_default_group(session)
             results["default_group_created"] = True
             logger.info(f"Default user group '{default_group.name}' created/verified")
@@ -6721,7 +6721,7 @@ async def initialize_system(
 
     # Step 4: Create admin group
     try:
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             admin_group = await get_or_create_admin_group(session)
             results["admin_group_created"] = True
             logger.info(f"Admin group '{admin_group.name}' created/verified")
@@ -6739,10 +6739,10 @@ async def initialize_system(
         else:
             try:
                 # Disable email validation for system initialization
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     await set_setting(session, "email_validate_deliv_enabled", 0)
 
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     root_user = await register_user(
                         session,
                         username=root_username,
@@ -6759,7 +6759,7 @@ async def initialize_system(
                     )
 
                 # Set root user as admin
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     from sqlmodel import select
                     from txwtf.core.model import User
 
@@ -6773,7 +6773,7 @@ async def initialize_system(
                     logger.info(f"Root user marked as admin")
 
                 # Add root user to admin group
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     admin_group = await get_or_create_admin_group(session)
                     try:
                         await add_user_to_group(
@@ -6804,7 +6804,7 @@ async def initialize_system(
 
     # Step 6: Create default global avatar file
     try:
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             avatar_result = await create_default_global_avatar(session, engine)
             results["default_avatar_created"] = avatar_result.get("created", False)
             results["default_avatar_file_id"] = avatar_result.get("file_id")

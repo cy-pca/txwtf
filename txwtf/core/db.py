@@ -9,6 +9,12 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine
 from sqlmodel import create_engine, SQLModel, Session
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+# The reserved system/root principal (the ``__system__`` user, see
+# ensure_system_user). Code that means to run as root passes
+# ``get_session(engine, user_id=SYSTEM_USER_ID)``; nothing in the package
+# relies on get_session's default (tests/test_session_principal.py).
+SYSTEM_USER_ID = 0
+
 
 def is_missing_schema(exc: BaseException) -> bool:
     """True when ``exc`` is the database reporting an absent table.
@@ -208,21 +214,22 @@ async def ensure_system_user(engine: AsyncEngine) -> None:
 @asynccontextmanager
 async def get_session(
     engine: AsyncEngine,
-    user_id: Optional[int] = 0,
+    user_id: Optional[int] = SYSTEM_USER_ID,
     required_perms: Optional[List[int]] = None,
 ):
     """Get an async session with optional permission checking.
 
     Args:
         engine: The async database engine
-        user_id: The user ID to associate with the session. ``0`` is the
-                 reserved system/root principal (the ``__system__`` user, see
-                 :func:`ensure_system_user`) used for trusted internal
-                 operations. The default is ``0`` because many internal system
-                 tasks call ``get_session(engine)`` deliberately as root;
-                 changing it would silently de-privilege those callers.
-                 **User-facing/request handlers MUST pass the authenticated
-                 user's id** -- do not rely on the default for user-scoped work.
+        user_id: The user ID to associate with the session.
+                 ``SYSTEM_USER_ID`` (0) is the reserved system/root principal
+                 (the ``__system__`` user, see :func:`ensure_system_user`) used
+                 for trusted internal operations. Every call in the txwtf
+                 package passes ``user_id`` explicitly -- the authenticated
+                 user's id in request handlers, ``SYSTEM_USER_ID`` where root
+                 is intended -- and tests/test_session_principal.py fails on a
+                 call that leaves it out. The default stays root only for the
+                 test suite and existing external callers.
         required_perms: Optional list of permission codes to check.
                        If provided and user doesn't have these permissions,
                        a PermissionError will be raised.
@@ -342,7 +349,7 @@ async def has_recent_write(redis_client, user_id: Optional[int]) -> bool:
 @asynccontextmanager
 async def get_read_session(
     primary_engine: AsyncEngine,
-    user_id: Optional[int] = 0,
+    user_id: Optional[int] = SYSTEM_USER_ID,
     required_perms: Optional[List[int]] = None,
     *,
     read_url: str = None,

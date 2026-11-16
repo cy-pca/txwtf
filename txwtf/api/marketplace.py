@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from txwtf.core.codes import PermissionCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.mailbox_marketplace import (
     buy_listing,
     cancel_bid,
@@ -170,7 +170,7 @@ def get_marketplace_router(
         async with map_txwtf_errors():
             user_id = token_payload["user_id"]
             await _check(user_id, PermissionCode.MailboxListingCreate)
-            async with get_session(engine) as admin:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as admin:
                 listing = await create_listing(
                     admin,
                     seller_user_id=user_id,
@@ -189,7 +189,7 @@ def get_marketplace_router(
         async with map_txwtf_errors():
             user_id = token_payload["user_id"]
             await _check(user_id, PermissionCode.MailboxListingCancel)
-            async with get_session(engine) as admin:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as admin:
                 listing = await cancel_listing(
                     admin, listing_id=listing_id, user_id=user_id
                 )
@@ -222,7 +222,7 @@ def get_marketplace_router(
         async with map_txwtf_errors():
             user_id = token_payload["user_id"]
             await _check(user_id, PermissionCode.MailboxListingBuy)
-            async with get_session(engine) as admin:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as admin:
                 listing = await buy_listing(
                     admin, listing_id=listing_id, buyer_user_id=user_id
                 )
@@ -242,7 +242,7 @@ def get_marketplace_router(
         async with map_txwtf_errors():
             user_id = token_payload["user_id"]
             await _check(user_id, PermissionCode.MailboxBidCreate)
-            async with get_session(engine) as admin:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as admin:
                 bid = await create_bid(
                     admin,
                     bidder_user_id=user_id,
@@ -261,7 +261,7 @@ def get_marketplace_router(
         async with map_txwtf_errors():
             user_id = token_payload["user_id"]
             await _check(user_id, PermissionCode.MailboxBidCancel)
-            async with get_session(engine) as admin:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as admin:
                 bid = await cancel_bid(admin, bid_id=bid_id, user_id=user_id)
                 await admin.commit()
                 return _bid_to_out(bid)

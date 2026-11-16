@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from txwtf.core import oidc_flow
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +218,7 @@ def get_oidc_registration_router(engine: AsyncEngine) -> APIRouter:
                     return _error("invalid_client_metadata", problem)
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 client_id, client_secret = await oidc_flow.register_oidc_client(
                     session,
                     client_name,

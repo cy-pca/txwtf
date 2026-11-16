@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from txwtf.core import media_federation, media_store
 from txwtf.core.codes import ErrorCode, PermissionCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import MediaKeyGrant, UserFile
 
 logger = logging.getLogger(__name__)
@@ -357,7 +357,7 @@ def get_media_store_router(
         ]
         if federated:
             dispatched = []
-            async with get_session(engine) as fed_session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as fed_session:
                 for g in federated:
                     try:
                         await media_federation.send_remote_media_grant(

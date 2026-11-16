@@ -114,10 +114,10 @@ async def _registry_is_admin(engine: AsyncEngine, user_id: int) -> bool:
         return True
     from sqlalchemy import select as sa_select
 
-    from txwtf.core.db import get_session
+    from txwtf.core.db import get_session, SYSTEM_USER_ID
     from txwtf.core.model import User
 
-    async with get_session(engine) as session:
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         result = await session.execute(sa_select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
         return bool(user is not None and user.is_admin)

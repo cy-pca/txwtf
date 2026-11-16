@@ -442,7 +442,7 @@ def register_oidc_client(
     """
     import os
     from txwtf.core import oidc_flow
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     if db_url is None:
         db_path = os.path.abspath(db_file)
@@ -452,7 +452,7 @@ def register_oidc_client(
     async def do_register():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 try:
                     client_id, client_secret = await oidc_flow.register_oidc_client(
                         session,
@@ -590,7 +590,7 @@ def update_oidc_client(
     """
     import os
     from txwtf.core import oidc_flow
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     if db_url is None:
         db_path = os.path.abspath(db_file)
@@ -607,7 +607,7 @@ def update_oidc_client(
     async def do_update():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 try:
                     client = await oidc_flow.update_oidc_client(
                         session,
@@ -749,14 +749,14 @@ def group_list(obj, db_url, db_file):
     txwtf group list
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 groups = await txwtf.core.get_groups(session)
                 if not groups:
                     click.echo("no groups")
@@ -792,14 +792,14 @@ def group_create(obj, name, desc, db_url, db_file):
     txwtf group create cvcpkg-admin --desc 'cvcpkg.org administrators'
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 if await txwtf.core._has_group(session, group_name=name):
                     existing = await txwtf.core.get_group(session, group_name=name)
                     raise click.ClickException(
@@ -837,14 +837,14 @@ def group_delete(obj, name, yes, db_url, db_file):
     txwtf group delete stale-group --yes
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 g = await _lookup_group(session, name)
                 members = await txwtf.core.get_groups_users(session, g.id)
                 if not yes:
@@ -874,14 +874,14 @@ def group_members(obj, name, db_url, db_file):
     txwtf group members cvcpkg-admin
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 g = await _lookup_group(session, name)
                 user_ids = await txwtf.core.get_groups_users(session, g.id)
                 if not user_ids:
@@ -922,14 +922,14 @@ def group_add_user(obj, name, username, group_admin, db_url, db_file):
     txwtf group add-user cvcpkg-admin root --group-admin
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 g = await _lookup_group(session, name)
                 user = await _lookup_user(session, username)
                 if await txwtf.core.is_user_in_group(session, g.id, user.id):
@@ -968,14 +968,14 @@ def group_remove_user(obj, name, username, db_url, db_file):
     txwtf group remove-user cvcpkg-admin tfx
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 g = await _lookup_group(session, name)
                 user = await _lookup_user(session, username)
                 if not await txwtf.core.is_user_in_group(session, g.id, user.id):
@@ -1006,14 +1006,14 @@ def group_user_groups(obj, username, db_url, db_file):
     txwtf group user-groups tfx
     """
     import txwtf.core
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     db_url = _resolve_db_url(db_url, db_file)
 
     async def body():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user = await _lookup_user(session, username)
                 groups = await txwtf.core.get_users_groups(session, user.id)
                 if not groups:
@@ -1077,7 +1077,7 @@ def rotate_oidc_key(obj, db_url, db_file, grace_hours, prune):
     """
     import os
     from txwtf.core import oidc
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
 
     if db_url is None:
         db_path = os.path.abspath(db_file)
@@ -1087,7 +1087,7 @@ def rotate_oidc_key(obj, db_url, db_file, grace_hours, prune):
     async def do_rotate():
         engine = get_engine(db_url)
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 previous = await oidc.get_active_signing_key(session)
                 replacement = await oidc.rotate_signing_key(
                     session, grace_seconds=grace_hours * 3600

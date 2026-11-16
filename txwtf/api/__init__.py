@@ -121,7 +121,14 @@ from txwtf.core import (
     resolve_user_header_image_url,
     resolve_user_profile_bg_url,
 )
-from txwtf.core.db import get_engine, init_db, get_session, ensure_system_user, reset_db
+from txwtf.core.db import (
+    get_engine,
+    init_db,
+    get_session,
+    SYSTEM_USER_ID,
+    ensure_system_user,
+    reset_db,
+)
 from txwtf.core.defaults import (
     DEFAULT_JWT_ALGORITHM,
     CORS_ORIGINS,
@@ -433,7 +440,7 @@ class JWTBearer(HTTPBearer):
 
     async def verify_jwt(self, jwtoken: str):
         payload = decode_jwt(self._jwt_secret, self._jwt_algorithm, jwtoken)
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             await authorized_session_verify(session, payload["uuid"], self._jwt_secret)
         return payload
 
@@ -577,7 +584,9 @@ class RequestLoggingMiddleware:
             if not path.startswith("/static") and path != "/":
                 # Log the request asynchronously
                 try:
-                    async with get_session(self.engine) as session:
+                    async with get_session(
+                        self.engine, user_id=SYSTEM_USER_ID
+                    ) as session:
                         log_entry = RequestLog(
                             endpoint=path[:256] if path else None,
                             method=scope.get("method", "GET"),
@@ -617,7 +626,7 @@ class UserActivityMiddleware:
         """Get cached excluded endpoint prefixes."""
         if self._excluded_prefixes is None:
             try:
-                async with get_session(self.engine) as session:
+                async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
                     from txwtf.core import get_activity_excluded_endpoints
 
                     self._excluded_prefixes = await get_activity_excluded_endpoints(
@@ -655,7 +664,9 @@ class UserActivityMiddleware:
             excluded = await self._get_excluded_prefixes()
             if not self._is_excluded_path(path, excluded):
                 try:
-                    async with get_session(self.engine) as session:
+                    async with get_session(
+                        self.engine, user_id=SYSTEM_USER_ID
+                    ) as session:
                         from txwtf.core import update_user_activity
 
                         await update_user_activity(session, user_id)
@@ -735,7 +746,7 @@ def get_user_router(
         user_agent: Annotated[Union[str, None], Header()] = None,
     ) -> User:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 new_user = await register_user(
                     session,
                     user.username,
@@ -821,7 +832,7 @@ def get_user_router(
         user_agent: Annotated[Union[str, None], Header()] = None,
     ):
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user, token_payload = await execute_login(
                     session,
                     login.username,
@@ -859,7 +870,7 @@ def get_user_router(
         user_agent: Annotated[Union[str, None], Header()] = None,
     ):
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user, token_payload = await verify_login_2fa(
                     session,
                     body.challenge,
@@ -916,7 +927,7 @@ def get_user_router(
         expire_delta = body.expire_delta if body is not None else None
         try:
             async with map_txwtf_errors():
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     user, token_payload = await execute_oidc_login(
                         session,
                         raw_token.strip(),
@@ -948,7 +959,7 @@ def get_user_router(
         all: bool = False,
     ) -> ResponseSchema:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload["user_id"]
                 user: User = await txwtf.core.get_user(session, user_id)
                 if not all:
@@ -990,7 +1001,7 @@ def get_user_router(
         user_agent: Annotated[Union[str, None], Header()] = None,
     ) -> ResponseSchema:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 try:
                     await txwtf.core.request_password_reset(
                         session,
@@ -1021,7 +1032,7 @@ def get_user_router(
         user_agent: Annotated[Union[str, None], Header()] = None,
     ) -> ResponseSchema:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 await txwtf.core.confirm_password_reset(
                     session,
                     req.email,
@@ -1592,7 +1603,7 @@ def get_user_router(
         Returns the user's public status, manual status override, and last activity time.
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload["user_id"]
                 user: User = await txwtf.core.get_user(session, user_id)
 
@@ -1624,7 +1635,7 @@ def get_user_router(
         - null: Clear manual status (return to automatic)
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload["user_id"]
                 user: User = await txwtf.core.get_user(session, user_id)
 
@@ -1664,7 +1675,7 @@ def get_user_router(
         appear as 'offline' to others.
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user: User = await txwtf.core.get_user(session, username=username)
                 if not user:
                     raise HTTPException(status_code=404, detail="User not found")
@@ -1699,7 +1710,7 @@ def get_user_router(
             Dict with current status info
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload["user_id"]
 
                 # Update activity timestamp
@@ -3643,7 +3654,7 @@ def get_site_router(
     @copy_doc(get_site_logo)
     async def get_logo() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_site_logo(session)
 
     @router.put(
@@ -3669,7 +3680,7 @@ def get_site_router(
     @copy_doc(get_site_logo_small)
     async def get_logo_small() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_site_logo_small(session)
 
     @router.put(
@@ -3697,7 +3708,7 @@ def get_site_router(
     async def get_logo_file() -> Optional[int]:
         """Get the site logo file ID."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_site_logo_file_id(session)
 
     @router.put(
@@ -3729,7 +3740,7 @@ def get_site_router(
     async def get_logo_small_file() -> Optional[int]:
         """Get the small site logo file ID."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_site_logo_small_file_id(session)
 
     @router.put(
@@ -3765,7 +3776,7 @@ def get_site_router(
     async def get_login_hero_file() -> Optional[int]:
         """Get the login hero file ID."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_login_hero_file_id(session)
 
     @router.put(
@@ -3800,7 +3811,7 @@ def get_site_router(
     async def get_login_hero_url_route() -> Optional[str]:
         """Get the login hero URL string."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_login_hero_url(session)
 
     @router.put(
@@ -3836,7 +3847,7 @@ def get_site_router(
     @copy_doc(get_site_title)
     async def get_title() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_site_title(session)
 
     @router.put(
@@ -3862,7 +3873,7 @@ def get_site_router(
     @copy_doc(get_site_description)
     async def get_description() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_site_description(session)
 
     @router.put(
@@ -3888,7 +3899,7 @@ def get_site_router(
     @copy_doc(get_default_admin_group)
     async def get_admin_group() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_admin_group(session)
 
     @router.put(
@@ -3914,7 +3925,7 @@ def get_site_router(
     @copy_doc(get_default_admin_group_description)
     async def get_admin_group_desc() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_admin_group_description(session)
 
     @router.put(
@@ -3941,7 +3952,7 @@ def get_site_router(
     @copy_doc(get_default_avatar)
     async def get_avatar() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_avatar(session)
 
     @router.put(
@@ -3968,7 +3979,7 @@ def get_site_router(
     @copy_doc(get_default_card_image)
     async def get_card_image() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_card_image(session)
 
     @router.put(
@@ -3995,7 +4006,7 @@ def get_site_router(
     @copy_doc(get_default_header_image)
     async def get_header_image() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_header_image(session)
 
     @router.put(
@@ -4022,7 +4033,7 @@ def get_site_router(
     @copy_doc(get_password_special_symbols)
     async def get_passwd_special_symbols() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_special_symbols(session)
 
     @router.put(
@@ -4049,7 +4060,7 @@ def get_site_router(
     @copy_doc(get_password_min_length)
     async def get_passwd_min_length() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_min_length(session)
 
     @router.put(
@@ -4076,7 +4087,7 @@ def get_site_router(
     @copy_doc(get_password_max_length)
     async def get_passwd_max_length() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_max_length(session)
 
     @router.put(
@@ -4103,7 +4114,7 @@ def get_site_router(
     @copy_doc(get_password_special_symbols_enabled)
     async def get_passwd_special_sym_enabled() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_special_symbols_enabled(session)
 
     @router.put(
@@ -4130,7 +4141,7 @@ def get_site_router(
     @copy_doc(get_password_min_length_enabled)
     async def get_passwd_min_len_enabled() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_min_length_enabled(session)
 
     @router.put(
@@ -4157,7 +4168,7 @@ def get_site_router(
     @copy_doc(get_password_max_length_enabled)
     async def get_passwd_max_len_enabled() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_max_length_enabled(session)
 
     @router.put(
@@ -4184,7 +4195,7 @@ def get_site_router(
     @copy_doc(get_password_digit_enabled)
     async def get_passwd_digit_enabled() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_digit_enabled(session)
 
     @router.put(
@@ -4211,7 +4222,7 @@ def get_site_router(
     @copy_doc(get_password_upper_enabled)
     async def get_passwd_upper_enabled() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_upper_enabled(session)
 
     @router.put(
@@ -4238,7 +4249,7 @@ def get_site_router(
     @copy_doc(get_password_lower_enabled)
     async def get_passwd_lower_enabled() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_password_lower_enabled(session)
 
     @router.put(
@@ -4265,7 +4276,7 @@ def get_site_router(
     @copy_doc(get_default_user_group)
     async def get_user_group() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_user_group(session)
 
     @router.put(
@@ -4292,7 +4303,7 @@ def get_site_router(
     @copy_doc(get_default_user_group_description)
     async def get_user_group_desc() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_default_user_group_description(session)
 
     @router.put(
@@ -4319,7 +4330,7 @@ def get_site_router(
     @copy_doc(get_email_validate_deliverability_enabled)
     async def get_email_validate_deliv() -> int:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_email_validate_deliverability_enabled(session)
 
     @router.put(
@@ -4384,7 +4395,7 @@ def get_site_router(
     @copy_doc(get_system_timezone)
     async def get_timezone() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_system_timezone(session)
 
     @router.put(
@@ -4418,7 +4429,7 @@ def get_site_router(
         can be applied before user login.
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 settings = await get_background_settings(session)
 
                 # If there's an attachment ID, construct the URL. Content is
@@ -4449,7 +4460,7 @@ def get_site_router(
     @copy_doc(get_background_mode)
     async def get_bg_mode() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_mode(session)
 
     @router.put(
@@ -4475,7 +4486,7 @@ def get_site_router(
     @copy_doc(get_background_webgl_type)
     async def get_bg_webgl_type() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_webgl_type(session)
 
     @router.put(
@@ -4501,7 +4512,7 @@ def get_site_router(
     @copy_doc(get_background_attachment_id)
     async def get_bg_attachment_id() -> Optional[int]:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_attachment_id(session)
 
     @router.put(
@@ -4527,7 +4538,7 @@ def get_site_router(
     @copy_doc(get_background_attachment_fit)
     async def get_bg_attachment_fit() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_attachment_fit(session)
 
     @router.put(
@@ -4553,7 +4564,7 @@ def get_site_router(
     @copy_doc(get_background_videos_ids)
     async def get_bg_videos_ids() -> List[int]:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_videos_ids(session)
 
     @router.put(
@@ -4579,7 +4590,7 @@ def get_site_router(
     @copy_doc(get_background_videos_fit)
     async def get_bg_videos_fit() -> str:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_videos_fit(session)
 
     @router.put(
@@ -4605,7 +4616,7 @@ def get_site_router(
     @copy_doc(get_background_videos_cycle)
     async def get_bg_videos_cycle() -> bool:
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 return await get_background_videos_cycle(session)
 
     @router.put(
@@ -6720,7 +6731,7 @@ def get_invite_router(
     ) -> InviteOnlyModeResponse:
         """Get the current invite-only mode status (public endpoint)."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 enabled = await invite_service.is_invite_only_mode(session)
                 return InviteOnlyModeResponse(invite_only=enabled)
 
@@ -6755,7 +6766,7 @@ def get_invite_router(
     ) -> InviteCodeValidateResponse:
         """Validate an invite code (public endpoint for registration)."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 is_valid, message = await invite_service.validate_invite_code(
                     session, code
                 )
@@ -7199,7 +7210,7 @@ def create_app(
         await init_db(engine)  # TODO: flag for init or something
         await ensure_system_user(engine)  # Ensure system user exists for FK constraints
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             # Disable email deliverability verification for now to
             # help with testing
             await set_setting(session, "email_validate_deliv_enabled", 0)
@@ -7271,7 +7282,7 @@ def create_app(
                 smtp_from_name,
             ]
         ):
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 if smtp_host is not None:
                     await set_setting(session, "email", "smtp", "host", smtp_host)
                 if smtp_port is not None:
@@ -7302,7 +7313,7 @@ def create_app(
                 miab_default_domain,
             ]
         ):
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 if miab_api_url is not None:
                     await set_setting(
                         session, "miab", "api_url", miab_api_url.rstrip("/")
@@ -7333,7 +7344,7 @@ def create_app(
                 scrip_grace_days,
             ]
         ):
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 if square_application_id is not None:
                     await set_setting(
                         session, "square", "application_id", square_application_id
@@ -7380,7 +7391,7 @@ def create_app(
             from txwtf.core.billing import upsert_sku as _upsert_sku
             from txwtf.core.model import SKUKind as _SKUKind
 
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 await _upsert_sku(
                     session,
                     code="SCRIP_50",
@@ -7410,7 +7421,7 @@ def create_app(
                 ensure_monetization_settings as _ensure_monetization_settings,
             )
 
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 await _ensure_treasury_account(session)
                 await _ensure_monetization_settings(session)
                 await session.commit()
@@ -7425,7 +7436,7 @@ def create_app(
         try:
             from txwtf.core.social import ensure_dislike_emoji as _ensure_dislike_emoji
 
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 await _ensure_dislike_emoji(session)
                 await session.commit()
                 logger.info("Reserved dislike emoji ensured")
@@ -7439,7 +7450,7 @@ def create_app(
         try:
             from txwtf.core.social import seed_standard_emojis as _seed_emojis
 
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 counts = await _seed_emojis(session)
             if counts.get("created") or counts.get("backfilled"):
                 logger.info(
@@ -7459,7 +7470,7 @@ def create_app(
         try:
             from txwtf.core.oidc import ensure_oidc_signing_key
 
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 await ensure_oidc_signing_key(session)
         except Exception:
             # Don't block startup; the lazy path still works.
@@ -7795,7 +7806,7 @@ def create_app(
         checks = {"database": False, "draining": bool(getattr(app, "_draining", False))}
         # DB reachability
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 await session.execute(text("SELECT 1"))
             checks["database"] = True
         except Exception as exc:  # pragma: no cover - env dependent
@@ -7866,7 +7877,7 @@ def create_app(
         from txwtf.core import links as link_service
         from txwtf.core.geo import lookup_ip
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             # First check if link exists at all (including disabled)
             shortened = await link_service.get_shortened_url_by_code(
                 session, short_code, include_disabled=True

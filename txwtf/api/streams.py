@@ -11,7 +11,7 @@ from typing_extensions import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import StreamVisibility, StreamInvitationStatus
 from txwtf.core.streams import (
     create_stream,
@@ -193,7 +193,7 @@ def get_stream_router(
     ) -> List[StreamResponse]:
         """List all public streams."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload.get("user_id") if token_payload else None
 
                 streams = await list_public_streams(session)
@@ -217,7 +217,7 @@ def get_stream_router(
         description. The Python and JS clients both call
         ``GET /streams/search?query=&visibility=``."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload.get("user_id") if token_payload else None
 
                 vis_filter = None
@@ -295,7 +295,7 @@ def get_stream_router(
     ) -> StreamResponse:
         """Get stream details."""
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload.get("user_id") if token_payload else None
 
                 stream = await get_stream(session, stream_id=stream_id)

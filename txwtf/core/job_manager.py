@@ -40,7 +40,7 @@ from typing import Any, Dict, Optional, List
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.codes import SystemLogEventCode
 from txwtf.core.model import SystemLog
 from txwtf.core.events import emit_event, TxEvent, EventType, EventCategory
@@ -690,7 +690,7 @@ class BaseJobManager(ABC):
             return
 
         try:
-            async with get_session(self._engine) as session:
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
                 log_entry = SystemLog(
                     event_time=datetime.now(timezone.utc),
                     event_code=int(event_code) if event_code is not None else None,

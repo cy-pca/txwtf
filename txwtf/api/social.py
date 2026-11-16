@@ -38,7 +38,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import PostVisibility
 from txwtf.core.model import PostGoneReason
 from txwtf.core import social
@@ -3339,7 +3339,7 @@ def create_social_router(
             order_desc: Sort descending if True
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 tags, total = await social.list_tags(
                     session=session,
                     limit=limit,
@@ -6037,7 +6037,7 @@ def create_social_router(
         import html
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Get site settings
                 site_title = await get_site_title(session)
                 site_description_text = await get_site_description(session)
@@ -6587,7 +6587,7 @@ def create_social_router(
         from txwtf.core import get_site_title
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Fetch site settings
                 site_title = await get_site_title(session)
                 safe_site_title = html.escape(site_title)
@@ -7004,7 +7004,7 @@ def create_social_router(
         canonical_permalink = f"{parsed.scheme}://{parsed.netloc}/social/p/{post_id}"
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Fetch site settings
                 site_title = await get_site_title(session)
 
@@ -7088,7 +7088,7 @@ def create_social_router(
         from txwtf.core import links as link_service
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user_id = token_payload["user_id"]
                 urls, total = await link_service.get_user_links(
                     session, user_id, limit, offset, search=search
@@ -7243,7 +7243,7 @@ def create_social_router(
         from txwtf.core import links as link_service
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 url = await link_service.get_shortened_url_by_id(session, link_id)
 
                 if not url:
@@ -7314,7 +7314,7 @@ def create_social_router(
         from txwtf.core import links as link_service
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 success = await link_service.delete_shortened_url(
                     session=session,
                     url_id=link_id,
@@ -7348,7 +7348,7 @@ def create_social_router(
             raise HTTPException(400, "URL is required")
 
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 shortened = await link_service.create_shortened_url(
                     session=session,
                     original_url=url,
@@ -7593,7 +7593,7 @@ def create_social_router(
         unicode (standard) emojis there is no image, so a 404 is returned.
         """
         async with map_txwtf_errors():
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 emoji = await social.get_emoji_by_id(session, emoji_id)
                 if emoji is None or not emoji.url or not emoji.enabled:
                     raise HTTPException(status_code=404, detail="Emoji image not found")

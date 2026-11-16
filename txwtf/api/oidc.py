@@ -43,7 +43,7 @@ from txwtf.core import (
 )
 from txwtf.core import fed_auth
 from txwtf.core.codes import SystemLogEventCode
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.defaults import DEFAULT_JWT_ALGORITHM
 from txwtf.core.errors import FederationError, TXWTFError
 from txwtf.core.model import AuthorizedSession, User
@@ -84,7 +84,7 @@ def get_oidc_router(
     @router.get("/.well-known/openid-configuration")
     async def openid_configuration():
         """Return this deployment's OpenID Provider metadata document."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             config = await oidc.openid_configuration(session)
         return JSONResponse(
             content=config,
@@ -95,7 +95,7 @@ def get_oidc_router(
     @router.get("/.well-known/jwks.json")
     async def jwks():
         """Return the JWK Set of public signing keys (ID Token verification)."""
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             keys = await oidc.oidc_jwks(session)
         return JSONResponse(
             content=keys,
@@ -415,7 +415,7 @@ async def _authenticated_user(
         return None
     try:
         payload = decode_jwt(jwt_secret, jwt_algorithm, token)
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             await authorized_session_verify(session, payload["uuid"], jwt_secret)
         return payload
     except Exception:
@@ -879,7 +879,7 @@ async def _login_page_for(
     providers: list = []
     allow_discovery = False
     try:
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             if await fed_auth.is_auth_enabled(session):
                 allow_discovery = await fed_auth.allow_discovery(session)
                 providers = [
@@ -1341,7 +1341,7 @@ def get_oidc_flow_router(
         params = _params_from(locals())
         prompts = set((prompt or "").split())
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, scope_str, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -1355,7 +1355,7 @@ def get_oidc_flow_router(
         if "none" in prompts:
             if payload is None:
                 return _prompt_none_error(params, "login_required")
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 if await _needs_reauth(session, payload, params):
                     return _prompt_none_error(params, "login_required")
                 if not _may_skip_consent(
@@ -1372,7 +1372,7 @@ def get_oidc_flow_router(
             # prompt=login forces re-authentication even with a live session.
             return await _login_page_for(engine, params, request, brand=brand)
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             if await _needs_reauth(session, payload, params):
                 # max_age exceeded: the RP asked for a fresher authentication
                 # than this session can attest to.
@@ -1427,7 +1427,7 @@ def get_oidc_flow_router(
                 engine, params, request, error="Your session expired. Please try again."
             )
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, _scope, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -1465,7 +1465,7 @@ def get_oidc_flow_router(
     async def authorize_register_form(request: Request):
         """Show the sign-up form for an in-flight authorization request."""
         params = dict(request.query_params)
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             # Validate the flow before rendering: an invalid client_id or
             # redirect_uri must fail here exactly as it does on the sign-in
             # page, rather than after the user has typed a password.
@@ -1516,7 +1516,7 @@ def get_oidc_flow_router(
             "invite_code": invite_code,
         }
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             from txwtf.core.invites import is_invite_only_mode
 
             invite_required = await is_invite_only_mode(session)
@@ -1533,7 +1533,7 @@ def get_oidc_flow_router(
                 values=echo,
             )
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, _scope, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -1619,7 +1619,7 @@ def get_oidc_flow_router(
                 engine, params, request, error="Your session expired. Please try again."
             )
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, _scope, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -1693,7 +1693,7 @@ def get_oidc_flow_router(
                 engine, params, request, error="Your session expired. Please try again."
             )
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, _scope, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -1743,7 +1743,7 @@ def get_oidc_flow_router(
         if not state:
             return _oauth_error("invalid_request", "Missing state", status_code=400)
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 req = await fed_auth.consume_auth_request(session, state)
             except FederationError as err:
@@ -1883,7 +1883,7 @@ def get_oidc_flow_router(
         payload = await _authenticated_user(request, engine, jwt_secret, jwt_algorithm)
         if payload is None:
             # Session expired between consent render and submit: restart login.
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 _client, _scope, error = await _validate_authorize(session, params)
                 if error is not None:
                     return error
@@ -1898,18 +1898,18 @@ def get_oidc_flow_router(
                 "OIDC consent rejected: CSRF validation failed (client_id=%s)",
                 client_id,
             )
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 _client, _scope, error = await _validate_authorize(session, params)
                 if error is not None:
                     return error
                 brand = _brand_of(_client)
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 user = await _load_user(session, payload["user_id"])
             username = user.username if user is not None else str(payload["user_id"])
             # Re-render consent with a fresh token rather than approving.
             return _consent_page(params, request, username, brand)
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, scope_str, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -1970,7 +1970,7 @@ def get_oidc_flow_router(
         client_id, client_secret = _parse_client_auth(request, form)
         raw_scope = form.get("scope")
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 client = await oidc_flow.authenticate_token_client(
                     session, client_id, client_secret
@@ -2049,7 +2049,7 @@ def get_oidc_flow_router(
         "sign in with your home instance" chooser -- whose forms carry the
         handle and bring the user back to consent afterwards.
         """
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, _scope, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -2058,7 +2058,7 @@ def get_oidc_flow_router(
         payload = await _authenticated_user(request, engine, jwt_secret, jwt_algorithm)
         if payload is None:
             return await _login_page_for(engine, params, request, brand=brand)
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             user = await _load_user(session, payload["user_id"])
         username = user.username if user is not None else str(payload["user_id"])
         return _consent_page(params, request, username, brand)
@@ -2103,7 +2103,7 @@ def get_oidc_flow_router(
             return _device_entry_page(
                 request, typed, error="Your session expired. Please try again."
             )
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             record = await oidc_flow.find_pending_device_authorization(session, typed)
             if record is None:
                 logger.info("OIDC device verification: unknown or expired code")
@@ -2130,7 +2130,7 @@ def get_oidc_flow_router(
         """Approve or deny a device sign-in; shared by both decision routes."""
         payload = await _authenticated_user(request, engine, jwt_secret, jwt_algorithm)
         if payload is None:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 _client, _scope, error = await _validate_authorize(session, params)
                 if error is not None:
                     return error
@@ -2138,7 +2138,7 @@ def get_oidc_flow_router(
                 engine, params, request, error="Your session expired. Sign in again."
             )
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             client, scope_str, error = await _validate_authorize(session, params)
             if error is not None:
                 return error
@@ -2227,7 +2227,7 @@ def get_oidc_flow_router(
         client_id, client_secret = _parse_client_auth(request, form)
         grant_type = form.get("grant_type")
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             device_record = None
             if grant_type == oidc_flow.DEVICE_CODE_GRANT_TYPE:
                 # Looked up BEFORE client authentication. A device polls every
@@ -2419,7 +2419,7 @@ def get_oidc_flow_router(
         form = await request.form()
         client_id, client_secret = _parse_client_auth(request, form)
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 client = await oidc_flow.authenticate_token_client(
                     session, client_id, client_secret
@@ -2447,7 +2447,7 @@ def get_oidc_flow_router(
                 "OIDC token revoked via /oauth/revoke (client_id=%s)",
                 client.client_id,
             )
-            async with get_session(engine) as audit_session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as audit_session:
                 await oidc_flow._audit(
                     audit_session,
                     SystemLogEventCode.OIDCTokenRevoked,
@@ -2466,7 +2466,7 @@ def get_oidc_flow_router(
         form = await request.form()
         client_id, client_secret = _parse_client_auth(request, form)
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 client = await oidc_flow.authenticate_token_client(
                     session, client_id, client_secret
@@ -2536,7 +2536,7 @@ def get_oidc_flow_router(
             # out, and refusing it would make the endpoint useless in its main
             # case.
             try:
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     claims = await oidc_flow.verify_id_token(
                         session, id_token_hint, verify_exp=False
                     )
@@ -2552,7 +2552,7 @@ def get_oidc_flow_router(
             # A bare client_id is enough to pick a post-logout redirect target
             # (still exact-matched against that client's allow-list) but NOT to
             # revoke anything — see below.
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 resolved_client = await oidc_flow.get_oidc_client(session, client_id)
 
         # Revoke the client's tokens for this user.
@@ -2569,7 +2569,7 @@ def get_oidc_flow_router(
         if client_is_attested and resolved_client is not None and user_id is not None:
             if hinted_user_id is None or str(user_id) == str(hinted_user_id):
                 count = 0
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     count = await oidc_flow.revoke_all_for_user_client(
                         session, user_id, resolved_client.client_id
                     )
@@ -2580,7 +2580,9 @@ def get_oidc_flow_router(
                         resolved_client.client_id,
                         user_id,
                     )
-                    async with get_session(engine) as audit_session:
+                    async with get_session(
+                        engine, user_id=SYSTEM_USER_ID
+                    ) as audit_session:
                         await oidc_flow._audit(
                             audit_session,
                             SystemLogEventCode.OIDCSessionEnded,
@@ -2647,7 +2649,7 @@ def get_oidc_flow_router(
         # Logging out has to revoke the session itself.
         if payload is not None:
             try:
-                async with get_session(engine) as session:
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                     set_session_user(session, payload["user_id"])
                     await authorized_session_deactivate(
                         session,
@@ -2688,7 +2690,7 @@ def get_oidc_flow_router(
             return unauthorized
         raw_token = auth[len("Bearer ") :].strip()
 
-        async with get_session(engine) as session:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             record = await oidc_flow.resolve_access_token(session, raw_token)
             if record is None:
                 return unauthorized

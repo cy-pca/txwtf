@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import select
 
 from txwtf.core.job_manager import BaseJobManager, JobState
-from txwtf.core.db import get_session
+from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.stats import compute_all_stats
 from txwtf.core.codes import SystemLogEventCode
 from txwtf.core.model import (
@@ -125,7 +125,7 @@ class StatsJobManager(BaseJobManager):
             f"Computing stats for periods: {self._hours_list}"
         )
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             # Compute stats for all configured periods
             results = await compute_all_stats(session, self._hours_list)
 
@@ -252,7 +252,7 @@ class UserStatusJobManager(BaseJobManager):
         transitions = 0
         checked = 0
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             away_timeout = await get_away_timeout_minutes(session)
             now = datetime.now(timezone.utc)
 
@@ -388,14 +388,14 @@ class PostExpirationJobManager(BaseJobManager):
         )
 
         deleted = 0
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             expired_ids = await get_expired_post_ids(session, limit=self._batch_limit)
 
         for post_id in expired_ids:
             # Use a fresh session per post so one failure doesn't roll back
             # the whole batch.
             try:
-                async with get_session(self._engine) as session:
+                async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
                     if await expire_post(session, post_id):
                         deleted += 1
             except Exception as exc:  # pragma: no cover - defensive
@@ -403,12 +403,12 @@ class PostExpirationJobManager(BaseJobManager):
 
         # Expire disappearing direct messages (same cadence).
         dms_deleted = 0
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             expired_dm_ids = await get_expired_dm_ids(session, limit=self._batch_limit)
 
         for dm_id in expired_dm_ids:
             try:
-                async with get_session(self._engine) as session:
+                async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
                     if await expire_dm(session, dm_id):
                         dms_deleted += 1
             except Exception as exc:  # pragma: no cover - defensive
@@ -417,7 +417,7 @@ class PostExpirationJobManager(BaseJobManager):
         # Clear expired promotion flags (same cadence as disappearing posts).
         promotions_cleared = 0
         try:
-            async with get_session(self._engine) as session:
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
                 promotions_cleared = await expire_promotions(
                     session, limit=self._batch_limit
                 )
@@ -518,7 +518,7 @@ class ContentRetentionJobManager(BaseJobManager):
         except Exception:  # pragma: no cover - storage optional
             storage = None
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             result = await content_retention.sweep_all(session, storage=storage)
 
         if (
@@ -622,7 +622,7 @@ class MonetizationPayoutJobManager(BaseJobManager):
         )
         from txwtf.core.scrip import get_monetization_settings
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             settings = await get_monetization_settings(session)
             try:
                 interval_hours = int(settings.get("revenue_share_interval_hours", 24))
@@ -940,7 +940,7 @@ class WalletJobManager(BaseJobManager):
         return status
 
     async def _enabled_currencies(self) -> List[str]:
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             stmt = select(WalletConfig).where(WalletConfig.enabled == True)
             result = await session.exec(stmt)
             return [cfg.currency_symbol for cfg in result.all()]
@@ -995,13 +995,13 @@ class WalletJobManager(BaseJobManager):
     async def _run_scan_deposits(self, currency_symbol: Optional[str]) -> None:
         if not currency_symbol:
             raise ValueError("currency_symbol required for deposit scan job")
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             await process_incoming_deposits(session, currency_symbol)
 
     async def _run_update_confirmations(self, currency_symbol: Optional[str]) -> None:
         if not currency_symbol:
             raise ValueError("currency_symbol required for confirmation job")
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             config = await get_wallet_config(
                 session, currency_symbol, require_enabled=False
             )
@@ -1014,7 +1014,7 @@ class WalletJobManager(BaseJobManager):
     async def _run_process_withdrawals(self, currency_symbol: Optional[str]) -> None:
         if not currency_symbol:
             raise ValueError("currency_symbol required for withdrawal job")
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             stmt = (
                 select(ExternalWithdrawal)
                 .where(
@@ -1032,7 +1032,7 @@ class WalletJobManager(BaseJobManager):
                 await process_approved_withdrawal(session, withdrawal)
 
     async def _run_cleanup_codes(self) -> None:
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             service = EmailService(session)
             await service.cleanup_expired_codes()
 
@@ -1129,7 +1129,7 @@ class QuotaContractJobManager(BaseJobManager):
     async def _execute_job(self) -> Dict[str, Any]:
         from txwtf.core.scrip import run_quota_contract_charges
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             summary = await run_quota_contract_charges(session)
             await session.commit()
             return summary
@@ -1204,7 +1204,7 @@ class FederationOutboxJobManager(BaseJobManager):
         from txwtf.core import federation as fed
         from txwtf.core import fed_outbound
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             if not await fed.is_federation_enabled(session):
                 return {"ran": False, "reason": "federation_disabled"}
             summary = await fed_outbound.drain_outbox(session, limit=self._batch_limit)
@@ -1287,7 +1287,7 @@ class FederationReconcileJobManager(BaseJobManager):
         from txwtf.core import federation as fed
         from txwtf.core import fed_value
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             if not await fed.is_federation_enabled(session):
                 return {"ran": False, "reason": "federation_disabled"}
             rows = await fed_value.reconcile_reserves(session)
