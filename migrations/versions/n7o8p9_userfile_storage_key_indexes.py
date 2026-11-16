@@ -7,7 +7,7 @@ Guarded like the other additions: fresh deployments get their schema from
 SQLModel metadata (``txwtf init-db``), so the indexes may already exist.
 
 Revision ID: n7o8p9
-Revises: l5m6n7
+Revises: m6n7o8
 Create Date: 2026-11-16
 """
 
@@ -18,7 +18,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "n7o8p9"
-down_revision: Union[str, None] = "l5m6n7"
+down_revision: Union[str, None] = "m6n7o8"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
