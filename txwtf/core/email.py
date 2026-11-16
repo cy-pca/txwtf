@@ -813,9 +813,10 @@ class EmailService:
 
         code = self._generate_code(config.verification_code_length)
         # SECURITY: hash the code with the keyed+salted scheme shared with the
-        # rest of core (HMAC-SHA256 keyed by TXWTF_API_JWT_SECRET + a per-record
-        # salt), so a database leak alone cannot brute-force these low-entropy
-        # (6-digit) email-verification / withdrawal-2FA codes offline. The
+        # rest of core (HMAC-SHA256 keyed from the JWT secret, see
+        # core.set_code_hmac_key, + a per-record salt), so a database leak
+        # alone cannot brute-force these low-entropy (6-digit)
+        # email-verification / withdrawal-2FA codes offline. The
         # stored value is ``"<salt>$<digest>"`` and fits the String(128) column.
         from txwtf.core import _hash_verification_code
 

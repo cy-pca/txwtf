@@ -283,6 +283,13 @@ class User(SystemObject, table=True):
     email_verification_code_expires: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
+    # Wrong guesses against the pending email_verification_code. The code is
+    # burned once this reaches core.EMAIL_VERIFY_MAX_ATTEMPTS, and a new code
+    # starts the count again.
+    email_verification_attempts: int = Field(
+        default=0,
+        sa_column=Column(Integer(), nullable=False, server_default="0"),
+    )
     last_notification_email_time: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )

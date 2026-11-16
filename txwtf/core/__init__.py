@@ -141,23 +141,55 @@ def gen_secret() -> str:
     return hash(str(secrets.SystemRandom().getrandbits(128)))
 
 
+# Set by the API factory (create_app) from the JWT secret it runs with; see
+# set_code_hmac_key. Takes precedence over the environment.
+_CODE_HMAC_KEY: Optional[str] = None
+
+# Wrong guesses allowed against a user's pending email-verification code
+# before it is burned. Matches EmailVerification.max_attempts.
+EMAIL_VERIFY_MAX_ATTEMPTS = 5
+
+
+def set_code_hmac_key(secret: Optional[str]) -> None:
+    """Key verification-code hashes from the server's JWT secret.
+
+    The key is derived from ``secret`` rather than being the secret itself, so
+    the two uses stay separate. ``None`` or ``""`` clears it, and
+    :func:`_code_hmac_key` falls back to the environment.
+    """
+    global _CODE_HMAC_KEY
+    _CODE_HMAC_KEY = _derive_code_hmac_key(secret) if secret else None
+
+
+def _derive_code_hmac_key(secret: str) -> str:
+    return hmac.new(secret.encode(), b"txwtf verification codes", sha256).hexdigest()
+
+
 def _code_hmac_key() -> str:
     """Return a stable server-side secret used to key verification-code hashes.
 
-    Prefers ``TXWTF_API_JWT_SECRET`` so that a database leak alone cannot
-    brute-force low-entropy (6-digit) verification/reset codes offline. When it
-    is unset, returns ``""`` and :func:`_hash_verification_code` degrades to a
+    A keyed hash means a database leak alone cannot brute-force low-entropy
+    (6-digit) verification/reset codes offline. The key is the one
+    :func:`set_code_hmac_key` installed (create_app does so with its JWT
+    secret, however that secret was supplied), else one derived from
+    ``TXWTF_API_JWT_SECRET`` or ``TXWTF_JWT_SECRET``. With none of these it
+    returns ``""`` and :func:`_hash_verification_code` degrades to a
     per-record salted SHA-256 (which still defeats rainbow tables and removes
     plaintext-at-rest). We intentionally do NOT fall back to a random
     per-process default, since that would make stored hashes unverifiable
     across workers/restarts.
     """
+    if _CODE_HMAC_KEY:
+        return _CODE_HMAC_KEY
     try:
         from decouple import config
 
-        return config("TXWTF_API_JWT_SECRET", default="") or ""
+        secret = config("TXWTF_API_JWT_SECRET", default="") or config(
+            "TXWTF_JWT_SECRET", default=""
+        )
     except Exception:  # pragma: no cover - defensive
         return ""
+    return _derive_code_hmac_key(secret) if secret else ""
 
 
 def _hash_verification_code(
@@ -2492,6 +2524,7 @@ async def generate_email_verification_code(
     user.email_verification_code_expires = datetime.now(timezone.utc) + timedelta(
         hours=24
     )
+    user.email_verification_attempts = 0
     session.add(user)
     await session.commit()
     await session.refresh(user)
@@ -2576,6 +2609,13 @@ async def generate_email_verification_code(
     return code
 
 
+def _burn_email_verification_code(user: User) -> None:
+    """Clear a user's pending email-verification code and its attempt count."""
+    user.email_verification_code = None
+    user.email_verification_code_expires = None
+    user.email_verification_attempts = 0
+
+
 async def verify_email_code(
     session: AsyncSession,
     user_id: int,
@@ -2603,17 +2643,28 @@ async def verify_email_code(
         if datetime.now(timezone.utc) > expires:
             raise UserError(ErrorCode.InvalidInput, "Verification code has expired")
 
+    # Already out of guesses (the code is burned on the failure that reaches
+    # the cap, so this only catches a row left over from before the cap).
+    if (user.email_verification_attempts or 0) >= EMAIL_VERIFY_MAX_ATTEMPTS:
+        _burn_email_verification_code(user)
+        session.add(user)
+        await session.commit()
+        raise UserError(ErrorCode.InvalidInput, "Invalid verification code")
+
     # SECURITY: the stored value is a keyed/salted hash (see
-    # generate_email_verification_code), so compare in constant time rather
-    # than comparing plaintext. NOTE: the User row has no attempts column, so
-    # a per-code lockout cannot be enforced here without a schema change; the
-    # EmailVerification-backed flows (email.py / withdrawal 2FA) do enforce it.
-    if not _verify_verification_code(code, user.email_verification_code):
+    # generate_email_verification_code), so compare in constant time. Every
+    # wrong guess counts against this code, and the code is burned once
+    # EMAIL_VERIFY_MAX_ATTEMPTS is reached, as confirm_password_reset does.
+    if not _verify_verification_code(code or "", user.email_verification_code):
+        user.email_verification_attempts = (user.email_verification_attempts or 0) + 1
+        if user.email_verification_attempts >= EMAIL_VERIFY_MAX_ATTEMPTS:
+            _burn_email_verification_code(user)
+        session.add(user)
+        await session.commit()
         raise UserError(ErrorCode.InvalidInput, "Invalid verification code")
 
     user.email_verified = True
-    user.email_verification_code = None
-    user.email_verification_code_expires = None
+    _burn_email_verification_code(user)
     session.add(user)
     await session.commit()
     await session.refresh(user)
