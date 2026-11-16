@@ -28,7 +28,12 @@ SETTING_KEY_NAME = "encryption_key"
 
 async def get_or_create_key(session) -> bytes:
     """Return the current Fernet key, creating one if missing."""
-    existing = await get_setting(session, SETTING_PARENT, SETTING_KEY_NAME, default="")
+    # An internal read of a fixed system setting. miab.encryption_key is a
+    # secret setting, which caller-facing reads below SettingRead may not see,
+    # and the mailbox routes run this under the mailbox owner's session.
+    existing = await get_setting(
+        session, SETTING_PARENT, SETTING_KEY_NAME, default="", check_ownership=False
+    )
     if existing:
         return existing.encode("utf-8")
     new_key = Fernet.generate_key()
