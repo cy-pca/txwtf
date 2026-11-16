@@ -422,7 +422,9 @@ async def process_inbound(
     # the self-asserted origin to the peer that actually signed this delivery so
     # spoofed attributions (and the local notifications they would trigger) are
     # rejected before anything is stored or notified.
-    fed.verify_origin_authority(envelope, verified_peer_domain=peer.domain)
+    await fed.check_origin_authority(
+        session, envelope, verified_peer_domain=peer.domain
+    )
     actor_domain = fed.address_domain(envelope.get("actor"))
     if actor_domain is not None and actor_domain != (
         (envelope.get("origin") or "").strip().lower()

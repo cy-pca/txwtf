@@ -139,8 +139,14 @@ class _MultiDomainTest(unittest.IsolatedAsyncioTestCase):
             await self._start_domain(name)
         await self._mesh()
         fed_search.reset_state()
+        # Relay receivers fetch an origin's key from the origin itself; route
+        # those fetches over the in-process mesh too.
+        fed.reset_origin_key_cache()
+        fed.set_key_fetch_transport(self._key_fetch)
 
     async def asyncTearDown(self):
+        fed.set_key_fetch_transport(None)
+        fed.reset_origin_key_cache()
         for d in self.domains.values():
             if d.client is not None:
                 await d.client.aclose()
@@ -235,6 +241,15 @@ class _MultiDomainTest(unittest.IsolatedAsyncioTestCase):
             "status_code": resp.status_code,
             "body": _safe_json(resp),
         }
+
+    async def _key_fetch(self, url):
+        """Key fetch for relayed envelopes (fed.resolve_origin_key)."""
+        parsed = urlparse(url)
+        if parsed.hostname not in self.domains:
+            return None
+        client, path = self._route(url)
+        resp = await client.get(path)
+        return resp.json() if resp.is_success else None
 
     async def _search_fetch(self, url, headers, params):
         """FetchFn for federated_search live fan-out."""

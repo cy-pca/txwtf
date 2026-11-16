@@ -23,6 +23,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -328,12 +330,47 @@ def build_envelope(
     return envelope
 
 
+# Envelope fields no relay changes. The origin signs these, so a relayed
+# envelope still proves who authored it after every hop has re-signed the
+# routing fields (``path``, ``hops``, ``ttl``). The payload is covered through
+# ``digest``, which propagation checks against the payload.
+ORIGIN_SIGNED_FIELDS = (
+    "object_id",
+    "origin",
+    "activity",
+    "type",
+    "actor",
+    "audience",
+    "created_at",
+    "ref",
+    "digest",
+)
+
+
+def _origin_signing_bytes(envelope: Dict[str, Any]) -> bytes:
+    return _canonical_bytes({k: envelope.get(k) for k in ORIGIN_SIGNED_FIELDS})
+
+
 def sign_envelope(
     envelope: Dict[str, Any], private_key: Ed25519PrivateKey, key_id: str
 ) -> Dict[str, Any]:
-    """Attach an Ed25519 signature over the canonical envelope bytes."""
-    signature = private_key.sign(_envelope_signing_bytes(envelope))
+    """Attach an Ed25519 signature over the canonical envelope bytes.
+
+    When the signer is the envelope's origin it also attaches
+    ``origin_signature`` over :data:`ORIGIN_SIGNED_FIELDS`. A relay signing
+    with its own key keeps the origin's signature as it is.
+    """
     envelope = dict(envelope)
+    origin = (envelope.get("origin") or "").strip().lower()
+    if origin and signer_domain_from_key_id(key_id) == origin:
+        envelope["origin_signature"] = {
+            "key_id": key_id,
+            "alg": SIGNATURE_ALG,
+            "sig": base64.b64encode(
+                private_key.sign(_origin_signing_bytes(envelope))
+            ).decode("ascii"),
+        }
+    signature = private_key.sign(_envelope_signing_bytes(envelope))
     envelope["signature"] = {
         "key_id": key_id,
         "alg": SIGNATURE_ALG,
@@ -381,6 +418,28 @@ def verify_envelope(envelope: Dict[str, Any], public_pem: str) -> bool:
         return False
 
 
+def verify_origin_signature(envelope: Dict[str, Any], public_pem: str) -> bool:
+    """Whether ``origin_signature`` is the origin's valid signature over
+    :data:`ORIGIN_SIGNED_FIELDS`, checked against ``public_pem``."""
+    sig_block = envelope.get("origin_signature")
+    if not isinstance(sig_block, dict) or not sig_block.get("sig"):
+        return False
+    if sig_block.get("alg", SIGNATURE_ALG) != SIGNATURE_ALG:
+        return False
+    try:
+        public_key = serialization.load_pem_public_key(public_pem.encode("utf-8"))
+        signature = base64.b64decode(sig_block["sig"])
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(public_key, Ed25519PublicKey):
+        return False
+    try:
+        public_key.verify(signature, _origin_signing_bytes(envelope))
+        return True
+    except InvalidSignature:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Origin authority — bind self-asserted attribution to the authenticated peer
 # ---------------------------------------------------------------------------
@@ -409,6 +468,7 @@ def verify_origin_authority(
     envelope: Dict[str, Any],
     *,
     verified_peer_domain: Optional[str],
+    origin_public_key: Optional[str] = None,
 ) -> None:
     """Bind an inbound envelope's self-asserted ``origin`` to the peer that
     actually delivered (and signed) it.
@@ -429,7 +489,11 @@ def verify_origin_authority(
       the transport/envelope signature already proves authorship.
     * Otherwise the delivery is a **relay/transit**: the envelope must evidence a
       genuine route — ``origin`` at the head of ``path`` and the delivering peer
-      present on ``path`` (a hop may only vouch for a route it is itself on).
+      present on ``path`` (a hop may only vouch for a route it is itself on) —
+      and carry the origin's own ``origin_signature``, which must verify
+      against ``origin_public_key``. The route alone is self-asserted by the
+      relaying peer, so it cannot prove authorship. Callers resolve the key
+      with :func:`check_origin_authority`; without one a relay is refused.
 
     When ``verified_peer_domain`` is falsy (no authenticated peer to bind
     against, e.g. an internal call) only the origin/Object-ID consistency is
@@ -452,18 +516,10 @@ def verify_origin_authority(
         return  # no authenticated peer supplied — consistency only
     if origin == vpd:
         return  # direct delivery: transport signature proves authorship
-    # Relay/transit: only accept an origin the delivering peer can plausibly
-    # vouch for (it must be on the advertised route, and the route must start at
-    # the claimed origin), so a hop cannot rewrite attribution to an arbitrary
-    # domain by re-signing.
-    #
-    # TODO(security): the ``path`` is still self-asserted by the relaying peer —
-    # a trusted peer can forge a plausible route to inject an origin it does not
-    # actually speak for (non-peer transit origin verification / trusted-peer
-    # route hijack). Closing this needs end-to-end origin-key distribution so the
-    # origin's own signature (not the last hop's re-sign) proves authorship, plus
-    # ROA-style per-route entitlement. Requires architectural work; tracked
-    # separately.
+    # Relay/transit: the delivering peer must be on a route that starts at the
+    # claimed origin, and the origin itself must have signed the object. The
+    # route is self-asserted by the relaying peer, so it is not proof on its
+    # own: a trusted peer could forge [victim, itself].
     path = [str(d).strip().lower() for d in (envelope.get("path") or []) if d]
     if not path or path[0] != origin:
         raise FederationError(
@@ -475,6 +531,147 @@ def verify_origin_authority(
             ErrorCode.FederationAuthorityViolation,
             f"Relaying peer {vpd} is not on the envelope path",
         )
+    sig_block = envelope.get("origin_signature")
+    sig_key_id = sig_block.get("key_id") if isinstance(sig_block, dict) else None
+    try:
+        sig_domain = signer_domain_from_key_id(sig_key_id or "")
+    except FederationError:
+        sig_domain = None
+    if sig_domain != origin:
+        raise FederationError(
+            ErrorCode.FederationAuthorityViolation,
+            f"Relayed envelope from {origin} has no origin signature",
+        )
+    if not origin_public_key or not verify_origin_signature(
+        envelope, origin_public_key
+    ):
+        raise FederationError(
+            ErrorCode.FederationAuthorityViolation,
+            f"Relayed envelope's origin signature does not verify for {origin}",
+        )
+
+
+# Origin keys for relayed envelopes. A relay receiver may not peer with the
+# origin, so the key named by ``origin_signature.key_id`` is fetched from the
+# origin itself (``https://<origin>/federation/keys/<fingerprint>``, over
+# HTTPS, so the origin's own domain vouches for it) and checked against the
+# fingerprint in the key id. Fetched keys are cached per process.
+_ORIGIN_KEY_TTL_SECONDS = 24 * 3600
+_ORIGIN_KEY_FAILURE_TTL_SECONDS = 60
+_ORIGIN_KEY_MAX_BYTES = 16 * 1024
+_origin_key_cache: Dict[str, Tuple[Optional[str], float]] = {}
+_KEY_DOMAIN_RE = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)+"
+)
+_KEY_FP_RE = re.compile(r"[0-9a-f]{16}")
+
+# Optional ``async fetch(url) -> dict | None`` used instead of an HTTPS GET.
+# Tests route it over the in-process ASGI mesh; production leaves it None.
+_key_fetch_transport = None
+
+
+def set_key_fetch_transport(fn) -> None:
+    """Install (or clear) the transport used to fetch origin keys."""
+    global _key_fetch_transport
+    _key_fetch_transport = fn
+
+
+def reset_origin_key_cache() -> None:
+    _origin_key_cache.clear()
+
+
+async def _fetch_key_document(url: str) -> Optional[Dict[str, Any]]:
+    if _key_fetch_transport is not None:
+        return await _key_fetch_transport(url)
+    from txwtf.core import net_guard
+
+    resp = await net_guard.safe_get(
+        url, max_bytes=_ORIGIN_KEY_MAX_BYTES, allow_schemes=("https",)
+    )
+    if resp.status_code != 200:
+        return None
+    return resp.json()
+
+
+async def resolve_origin_key(session: AsyncSession, key_id: str) -> Optional[str]:
+    """The public key PEM for ``key_id`` (``<domain>/keys/<fingerprint>``).
+
+    Our own key, then a known peer's key when its fingerprint matches, then a
+    cached or freshly fetched key published by the domain itself. Returns
+    ``None`` for a blocked domain, a malformed key id, or a key that cannot be
+    fetched or does not match its fingerprint.
+    """
+    try:
+        domain = signer_domain_from_key_id(key_id)
+    except FederationError:
+        return None
+    fingerprint = key_id.rsplit("/", 1)[-1]
+    if key_id != f"{domain}/keys/{fingerprint}":
+        return None
+    # Both end up in a URL we fetch, so allow only a hostname and a hex
+    # fingerprint (no userinfo, port, path or query smuggled in).
+    if not _KEY_DOMAIN_RE.fullmatch(domain) or not _KEY_FP_RE.fullmatch(fingerprint):
+        return None
+
+    if domain == (await get_local_domain(session) or "").strip().lower():
+        pem = await get_public_key_pem(session)
+        return pem if key_fingerprint(pem) == fingerprint else None
+
+    peer = await get_peer(session, domain)
+    if peer is not None:
+        if peer.status == FederatedPeerStatus.BLOCKED:
+            return None
+        if peer.public_key and key_fingerprint(peer.public_key) == fingerprint:
+            return peer.public_key
+
+    now = time.monotonic()
+    cached = _origin_key_cache.get(key_id)
+    if cached is not None:
+        pem, expires = cached
+        if now < expires:
+            return pem
+
+    pem = None
+    try:
+        doc = await _fetch_key_document(
+            f"https://{domain}/federation/keys/{fingerprint}"
+        )
+        candidate = doc.get("public_key") if isinstance(doc, dict) else None
+        if (
+            isinstance(candidate, str)
+            and key_fingerprint(candidate) == fingerprint
+            and (doc.get("key_id") or "").strip().lower() == key_id
+        ):
+            pem = candidate
+    except Exception as exc:  # noqa: BLE001 -- unreachable or malformed origin
+        logger.info("Could not fetch origin key %s: %s", key_id, exc)
+    ttl = _ORIGIN_KEY_TTL_SECONDS if pem else _ORIGIN_KEY_FAILURE_TTL_SECONDS
+    _origin_key_cache[key_id] = (pem, now + ttl)
+    return pem
+
+
+async def check_origin_authority(
+    session: AsyncSession,
+    envelope: Dict[str, Any],
+    verified_peer_domain: Optional[str] = None,
+) -> None:
+    """:func:`verify_origin_authority`, resolving the origin's key for a
+    relayed envelope (see :func:`resolve_origin_key`)."""
+    origin = (envelope.get("origin") or "").strip().lower()
+    vpd = (verified_peer_domain or "").strip().lower()
+    origin_public_key = None
+    if vpd and origin and origin != vpd:
+        sig_block = envelope.get("origin_signature")
+        key_id = sig_block.get("key_id") if isinstance(sig_block, dict) else None
+        if isinstance(key_id, str):
+            origin_public_key = await resolve_origin_key(
+                session, key_id.strip().lower()
+            )
+    verify_origin_authority(
+        envelope,
+        verified_peer_domain=vpd,
+        origin_public_key=origin_public_key,
+    )
 
 
 # ---------------------------------------------------------------------------

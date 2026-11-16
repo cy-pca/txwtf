@@ -1001,8 +1001,8 @@ async def receive_transfer(
             f"Transfer sender {sender!r} is not from the envelope origin "
             f"{origin or '<unset>'}",
         )
-    fed.verify_origin_authority(
-        envelope, verified_peer_domain=_norm_domain(peer.domain)
+    await fed.check_origin_authority(
+        session, envelope, verified_peer_domain=_norm_domain(peer.domain)
     )
 
     local_domain = await fed.get_local_domain(session)
