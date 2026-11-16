@@ -7143,6 +7143,11 @@ def create_app(
                 "(This is a hard error when TXWTF_ENV=production.)"
             )
             jwt_secret = gen_secret()
+    # Verification and reset codes are stored as hashes keyed from this
+    # secret, so key them from the secret the app actually runs with, however
+    # it was supplied (argument, --jwt-secret/TXWTF_JWT_SECRET, or
+    # TXWTF_API_JWT_SECRET).
+    txwtf.core.set_code_hmac_key(jwt_secret)
     if db_url is None:
         db_url = config("TXWTF_API_DB_URL", default="sqlite+aiosqlite://")
     if use_null_pool is None:
