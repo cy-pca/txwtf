@@ -354,6 +354,14 @@ class TestE2EEDMTransitRelay(_MultiDomainTest):
             env["path"] = list(path)
         return env
 
+    async def _signed_by_origin(self, env):
+        """Sign ``env`` as its origin does, which also attaches the origin
+        signature a transit receiver verifies."""
+        d = self.domains[env["origin"]]
+        async with get_session(d.engine) as s:
+            priv, pub = await fed.get_or_create_signing_key(s)
+        return fed.sign_envelope(env, priv, fed.build_key_id(env["origin"], pub))
+
     async def _count_inbound(self, name, object_id):
         d = self.domains[name]
         async with get_session(d.engine) as s:
@@ -369,8 +377,10 @@ class TestE2EEDMTransitRelay(_MultiDomainTest):
     async def test_transit_relay_forwards_to_home(self):
         """beta transits an opaque DM for carol@gamma; gamma stores + notifies."""
         carol = await self._mk_user("gamma.example", "carol")
-        env = self._dm_envelope(
-            sender="alice@alpha.example", recipient="carol@gamma.example"
+        env = await self._signed_by_origin(
+            self._dm_envelope(
+                sender="alice@alpha.example", recipient="carol@gamma.example"
+            )
         )
         beta = self.domains["beta.example"]
         async with get_session(beta.engine) as s:
@@ -431,8 +441,10 @@ class TestE2EEDMTransitRelay(_MultiDomainTest):
     async def test_transit_relay_duplicate_not_reforwarded(self):
         """Re-transiting the same Object-ID dedups instead of double-forwarding."""
         carol = await self._mk_user("gamma.example", "carol")
-        env = self._dm_envelope(
-            sender="alice@alpha.example", recipient="carol@gamma.example"
+        env = await self._signed_by_origin(
+            self._dm_envelope(
+                sender="alice@alpha.example", recipient="carol@gamma.example"
+            )
         )
         beta = self.domains["beta.example"]
         async with get_session(beta.engine) as s:

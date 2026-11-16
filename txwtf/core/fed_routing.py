@@ -270,10 +270,15 @@ async def ranked_next_hops(
         if existing is None or key < existing[0]:
             candidates[nh] = (key, peer)
 
-    # Implicit direct route: the destination is a direct peer.
+    # Implicit direct route: the destination is a direct peer. Then it is the
+    # only route: learned routes to it come from third parties, which
+    # import_advertisement no longer accepts for such a destination, and any
+    # learned before must not outrank the authenticated peering.
     direct = peers.get(dest_domain)
     if direct is not None and _eligible_peer(direct):
         _consider(dest_domain, 1, direct.effective_trust)
+        ordered = sorted(candidates.values(), key=lambda item: item[0])
+        return [peer for _key, peer in ordered]
 
     # Learned path-vector routes.
     for route in await _routes_to(session, dest_domain):
@@ -346,6 +351,16 @@ async def import_advertisement(
         return None  # not a peer we have a relationship with
     if not trustmod.passes_trust_gate(peer.effective_trust):
         return None  # neighbor below the trust floor — ignore its advertisements
+
+    # Per-destination entitlement: a destination we can reach over a direct,
+    # authenticated peering may only be advertised by itself. Any other
+    # neighbor claiming a path to it is either redundant or a hijack (a route
+    # with a higher LOCAL_PREF would otherwise win over the direct peering), so
+    # it is refused. Withdrawals still go through, to clear an older route.
+    if dest_domain != neighbor and not withdrawn:
+        dest_peer = await fed.get_peer(session, dest_domain)
+        if dest_peer is not None and _eligible_peer(dest_peer):
+            return None
 
     origin_domain = _norm(origin_domain) or dest_domain
     route = await get_route(session, dest_domain, neighbor)

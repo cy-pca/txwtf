@@ -327,8 +327,10 @@ async def receive_remote_media_grant(
             f"Media grant owner {owner!r} is not from the envelope origin "
             f"{origin or '<unset>'}",
         )
-    fed.verify_origin_authority(
-        envelope, verified_peer_domain=_norm_domain(verified_peer_domain or "")
+    await fed.check_origin_authority(
+        session,
+        envelope,
+        verified_peer_domain=_norm_domain(verified_peer_domain or ""),
     )
 
     local_user = (
