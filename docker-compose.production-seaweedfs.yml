@@ -1,0 +1,97 @@
+# Docker Compose configuration for TX.WTF Production with SeaweedFS S3 storage
+#
+# This file extends the production deployment with SeaweedFS (Apache-2.0)
+# S3-compatible object storage for file attachments: a single-node
+# `weed server -s3` (master + volume + filer + S3 gateway in one container).
+# https://github.com/seaweedfs/seaweedfs
+#
+# Usage:
+#   docker compose -f docker-compose.production.yml -f docker-compose.production-seaweedfs.yml --env-file .env.production up -d
+#   (or ./scripts/deploy-production.sh --with-seaweedfs; first time:
+#    ./scripts/deploy-production.sh --init-seaweedfs)
+#
+# Credentials: SeaweedFS reads its S3 identities from a JSON file mounted at
+# /etc/seaweedfs/s3.json (default ./seaweedfs/s3.production.json, which is
+# git-ignored; `deploy-production.sh --init-seaweedfs` writes it). The backend
+# uses the same pair from TXWTF_STORAGE_S3_ACCESS_KEY/_SECRET_KEY in
+# .env.production. Moving off Garage: docs/SEAWEEDFS_MIGRATION.md.
+#
+
+services:
+  # SeaweedFS S3-compatible object storage
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.48
+    container_name: txwtf-prod-seaweedfs
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # The image's entrypoint adds -dir=/data -volume.max=0
+    # -master.volumeSizeLimitMB=1024 and drops to the `seaweed` user.
+    # -master.telemetry=false: no usage reports to telemetry.seaweedfs.com.
+    command: server -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -master.telemetry=false
+    ports:
+      # Bind to localhost only by default (the backend reaches it in-network)
+      - "${SEAWEEDFS_S3_HOST_PORT:-127.0.0.1:8333}:8333"
+    volumes:
+      - txwtf-prod-seaweedfs-data:/data
+      # Long syntax so a missing file is a compose error rather than an
+      # empty directory created in its place.
+      - type: bind
+        source: ${SEAWEEDFS_S3_CONFIG:-./seaweedfs/s3.production.json}
+        target: /etc/seaweedfs/s3.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - txwtf-prod
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+
+  # One-shot: create the uploads bucket if it does not exist yet
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:4.48
+    container_name: txwtf-prod-seaweedfs-init
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    environment:
+      BUCKET_NAME: "${TXWTF_STORAGE_S3_BUCKET:-txwtf-uploads}"
+    volumes:
+      - ./scripts/seaweedfs-init.sh:/seaweedfs-init.sh:ro
+    entrypoint: ["/bin/sh", "/seaweedfs-init.sh"]
+    restart: "no"
+    networks:
+      - txwtf-prod
+
+  # Override backend to use SeaweedFS S3
+  backend:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs-init:
+        condition: service_completed_successfully
+    environment:
+      # S3 storage backend configuration
+      TXWTF_STORAGE_BACKEND: "s3"
+      TXWTF_STORAGE_S3_BUCKET: "${TXWTF_STORAGE_S3_BUCKET:-txwtf-uploads}"
+      # SeaweedFS accepts any SigV4 region
+      TXWTF_STORAGE_S3_REGION: "${TXWTF_STORAGE_S3_REGION:-us-east-1}"
+      TXWTF_STORAGE_S3_ACCESS_KEY: "${TXWTF_STORAGE_S3_ACCESS_KEY:?TXWTF_STORAGE_S3_ACCESS_KEY is required}"
+      TXWTF_STORAGE_S3_SECRET_KEY: "${TXWTF_STORAGE_S3_SECRET_KEY:?TXWTF_STORAGE_S3_SECRET_KEY is required}"
+      TXWTF_STORAGE_S3_ENDPOINT_URL: "http://seaweedfs:8333"
+      TXWTF_STORAGE_S3_PUBLIC_URL: "${TXWTF_STORAGE_S3_PUBLIC_URL:-}"
+
+volumes:
+  txwtf-prod-seaweedfs-data:
+    name: txwtf-prod-seaweedfs-data

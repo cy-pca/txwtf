@@ -1,0 +1,152 @@
+name: cvcpkg publish
+
+# Builds txwtf-client-cp311/-cp312/-cp313 and txwtf-cp312 from this checkout
+# (recipes/) and publishes them to cvcpkg.org under the private organization
+# `atxcf`.
+#
+#   - push of a v* tag: build, pack and publish. The tag must equal the
+#     version in pyproject.toml and in every recipes/*/recipe.yaml.
+#   - workflow_dispatch: build and pack only (bundles kept as an artifact);
+#     with `publish` ticked and run from a v* tag, publish as well.
+#
+# Owner-side prerequisites: the `atxcf` organization on cvcpkg.org, a
+# publisher token for it in the repository secret CVCPKG_PUBLISHER_TOKEN, and
+# the `cvcpkg-publish` label on the catx-03 runners.
+#
+# The recipes are never pushed to the server: `cvcpkg recipe push` of a
+# vendored-source recipe uploads the whole source tree of this private
+# repository. Consumers resolve them from a checkout of recipes/.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to cvcpkg.org (run from a v* tag). Unticked: build and pack only."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cvcpkg-publish
+  cancel-in-progress: false
+
+env:
+  # cy-pca/cvcpkg master, 2026-10-12 (keep in step with cvcpkg-validate.yml).
+  CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+  CVCPKG_SERVER: https://cvcpkg.org
+  CVCPKG_ORG: atxcf
+  CVC_JOBS: "4"
+
+jobs:
+  publish:
+    name: Build, pack and publish
+    timeout-minutes: 120
+    runs-on: [self-hosted, Linux, X64, cvcpkg-publish]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Keep pip/cvcpkg scratch, the build prefixes included, on the ramdisk:
+      # not /tmp, $HOME or RUNNER_TEMP, which are on the host's root
+      # filesystem.
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Point the cvcpkg git cache at the scratch dir
+        run: echo "CVCPKG_GIT_CACHE=${CI_SCRATCH}/cache/git" >> "${GITHUB_ENV}"
+
+      - name: Check the version
+        env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)"
+          for r in recipes/*/recipe.yaml; do
+            rv="$(sed -n 's/^  upstream_version: "\(.*\)"$/\1/p' "${r}")"
+            [ "${rv}" = "${version}" ] \
+              || { echo "::error::${r} says ${rv}, pyproject.toml says ${version}"; exit 1; }
+          done
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME#v}" != "${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match version ${version}"; exit 1
+          fi
+          publish=false
+          if [ "${GITHUB_EVENT_NAME}" = push ] || [ "${PUBLISH_INPUT}" = true ]; then
+            [ "${GITHUB_REF_TYPE}" = tag ] \
+              || { echo "::error::publishing needs a v* tag ref (got ${GITHUB_REF})"; exit 1; }
+            publish=true
+          fi
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+          echo "PUBLISH=${publish}" >> "${GITHUB_ENV}"
+          echo "txwtf ${version}, publish=${publish}"
+
+      - name: Install cvcpkg (pinned)
+        run: |
+          set -euo pipefail
+          V="${CI_SCRATCH}/cvcpkg-venv"
+          rm -rf "${V}" "${CI_SCRATCH}/prefix" dist
+          mkdir -p "${XDG_CACHE_HOME}"
+          python3 -m venv "${V}"
+          "${V}/bin/pip" install --quiet --upgrade pip
+          "${V}/bin/pip" install --quiet "cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}"
+          echo "${V}/bin" >> "${GITHUB_PATH}"
+          "${V}/bin/cvcpkg" --version
+
+      - name: Build and pack
+        env:
+          # Read access to the private org: --bump looks up the highest
+          # published +cvc.N, and txwtf-cp312 resolves txwtf-client-cp312.
+          CVCPKG_TOKEN: ${{ secrets.CVCPKG_PUBLISHER_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${CVCPKG_TOKEN:-}" ] || unset CVCPKG_TOKEN
+          # The tag check above is what pins the version: `cvcpkg pack` only
+          # honours --version-override with --from-prefix, so recipe.yaml's
+          # upstream_version (checked equal to the tag) names the bundle, and
+          # build.sh refuses a wheel of any other version.
+          pack() {  # <recipe> <prefix>
+            nice -n 19 cvcpkg install-deps "recipes/$1" --prefix "$2" \
+              --recipes-dir recipes --fallback-to-source
+            nice -n 19 cvcpkg pack "$1" --recipes-dir recipes --prefix "$2" \
+              --version-override "${VERSION}" \
+              --bump --server "${CVCPKG_SERVER}" --org "${CVCPKG_ORG}" \
+              --output-dir dist
+          }
+          for abi in cp311 cp313; do
+            pack "txwtf-client-${abi}" "${CI_SCRATCH}/prefix/${abi}"
+            rm -rf "${CI_SCRATCH}/prefix/${abi}" "${CI_SCRATCH}/prefix/${abi}.build"
+          done
+          # cp312: the client first, so txwtf-cp312 finds it in the same prefix.
+          pack txwtf-client-cp312 "${CI_SCRATCH}/prefix/cp312"
+          pack txwtf-cp312 "${CI_SCRATCH}/prefix/cp312"
+          ls -l dist
+
+      - name: Upload bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: cvcpkg-bundles-${{ env.VERSION }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish to cvcpkg.org
+        if: env.PUBLISH == 'true'
+        env:
+          CVCPKG_TOKEN: ${{ secrets.CVCPKG_PUBLISHER_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${CVCPKG_TOKEN:-}" ] \
+            || { echo "::error::CVCPKG_PUBLISHER_TOKEN is not set"; exit 1; }
+          for f in dist/*.tar.gz; do
+            echo "=== publish $(basename "${f}")"
+            cvcpkg publish "${f}" --server "${CVCPKG_SERVER}" --org "${CVCPKG_ORG}"
+          done
+
+      - name: Cleanup
+        if: always()
+        run: '[ -n "${CI_SCRATCH:-}" ] && rm -rf "${CI_SCRATCH}" || true'

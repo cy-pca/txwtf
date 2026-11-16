@@ -1,0 +1,48 @@
+# Smoke test for the self-hosted Windows runner (sandipaws-txwtf).
+#
+# Proves the Windows runner can pick up and execute a job. Deliberately
+# minimal: it does NOT install txwtf's dependencies, because `uvloop` has no
+# Windows wheels and there is no docker/node on the box yet. Expand this into
+# a real Windows lane once that groundwork lands.
+name: Windows Smoke (self-hosted)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-smoke.yaml"
+
+jobs:
+  smoke:
+    name: Windows runner smoke
+    runs-on: [self-hosted, Windows, X64, txwtf]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner identity
+        shell: pwsh
+        run: |
+          "runner    : $env:RUNNER_NAME"
+          "host      : $env:COMPUTERNAME"
+          "os        : $((Get-CimInstance Win32_OperatingSystem).Caption)"
+          "arch      : $env:PROCESSOR_ARCHITECTURE"
+          "python    : $(python --version 2>&1)"
+          "git       : $(git --version)"
+          "workspace : $env:GITHUB_WORKSPACE"
+
+      - name: Assert we are on Windows and the checkout is real
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_OS -ne 'Windows') { throw "expected RUNNER_OS=Windows, got '$env:RUNNER_OS'" }
+          if (-not (Test-Path pyproject.toml)) { throw "checkout failed: pyproject.toml missing" }
+          "OK: RUNNER_OS=$env:RUNNER_OS, checkout contains pyproject.toml"
+
+      - name: Runner disk health
+        shell: pwsh
+        run: |
+          $c = Get-PSDrive C
+          $freeGB = [math]::Round($c.Free/1GB,1)
+          "free space on C: ${freeGB} GB"
+          if ($freeGB -lt 5) { throw "runner disk critically low: ${freeGB} GB free" }
+          if ($freeGB -lt 25) { Write-Warning "runner disk low: ${freeGB} GB free - CI headroom is thin" }

@@ -1,0 +1,79 @@
+schema_version: 1
+recipe:
+  name: txwtf-client-cp311
+  # Released in step with txwtf; tests/test_version_consistency.py keeps this
+  # equal to clients/python/pyproject.toml, and build.sh refuses a wheel of
+  # any other version.
+  upstream_version: "0.5.0"
+  cvc_revision: 1
+
+  maintainer: "atx crypto club"
+  maintainer_url: "https://github.com/atx-crypto-club"
+  homepage: https://github.com/atx-crypto-club/txwtf
+  license: "MIT"
+  tags: [python, source, txwtf]
+  description: >-
+    txwtf-client 0.5.0 for CPython 3.11: the async Python client for the txwtf
+    API (module txwtf_client), with WebSocket event streams. Built from this
+    repository's clients/python with the prefix's own CPython 3.11; the cp311
+    column of txwtf-client-cp311/-cp312/-cp313.
+
+# The source is this repository. cvcpkg resolves a vendored path against the
+# directory that holds recipes/, i.e. the repository root.
+source:
+  type: vendored
+  path: clients/python
+
+python:
+  interpreter: python311
+  abi: cp311
+
+patches: []
+
+depends:
+  build:
+    - name: python311
+    - name: httpx-cp311
+    - name: websockets-cp311
+    # PEP-517 backend from clients/python [build-system] (poetry-core>=2.0).
+    # pip runs with --no-build-isolation, so it must be in the build prefix.
+    - name: poetry-core-cp311
+  runtime:
+    - name: python311
+    - name: httpx-cp311
+    # The client's `ws` extra (txwtf_client.WebSocketClient). cvcpkg has no
+    # extras, so the package always carries it.
+    - name: websockets-cp311
+  host_tools:
+    - python311
+
+provides:
+  - txwtf-client
+
+build:
+  build_type_independent: true
+  matrix:
+    - platform: any
+      script: build.sh
+
+package:
+  files:
+    - { glob: "lib/python3.11/site-packages/txwtf_client/", platforms: [any] }
+    - { glob: "lib/python3.11/site-packages/txwtf_client-*.dist-info/", platforms: [any] }
+
+notes:
+  - title: "Private package, built from a private repository"
+    platforms: [any]
+    description: >-
+      Published to the private cvcpkg organization `atxcf` by this
+      repository's cvcpkg-publish workflow. The recipe is never pushed to the
+      server (`cvcpkg recipe push` would upload the vendored source tree), so
+      a consumer resolves it from a checkout of this repository's recipes/
+      (`--recipes-dir`) or installs the published bundle with an `atxcf`
+      token.
+  - title: "POSIX layout only"
+    platforms: [any]
+    description: >-
+      The bundle installs into lib/python3.11/site-packages and was built and
+      checked on linux-x86_64 only. There is no Windows column (no build.ps1);
+      add one when a Windows consumer needs it.

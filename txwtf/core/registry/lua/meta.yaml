@@ -1,0 +1,107 @@
+deps:
+  txwtf.init: []
+  txwtf.core.init:
+  - txwtf.init
+  txwtf.core.tablelength:
+  - txwtf.core.init
+  txwtf.core.startswith:
+  - txwtf.core.init
+  txwtf.core.has_key:
+  - txwtf.core.init
+  txwtf.core.zip:
+  - txwtf.core.tablelength
+  txwtf.core.getobj:
+  - txwtf.core.tablelength
+  - txwtf.core.startswith
+  - txwtf.core.has_key
+  - txwtf.core.zip
+  txwtf.core.getobjs:
+  - txwtf.core.tablelength
+  - txwtf.core.getobj
+  txwtf.core.create_root_object:
+  - txwtf.core.init
+  txwtf.core.is_index: []
+  txwtf.core.obj_ids:
+  - txwtf.core.getobj
+  - txwtf.core.create_root_object
+  - txwtf.core.zip
+  - txwtf.core.tablelength
+  - txwtf.core.has_key
+  - txwtf.core.is_index
+  txwtf.core.obj_id:
+  - txwtf.core.obj_ids
+  - txwtf.core.tablelength
+  txwtf.core.objects_from_ids:
+  - txwtf.core.tablelength
+  - txwtf.core.getobjs
+  txwtf.core.obj_id_from_keylist:
+  - txwtf.core.tablelength
+  txwtf.core.obj_set:
+  - txwtf.core.getobj
+  - txwtf.core.create_root_object
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  - txwtf.core.tablelength
+  - txwtf.core.has_key
+  - txwtf.core.obj_id_from_keylist
+  - txwtf.core.is_index
+  txwtf.core.object_key:
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  - txwtf.core.has_key
+  - txwtf.core.tablelength
+  txwtf.core.num_children:
+  - txwtf.core.tablelength
+  - txwtf.core.startswith
+  - txwtf.core.has_key
+  - txwtf.core.zip
+  txwtf.core.get_all_values:
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  - txwtf.core.object_key
+  - txwtf.core.tablelength
+  - txwtf.core.startswith
+  txwtf.core.set_all_values:
+  - txwtf.core.tablelength
+  - txwtf.core.obj_set
+  txwtf.core.obj_unlink:
+  - txwtf.core.tablelength
+  - txwtf.core.obj_id
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  txwtf.core.obj_del:
+  - txwtf.core.obj_id
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  - txwtf.core.has_key
+  - txwtf.core.tablelength
+  - txwtf.core.startswith
+  - txwtf.core.object_key
+  - txwtf.core.obj_unlink
+  - txwtf.core.num_children
+  txwtf.core.obj_find:
+  - txwtf.core.obj_id
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  - txwtf.core.object_key
+  - txwtf.core.tablelength
+  - txwtf.core.startswith
+  txwtf.core.obj_inc:
+  - txwtf.core.obj_id
+  - txwtf.core.obj_set
+  txwtf.core.obj_value:
+  - txwtf.core.obj_id
+  - txwtf.core.getobj
+  - txwtf.core.zip
+  - txwtf.core.has_key
+  txwtf.core.obj_conv:
+  - txwtf.core.obj_id
+  - txwtf.core.obj_del
+  - txwtf.core.obj_value
+  txwtf.core.obj_list:
+  - txwtf.core.obj_id
+  - txwtf.core.obj_set
+  - txwtf.core.obj_conv
+  - txwtf.core.tablelength
+  - txwtf.core.obj_id_from_keylist
+  - txwtf.core.set_all_values

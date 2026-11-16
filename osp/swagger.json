@@ -1,0 +1,1433 @@
+{
+    "swagger": "2.0",
+    "basePath": "/apiv1",
+    "paths": {
+        "/channel/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Gets a List of all Public Channels",
+                "operationId": "get_api_1__list_channels",
+                "tags": [
+                    "channel"
+                ]
+            },
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Creates a New Channel",
+                "operationId": "post_api_1__list_channels",
+                "parameters": [
+                    {
+                        "name": "channelName",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "description",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "topicID",
+                        "in": "query",
+                        "type": "integer",
+                        "required": true
+                    },
+                    {
+                        "name": "recordEnabled",
+                        "in": "query",
+                        "type": "boolean",
+                        "required": true
+                    },
+                    {
+                        "name": "chatEnabled",
+                        "in": "query",
+                        "type": "boolean",
+                        "required": true
+                    },
+                    {
+                        "name": "showHome",
+                        "in": "query",
+                        "type": "boolean",
+                        "required": true
+                    },
+                    {
+                        "name": "commentsEnabled",
+                        "in": "query",
+                        "type": "boolean",
+                        "required": true
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/activeChannels": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Returns list of active channels",
+                "operationId": "get_api_1__active_channels",
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/authed/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Gets an authenticated view of the settings of all owned Channels",
+                "operationId": "get_api_1__list_channel_authed",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/hubChannels": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Returns list of Hub Enabled channels",
+                "operationId": "get_api_1_hub_channels",
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/hubChannelsLive": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Returns list of active channels",
+                "operationId": "get_api_1__active_hub_channels",
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/search": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Searches Channel Names and Metadata and returns Name, Link and Banner",
+                "operationId": "post_api_1__search_channels",
+                "parameters": [
+                    {
+                        "name": "term",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/{channelEndpointID}": {
+            "parameters": [
+                {
+                    "description": "Channel Endpoint Descriptor, Expressed in a UUID Value(ex:db0fe456-7823-40e2-b40e-31147882138e)",
+                    "name": "channelEndpointID",
+                    "in": "path",
+                    "required": true,
+                    "type": "string"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Get Info for One Channel",
+                "operationId": "get_api_1__list_channel",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Deletes a Channel",
+                "operationId": "delete_api_1__list_channel",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            },
+            "put": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Change a Channel's Name or Topic",
+                "operationId": "put_api_1__list_channel",
+                "parameters": [
+                    {
+                        "name": "channelName",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "description",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "topicID",
+                        "in": "query",
+                        "type": "integer"
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/{channelEndpointID}/invites": {
+            "parameters": [
+                {
+                    "description": "GUID Channel Location",
+                    "name": "channelEndpointID",
+                    "in": "path",
+                    "required": true,
+                    "type": "string"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Returns channel protection invites for a channel",
+                "operationId": "get_api_1__invites",
+                "parameters": [
+                    {
+                        "name": "userID",
+                        "in": "query",
+                        "type": "integer"
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            },
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Creates a new user invite for a channel",
+                "operationId": "post_api_1__invites",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Deletes a user invite from a channel",
+                "operationId": "delete_api_1__invites",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/{channelEndpointID}/restreams": {
+            "parameters": [
+                {
+                    "description": "GUID Channel Location",
+                    "name": "channelEndpointID",
+                    "in": "path",
+                    "required": true,
+                    "type": "string"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns all restream destinations for a channel",
+                "operationId": "get_api_1__get_restreams",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/channel/{channelEndpointID}/streams": {
+            "parameters": [
+                {
+                    "description": "GUID Channel Location",
+                    "name": "channelEndpointID",
+                    "in": "path",
+                    "required": true,
+                    "type": "string"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Returns list of active streams on a channel",
+                "operationId": "get_api_1__streams",
+                "tags": [
+                    "channel"
+                ]
+            }
+        },
+        "/clip/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns a List of All Saved Clips",
+                "operationId": "get_api_1__list_clips",
+                "tags": [
+                    "clip"
+                ]
+            }
+        },
+        "/clip/search": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Searches Video Names and Metadata and returns Name and Link",
+                "operationId": "post_api_1__search_clips",
+                "parameters": [
+                    {
+                        "name": "term",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "clip"
+                ]
+            }
+        },
+        "/clip/{clipID}": {
+            "parameters": [
+                {
+                    "description": "ID Number for the Clip",
+                    "name": "clipID",
+                    "in": "path",
+                    "required": true,
+                    "type": "integer"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns Info on a Single Saved Clip",
+                "operationId": "get_api_1__list_clip",
+                "tags": [
+                    "clip"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Deletes a Clip",
+                "operationId": "delete_api_1__list_clip",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "clip"
+                ]
+            },
+            "put": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Change a Clip's Name, Description, or Topic",
+                "operationId": "put_api_1__list_clip",
+                "parameters": [
+                    {
+                        "name": "clipName",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "description",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "topicId",
+                        "in": "query",
+                        "type": "integer"
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "clip"
+                ]
+            }
+        },
+        "/rtmp/playbackauth": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Validate playback of a direct RTMP Stream",
+                "operationId": "post_api_1_rtmp_playbackauth",
+                "parameters": [
+                    {
+                        "description": "Stream Location ID",
+                        "name": "name",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "Client IP Address",
+                        "name": "addr",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "Requesting Username",
+                        "name": "username",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "OSP Generated Security Hash for User and Stream",
+                        "name": "hash",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "rtmp"
+                ]
+            }
+        },
+        "/rtmp/reccheck": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Initialize Recording Check for RTMP",
+                "operationId": "post_api_1_rtmp_reccheck",
+                "parameters": [
+                    {
+                        "description": "Stream Key of Channel",
+                        "name": "name",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "rtmp"
+                ]
+            }
+        },
+        "/rtmp/recclose": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Finalize Processing of a Recorded Video",
+                "operationId": "post_api_1_rtmp_recclose",
+                "parameters": [
+                    {
+                        "description": "Channel Location of Video to Close",
+                        "name": "name",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "Nginx-rtmp Full Path of Preprocessed Video",
+                        "name": "path",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "rtmp"
+                ]
+            }
+        },
+        "/rtmp/stage1": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Initialize Stage 1 of RTMP Authentication",
+                "operationId": "post_api_1_rtmp_stage1",
+                "parameters": [
+                    {
+                        "description": "Stream Key of Channel",
+                        "name": "name",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "IP Address of Endpoint Making Request",
+                        "name": "addr",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "rtmp"
+                ]
+            }
+        },
+        "/rtmp/stage2": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Initialize Stage 2 of RTMP Authentication",
+                "operationId": "post_api_1_rtmp_stage2",
+                "parameters": [
+                    {
+                        "description": "Channel Location of Channel Processed Under Stage 1",
+                        "name": "name",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "IP Address of Endpoint Making Request",
+                        "name": "addr",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "rtmp"
+                ]
+            }
+        },
+        "/rtmp/streamclose": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Close an Open Stream",
+                "operationId": "post_api_1_rtmp_streamclose",
+                "parameters": [
+                    {
+                        "description": "Stream Key of Channel",
+                        "name": "name",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "IP Address of Endpoint Making Request",
+                        "name": "addr",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "rtmp"
+                ]
+            }
+        },
+        "/server/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Displays a Listing of Server Settings",
+                "operationId": "get_api_1__server",
+                "tags": [
+                    "server"
+                ]
+            }
+        },
+        "/server/edges": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Displays a Listing of Edge Servers",
+                "operationId": "get_api_1__edges",
+                "tags": [
+                    "server"
+                ]
+            }
+        },
+        "/server/ping": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns a Server Pong",
+                "operationId": "get_api_1__ping",
+                "tags": [
+                    "server"
+                ]
+            }
+        },
+        "/server/rtmp": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Displays a Listing of RTMP Servers",
+                "operationId": "get_api_1__rtmp",
+                "tags": [
+                    "server"
+                ]
+            },
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Adds a RTMP Server",
+                "operationId": "post_api_1__rtmp",
+                "parameters": [
+                    {
+                        "name": "address",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "hide",
+                        "in": "query",
+                        "type": "boolean",
+                        "default": false
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "server"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Deletes a RTMP Server",
+                "operationId": "delete_api_1__rtmp",
+                "parameters": [
+                    {
+                        "name": "address",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "server"
+                ]
+            }
+        },
+        "/stream/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns a List of All Active Streams",
+                "operationId": "get_api_1__list_streams",
+                "tags": [
+                    "stream"
+                ]
+            }
+        },
+        "/stream/search": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Searches Stream Names and Metadata and returns Name and Link",
+                "operationId": "post_api_1__search_streams",
+                "parameters": [
+                    {
+                        "name": "term",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "stream"
+                ]
+            }
+        },
+        "/stream/{streamID}": {
+            "parameters": [
+                {
+                    "description": "ID Number for the Stream",
+                    "name": "streamID",
+                    "in": "path",
+                    "required": true,
+                    "type": "integer"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns Info on a Single Active Streams",
+                "operationId": "get_api_1__list_stream",
+                "tags": [
+                    "stream"
+                ]
+            },
+            "put": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Change a Streams's Name or Topic",
+                "operationId": "put_api_1__list_stream",
+                "parameters": [
+                    {
+                        "name": "streamName",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "topicID",
+                        "in": "query",
+                        "type": "integer"
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "stream"
+                ]
+            }
+        },
+        "/topic/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns a List of All Topics",
+                "operationId": "get_api_1__list_topics",
+                "tags": [
+                    "topic"
+                ]
+            }
+        },
+        "/topic/search": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Searches Topic Names and returns Name and Link",
+                "operationId": "post_api_1__search_topics",
+                "parameters": [
+                    {
+                        "name": "term",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "topic"
+                ]
+            }
+        },
+        "/topic/{topicID}": {
+            "parameters": [
+                {
+                    "description": "ID Number for Topic",
+                    "name": "topicID",
+                    "in": "path",
+                    "required": true,
+                    "type": "integer"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns Info on a Single Topic",
+                "operationId": "get_api_1__list_topic",
+                "tags": [
+                    "topic"
+                ]
+            }
+        },
+        "/user/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Get User Info",
+                "operationId": "get_api_1__admin_user",
+                "parameters": [
+                    {
+                        "name": "username",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "user"
+                ]
+            },
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Create a New User - **Admin API Key Required**",
+                "operationId": "post_api_1__admin_user",
+                "parameters": [
+                    {
+                        "name": "username",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "email",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "password",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "user"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Delete a User - **Admin API Key Required**",
+                "operationId": "delete_api_1__admin_user",
+                "parameters": [
+                    {
+                        "name": "username",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "user"
+                ]
+            }
+        },
+        "/user/role": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Add a role to a user - **Admin API Key Required**",
+                "operationId": "post_api_1__role_mgmt",
+                "parameters": [
+                    {
+                        "description": "Username of OSP User",
+                        "name": "username",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "description": "Role being added or deleted. (Admin, Global Chat Mod, User, Streamer, Recorder, Uploader)",
+                        "name": "role",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "user"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Remove a role from a user - **Admin API Key Required**",
+                "operationId": "delete_api_1__role_mgmt",
+                "parameters": [
+                    {
+                        "description": "Username of OSP User",
+                        "name": "username",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    },
+                    {
+                        "description": "Role being added or deleted. (Admin, Global Chat Mod, User, Streamer, Recorder, Uploader)",
+                        "name": "role",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "user"
+                ]
+            }
+        },
+        "/user/search": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Searches User Names and Metadata and returns Name, Link and Banner",
+                "operationId": "post_api_1__search_users",
+                "parameters": [
+                    {
+                        "name": "term",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "tags": [
+                    "user"
+                ]
+            }
+        },
+        "/user/{username}": {
+            "parameters": [
+                {
+                    "description": "Username of OSP User",
+                    "name": "username",
+                    "in": "path",
+                    "required": true,
+                    "type": "string"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Get Public Info for One User",
+                "operationId": "get_api_1__list_user",
+                "tags": [
+                    "user"
+                ]
+            }
+        },
+        "/video/": {
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns a List of All Recorded Videos",
+                "operationId": "get_api_1__list_videos",
+                "tags": [
+                    "video"
+                ]
+            }
+        },
+        "/video/search": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Searches Video Names and Metadata and returns Name and Link",
+                "operationId": "post_api_1__search_videos",
+                "parameters": [
+                    {
+                        "name": "term",
+                        "in": "query",
+                        "type": "string",
+                        "required": true
+                    }
+                ],
+                "tags": [
+                    "video"
+                ]
+            }
+        },
+        "/video/{videoID}": {
+            "parameters": [
+                {
+                    "description": "ID Number for the Video",
+                    "name": "videoID",
+                    "in": "path",
+                    "required": true,
+                    "type": "integer"
+                }
+            ],
+            "get": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    }
+                },
+                "summary": "Returns Info on a Single Recorded Video",
+                "operationId": "get_api_1__list_video",
+                "tags": [
+                    "video"
+                ]
+            },
+            "delete": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Deletes a Video",
+                "operationId": "delete_api_1__list_video",
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "video"
+                ]
+            },
+            "put": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Change a Video's Name, Description, or Topic",
+                "operationId": "put_api_1__list_video",
+                "parameters": [
+                    {
+                        "name": "videoName",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "description",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "name": "topicID",
+                        "in": "query",
+                        "type": "integer"
+                    }
+                ],
+                "security": [
+                    {
+                        "apikey": []
+                    }
+                ],
+                "tags": [
+                    "video"
+                ]
+            }
+        },
+        "/xmpp/auth": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Verify Chat Authentication",
+                "operationId": "post_api_1_xmpp_auth",
+                "parameters": [
+                    {
+                        "description": "JID of user",
+                        "name": "jid",
+                        "in": "query",
+                        "type": "string"
+                    },
+                    {
+                        "description": "Jabber Token",
+                        "name": "token",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "xmpp"
+                ]
+            }
+        },
+        "/xmpp/isuser": {
+            "post": {
+                "responses": {
+                    "200": {
+                        "description": "Success"
+                    },
+                    "400": {
+                        "description": "Request Error"
+                    }
+                },
+                "summary": "Verify if User",
+                "operationId": "post_api_1_xmppisuser",
+                "parameters": [
+                    {
+                        "description": "JID of user",
+                        "name": "jid",
+                        "in": "query",
+                        "type": "string"
+                    }
+                ],
+                "tags": [
+                    "xmpp"
+                ]
+            }
+        }
+    },
+    "info": {
+        "title": "OSP API",
+        "version": "1.0",
+        "description": "OSP API for Users, Streamers, and Admins"
+    },
+    "produces": [
+        "application/json"
+    ],
+    "consumes": [
+        "application/json"
+    ],
+    "securityDefinitions": {
+        "apikey": {
+            "type": "apiKey",
+            "in": "header",
+            "name": "X-API-KEY"
+        }
+    },
+    "tags": [
+        {
+            "name": "server",
+            "description": "Server Related Queries and Functions"
+        },
+        {
+            "name": "channel",
+            "description": "Channels Related Queries and Functions"
+        },
+        {
+            "name": "stream",
+            "description": "Stream Related Queries and Functions"
+        },
+        {
+            "name": "video",
+            "description": "Video Related Queries and Functions"
+        },
+        {
+            "name": "clip",
+            "description": "Clip Related Queries and Functions"
+        },
+        {
+            "name": "topic",
+            "description": "Topic Related Queries and Functions"
+        },
+        {
+            "name": "user",
+            "description": "User Related Queries and Functions"
+        },
+        {
+            "name": "xmpp",
+            "description": "XMPP Chat Related Queries and Functions"
+        },
+        {
+            "name": "rtmp",
+            "description": "RTMP Related Queries and Functions"
+        }
+    ],
+    "responses": {
+        "ParseError": {
+            "description": "When a mask can't be parsed"
+        },
+        "MaskError": {
+            "description": "When any error occurs on mask"
+        }
+    }
+}

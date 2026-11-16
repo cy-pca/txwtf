@@ -1,0 +1,26 @@
+{
+  "name": "txwtf-frontend-tests",
+  "version": "0.5.0",
+  "description": "Frontend unit and browser tests for TX.WTF",
+  "private": true,
+  "scripts": {
+    "test": "npm run test:frontend",
+    "test:unit": "jest",
+    "test:playwright": "playwright test",
+    "test:frontend": "npm run test:unit && npm run test:playwright"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.44.1",
+    "@testing-library/dom": "^9.3.3",
+    "@testing-library/jest-dom": "^6.4.2",
+    "identity-obj-proxy": "^3.0.0",
+    "jest": "^29.7.0",
+    "jest-environment-jsdom": "^29.7.0",
+    "libsodium-wrappers": "^0.7.15",
+    "libsodium-wrappers-sumo": "^0.7.15",
+    "whatwg-fetch": "^3.6.20"
+  },
+  "overrides": {
+    "minimatch": "^3.1.5"
+  }
+}

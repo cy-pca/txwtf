@@ -1,0 +1,35 @@
+# The txwtf backend, from the txwtf-cp312 cvcpkg bundle. Rendered by
+# deploy/systemd/deploy.sh: @PREFIX@ is the deployed release (the `current`
+# symlink, so a deploy only has to move it), @STATE_DIR@ the host state
+# directory, @USER@ the service account.
+#
+# Configuration comes from @STATE_DIR@/txwtf.env: the same KEY=VALUE variables
+# docker-compose.production.yml passes the backend container (TXWTF_DB_URL,
+# TXWTF_REDIS_URL, TXWTF_JWT_SECRET, ...), pointing at 127.0.0.1 instead of the
+# compose service names. Values set there override the defaults below.
+[Unit]
+Description=txwtf backend (cvcpkg txwtf-cp312)
+After=network-online.target txwtf-postgres.service txwtf-valkey.service
+Wants=network-online.target txwtf-postgres.service txwtf-valkey.service
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@STATE_DIR@
+# The bundle's console scripts start with `#!/usr/bin/env python3.12`.
+Environment=PATH=@PREFIX@/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TXWTF_BACKEND_HOSTNAME=0.0.0.0
+Environment=TXWTF_BACKEND_PORT=8086
+Environment=TXWTF_STORAGE_PATH=@STATE_DIR@/data/uploads
+Environment=GEOIP_DATABASE_PATH=@STATE_DIR@/data/geoip/GeoLite2-City.mmdb
+EnvironmentFile=@STATE_DIR@/txwtf.env
+# -I: the bundle's own interpreter and site-packages only (no PYTHONPATH, no
+# working directory on sys.path).
+ExecStart=@PREFIX@/bin/python3.12 -I -m txwtf backend \
+    --host ${TXWTF_BACKEND_HOSTNAME} --port ${TXWTF_BACKEND_PORT}
+Restart=always
+RestartSec=5
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

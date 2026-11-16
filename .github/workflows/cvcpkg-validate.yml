@@ -1,0 +1,136 @@
+name: cvcpkg validate
+
+# Checks this repository's cvcpkg recipes (recipes/) against a pinned cvcpkg:
+#   - `cvcpkg validate`: schema, build scripts, and every dependency resolves
+#     to a recipe;
+#   - scripts/cvcpkg_pins.py check: poetry.lock is on the versions cvcpkg
+#     ships;
+#   - scripts/cvcpkg_pins.py recipe-check: txwtf-cp312 depends on exactly what
+#     poetry.lock installs with the production extras.
+#
+# CVCPKG_SHA pins cy-pca/cvcpkg: the CLI and its bundled recipe tree, i.e. the
+# shared dependency set. Recipes that open cvcpkg PRs add or update are
+# overlaid from those PRs' head commits until they merge (CVCPKG_PENDING,
+# "<pr>:<sha>"; only the recipe directories each PR changes). When one merges,
+# drop it from CVCPKG_PENDING and move CVCPKG_SHA to a master commit that
+# contains it.
+
+on:
+  pull_request:
+    paths:
+      - "recipes/**"
+      - "pyproject.toml"
+      - "poetry.lock"
+      - "clients/python/pyproject.toml"
+      - "alembic.ini"
+      - "scripts/cvcpkg_pins.py"
+      - ".github/workflows/cvcpkg-*.yml"
+  push:
+    branches: ["master"]
+    paths:
+      - "recipes/**"
+      - "pyproject.toml"
+      - "poetry.lock"
+      - "clients/python/pyproject.toml"
+      - "alembic.ini"
+      - "scripts/cvcpkg_pins.py"
+      - ".github/workflows/cvcpkg-*.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cvcpkg-validate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # cy-pca/cvcpkg master, 2026-10-12.
+  CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+  # Open cvcpkg PRs whose recipes to overlay, one "<pr>:<sha>" per line
+  # (as a >- block); none pending.
+  CVCPKG_PENDING: ""
+  # Optional features the production image installs (Dockerfile.production);
+  # recipes/txwtf-cp312 ships the same set.
+  PRODUCTION_EXTRAS: "postgres,s3,mail,geo,perf"
+
+jobs:
+  validate:
+    name: cvcpkg validate
+    timeout-minutes: 20
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Install cvcpkg (pinned)
+        run: |
+          set -euo pipefail
+          V="${CI_SCRATCH}/cvcpkg-venv"
+          rm -rf "${V}"
+          python3 -m venv "${V}"
+          "${V}/bin/pip" install --quiet --upgrade pip
+          "${V}/bin/pip" install --quiet \
+            "cvcpkg[validate] @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" \
+            packaging pyyaml tomli
+          echo "${V}/bin" >> "${GITHUB_PATH}"
+          "${V}/bin/cvcpkg" --version
+
+      - name: Overlay the recipes of pending cvcpkg PRs
+        run: |
+          set -euo pipefail
+          src="${CI_SCRATCH}/cvcpkg-src"
+          rm -rf "${src}" "${CI_SCRATCH}/cvcpkg-overlay"
+          git init -q "${src}"
+          git -C "${src}" remote add origin https://github.com/cy-pca/cvcpkg.git
+          git -C "${src}" fetch -q --filter=tree:0 origin "${CVCPKG_SHA}"
+          base_dir="$(python -c 'from cvcpkg.builder import find_recipes_dir; print(find_recipes_dir())')"
+          dirs="--recipes-dir ${base_dir}"
+          for entry in ${CVCPKG_PENDING}; do
+            pr="${entry%%:*}" sha="${entry#*:}"
+            git -C "${src}" fetch -q --filter=tree:0 origin "${sha}"
+            mb="$(git -C "${src}" merge-base "${CVCPKG_SHA}" "${sha}")"
+            out="${CI_SCRATCH}/cvcpkg-overlay/${pr}"
+            mkdir -p "${out}"
+            paths=""
+            for d in $(git -C "${src}" diff --name-only "${mb}" "${sha}" -- recipes/ | cut -d/ -f2 | sort -u); do
+              # skip shared helpers and recipe dirs the PR deletes
+              [ "${d}" = _common ] && continue
+              git -C "${src}" cat-file -e "${sha}:recipes/${d}/recipe.yaml" 2>/dev/null || continue
+              paths="${paths} recipes/${d}"
+            done
+            if [ -n "${paths}" ]; then
+              # shellcheck disable=SC2086
+              git -C "${src}" archive "${sha}" ${paths} | tar -x -C "${out}" --strip-components=1
+            fi
+            echo "cvcpkg#${pr} @ ${sha:0:10}: $(ls "${out}" | wc -l) recipe(s) overlaid"
+            dirs="${dirs} --recipes-dir ${out}"
+          done
+          echo "CVCPKG_RECIPE_DIRS=${dirs}" >> "${GITHUB_ENV}"
+
+      - name: cvcpkg validate recipes/
+        run: |
+          set -euo pipefail
+          for f in recipes/*/*.sh; do bash -n "${f}"; done
+          # shellcheck disable=SC2086
+          cvcpkg validate --no-default-recipes ${CVCPKG_RECIPE_DIRS} \
+            --recipes-dir "${PWD}/recipes" "${PWD}/recipes"
+
+      - name: poetry.lock is on cvcpkg's versions
+        run: |
+          # shellcheck disable=SC2086
+          python scripts/cvcpkg_pins.py ${CVCPKG_RECIPE_DIRS} check
+
+      - name: txwtf-cp312 depends on what poetry.lock installs
+        run: |
+          python scripts/cvcpkg_pins.py --extras "${PRODUCTION_EXTRAS}" \
+            --recipe recipes/txwtf-cp312/recipe.yaml recipe-check
+
+      - name: Cleanup
+        if: always()
+        run: '[ -n "${CI_SCRATCH:-}" ] && rm -rf "${CI_SCRATCH}" || true'

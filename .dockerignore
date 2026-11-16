@@ -1,0 +1,54 @@
+# Keep the Docker build context small and avoid baking runtime/host state into
+# the image. Historically `COPY . .` pulled in accumulated postgres backups
+# (backups/postgres/*.sql.gz) and large dev dirs, bloating the image and making
+# `chown -R /app` fail when the host disk was tight.
+
+# Version control / CI
+.git
+.github
+.gitignore
+.gitlab-ci.yml
+
+# Python virtualenvs / caches
+.venv
+venv
+env
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.egg-info
+
+# Node / frontend tooling
+node_modules
+**/node_modules
+playwright-report
+test-results
+frontend/playwright-report
+frontend/playwright/.cache
+
+# Runtime / host state that must never be baked into the image
+backups
+data/geoip/*.mmdb
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Note: uploads/ is intentionally NOT excluded — it contains a tracked default
+# avatar (uploads/global/) the backend serves. Runtime user uploads live in a
+# docker volume mounted over /app/uploads, so the build context stays small.
+
+# Local env / secrets
+.env
+.env.*
+!.env.production.example
+creds.txt
+
+# Editor / OS cruft
+.vscode
+.idea
+.DS_Store

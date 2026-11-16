@@ -1,0 +1,1367 @@
+# CI/CD Pipeline for TX.WTF
+#
+# This workflow runs on:
+# - PR push: Unit tests + Integration tests (PostgreSQL/Redis/Bitcoin/Mail)
+# - Master merge: Full test matrix including SQLite, MySQL, and SeaweedFS S3 storage
+#
+# Uses self-hosted runners for the atx-crypto-club organization.
+
+name: CI Pipeline
+
+on:
+  pull_request:
+    branches: ["master"]
+  push:
+    branches: ["master"]
+
+# Only keep the newest run per PR/branch alive. Pushing a new commit cancels
+# any still-queued or in-progress run for the same ref so the single-slot
+# self-hosted runner pool is never backlogged draining superseded commits.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  LOG_LEVEL: INFO
+  # Optional features (pyproject [project.optional-dependencies]) the host-venv test lanes
+  # install. Everything except "postgres": psycopg2 has no Linux wheel and the
+  # runners have no libpq-dev; the Docker test images install --all-extras.
+  TEST_EXTRAS: "s3 geo sim tui mail perf kafka sftp"
+
+jobs:
+  # =============================================================================
+  # Lint - Black formatting check (fast, fails fast on style issues), plus the
+  # jest frontend unit suite. The job keeps its name because "Lint (black)" is
+  # a required check on master.
+  # =============================================================================
+  lint:
+    name: Lint (black)
+    timeout-minutes: 20
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Install black
+        run: |
+          # The version poetry.lock locks for the dev group, so this check and
+          # `poetry run black` always format the same way.
+          BLACK_VERSION="$(sed -n '/^name = "black"$/{n;s/^version = "\(.*\)"$/\1/p;}' poetry.lock)"
+          [ -n "${BLACK_VERSION}" ] || { echo "::error::poetry.lock has no black package"; exit 1; }
+          python3 -m venv .venv-lint
+          source .venv-lint/bin/activate
+          pip install --upgrade pip
+          pip install "black==${BLACK_VERSION}"
+          black --version
+
+      - name: Check formatting
+        run: |
+          source .venv-lint/bin/activate
+          black --check --diff txwtf tests clients/python
+
+      # txwtf-client is published on its own; prove it installs and imports
+      # with only its declared dependencies (httpx), none of the server's.
+      - name: txwtf-client installs standalone
+        run: |
+          python3 -m venv .venv-client
+          .venv-client/bin/pip install --quiet ./clients/python
+          .venv-client/bin/python -c "import txwtf_client; txwtf_client.TxwtfClient('http://localhost'); print('txwtf-client', txwtf_client.__version__, 'ws:', txwtf_client.HAS_WEBSOCKETS)"
+          .venv-client/bin/pip list --format=freeze
+
+      # frontend/__tests__ pins the SPA's wiring: api.js routes, deep links,
+      # the websocket event contract with txwtf/core/events.py. Nothing else
+      # runs it: the Playwright lane calls `npx playwright test` directly.
+      # Node is not assumed on the runner host, so it runs in the Node major
+      # the test image installs (scripts/run-tests.sh), as the runner's user
+      # so node_modules is not root-owned. --ignore-scripts skips the
+      # Playwright browser download, which jest does not need.
+      - name: Frontend unit tests (jest)
+        env:
+          NODE_IMAGE: node:20-bookworm-slim
+        run: |
+          # Pulls can lose containerd's ingest race on these shared hosts.
+          for attempt in 1 2 3; do
+            docker pull -q "$NODE_IMAGE" && break
+            [ "$attempt" = 3 ] && { echo "::error::could not pull $NODE_IMAGE"; exit 1; }
+            sleep 5
+          done
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp -e npm_config_cache=/tmp/npm-cache -e CI=true \
+            -v "${GITHUB_WORKSPACE}:/work" -w /work \
+            "$NODE_IMAGE" \
+            sh -c "npm ci --ignore-scripts --no-audit --no-fund && npx jest --ci"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          rm -rf .venv-lint .venv-client node_modules
+
+  # =============================================================================
+  # Unit Tests - Always run first (fast feedback)
+  # =============================================================================
+  unit-tests:
+    name: Unit Tests
+    timeout-minutes: 300
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          # Prior jobs may have left root-owned files (e.g. test-results/
+          # from the test-runner container) that the runner user cannot
+          # unlink, causing actions/checkout to fail with EACCES. Wipe
+          # them with a throwaway root container before checkout.
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+          # Tests default TXWTF_STORAGE_PATH to /tmp/txwtf-uploads. A crashed
+          # earlier run can leave that directory in a state the current
+          # runner user can't write into (or owned by root from a docker
+          # job on the same host). Nuke it before we start so attachment
+          # tests get a clean slate.
+          sudo rm -rf /tmp/txwtf-uploads 2>/dev/null || rm -rf /tmp/txwtf-uploads || true
+          sudo rm -rf "${RUNNER_TEMP:-/tmp}/txwtf-uploads-"* 2>/dev/null || rm -rf "${RUNNER_TEMP:-/tmp}/txwtf-uploads-"* || true
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Create virtual environment
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install poetry
+          poetry install --with dev --extras "$TEST_EXTRAS"
+
+      - name: Run unit tests (no external dependencies)
+        env:
+          # Use file-based SQLite to avoid in-memory concurrency issues
+          # Both vars needed: create_app() reads TXWTF_API_DB_URL, get_engine() reads TXWTF_API_DATABASE_URL
+          TXWTF_API_DB_URL: "sqlite+aiosqlite:///./test_unit.db"
+          TXWTF_API_DATABASE_URL: "sqlite+aiosqlite:///./test_unit.db"
+          # Worker count for the parallel run below. Bump it if the fleet gets
+          # roomier; drop it to 1 to bisect a failure that only shows up under
+          # parallelism.
+          #
+          # Kept at 4 (was 8) for memory safety: each xdist worker builds the
+          # FastAPI app + runs LifespanManager app-startup tests, so peak RSS
+          # scales with the worker count. At 8 the suite OOM-killed the whole
+          # runner service on a 32 GiB box and crashed individual workers on
+          # catx-03 (reported as a spurious "1 failed — worker gw4 crashed").
+          # 4 halves peak memory with plenty of parallelism; the fleet now has a
+          # second Linux runner, so overall queue throughput is unaffected.
+          PYTEST_WORKERS: "4"
+          # Isolate per-run upload storage so concurrent jobs on the same
+          # self-hosted host don't fight over /tmp/txwtf-uploads, and so the
+          # always-cleanup below can remove everything by path.
+          TXWTF_STORAGE_PATH: ${{ env.CI_SCRATCH }}/uploads
+          # 4 of the 25 timeout failures never consulted pytest-timeout at all:
+          # they died at conftest's 90s LifespanManager startup floor, raising a
+          # bare TimeoutError from asgi_lifespan. The tell is that they ran
+          # 90.0/90.4/91.1s -- SHORTER than four passing tests in the same
+          # module at 107-112s. No --timeout change touches them, so the floor
+          # itself has to rise for a lane that now runs under a coverage tracer.
+          TXWTF_LIFESPAN_STARTUP_TIMEOUT: "180"
+        run: |
+          source .venv/bin/activate
+          # Run pytest with only unit tests (excluding integration markers)
+          # Remove any leftover database from previous runs
+          rm -f test_unit.db test_unit.db-shm test_unit.db-wal
+          # Run across worker processes. tests/conftest.py gives each worker
+          # its own SQLite file and upload directory, so they do not truncate
+          # each other's rows when reset_test_database() runs between tests.
+          #
+          # --dist load spreads individual tests rather than whole files.
+          # --dist loadfile was measured to give no speedup at all: the cost
+          # is per-test setup spread evenly across many tests, so pinning a
+          # large module to one worker just makes that worker the critical
+          # path.
+          #
+          # A fixed worker count, not "-n auto": these are self-hosted runners
+          # that host several jobs at once, so sizing to the whole box would
+          # oversubscribe it when lanes overlap.
+          #
+          # Coverage is measured here and gated. The threshold lives ONLY in
+          # pyproject.toml ([tool.coverage.report] fail_under) -- deliberately
+          # not repeated as --cov-fail-under here, so ratcheting it is a
+          # one-line change in one file rather than two that can disagree.
+          # This lane, not an integration one: it runs on every PR with no
+          # external services, so the gate is fast and always applicable.
+          # pytest-cov combines the per-worker data files before reporting, so
+          # the -n above does not fragment the measurement.
+          # No --timeout here on purpose. pyproject.toml sets timeout = 300 and
+          # that is the single source, exactly as with fail_under above. Two
+          # places that can disagree is how the two mesh harnesses ended up
+          # carrying `pytestmark = pytest.mark.timeout(...)` whose only job was
+          # to undo this CLI flag.
+          #
+          # 120 predates coverage on this lane. Coverage tracing is measured at
+          # 2.4-3.2x here (greenlet-aware tracing is required for correct
+          # measurement -- see pyproject), which cut the effective budget to
+          # ~40-50s of real work and failed ~25 legitimately-slow tests.
+          #
+          # stack_dump_timeout=240 keeps the bigger cap honest rather than
+          # blind: it dumps every thread's stack at 240s WITHOUT failing the
+          # test, so a future timeout arrives with a trace from 60s before it
+          # died -- the diagnostic that was missing when this lane stalled.
+          #
+          # NOT faulthandler_timeout, which this used to be. faulthandler
+          # dumps from a watchdog thread that does not hold the GIL, and in
+          # this suite that segfaults the xdist worker: it killed one in each
+          # attempt of run 37659914760 (gw3, then gw0), both times right after
+          # a slow federation mesh test crossed 240s. stack_dump_timeout is
+          # the GIL-safe equivalent defined in tests/stack_dump.py.
+          pytest tests/ -v --color=yes \
+            -n "${PYTEST_WORKERS}" --dist load \
+            -m "not integration and not slow" \
+            --ignore=tests/test_wallet.py \
+            --ignore=tests/test_registry.py \
+            --ignore=tests/test_streams.py \
+            --ignore=tests/test_notification.py \
+            --ignore=tests/test_email.py \
+            --tb=short \
+            --durations=25 \
+            -o stack_dump_timeout=240 \
+            --cov=txwtf \
+            --cov-report=term-missing:skip-covered \
+            --cov-report=xml:coverage.xml
+
+      - name: Upload coverage report
+        if: always()
+        # Tolerate a full Actions storage quota: a blocked coverage upload must
+        # not fail the (required) Unit Tests job and wedge every merge. The
+        # image-artifact churn that fills the quota is handled by the reduced
+        # retention + the cleanup-test-image job in this same workflow.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-unit
+          path: coverage.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          rm -rf .venv
+          rm -f test_unit.db test_unit.db-shm test_unit.db-wal
+          rm -f coverage.xml .coverage .coverage.*
+          # Defense-in-depth: clear any root-owned artifacts a prior pipeline
+          # job may have left in this workspace before our reset step.
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+          # The uploads lived in CI_SCRATCH, removed above even if pytest
+          # crashed mid-run; this clears the old default location.
+          sudo rm -rf /tmp/txwtf-uploads 2>/dev/null || rm -rf /tmp/txwtf-uploads || true
+
+  # =============================================================================
+  # Build test image ONCE per run, share it with every image-consuming lane.
+  # =============================================================================
+  build-image:
+    name: Build test image
+    timeout-minutes: 90
+    runs-on: [self-hosted, Linux, X64]
+    # integration-postgres / integration-seaweedfs-s3 / frontend-tests all run the
+    # IDENTICAL Dockerfile.test-suite image. They used to EACH `docker compose
+    # build` it against the one shared Docker daemon on a self-hosted host; two
+    # builds unpacking the same base layer into the containerd content store at
+    # the same instant died with
+    #   failed to open writer: ref moby/1/... locked ... unavailable
+    # and a cancelled build orphaned a lease the next build then hit. The
+    # per-host flock meant to serialise this had escape hatches (build "anyway"
+    # on a 30-min wait timeout; "unserialised" if the lock dir was missing) so
+    # it still collided under load. Building the image exactly once here and
+    # handing it to the lanes as a docker-save artifact removes every concurrent
+    # build. The image excludes the app tree (compose bind-mounts .:/app at
+    # runtime) so it is a stable deps/browser environment, not a per-commit
+    # artifact. Runs on every event (frontend-tests, which is not master-gated,
+    # consumes it) and is intentionally NOT gated on unit-tests so the frontend
+    # lane is not queued behind the multi-hour backend suite.
+    env:
+      TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
+    steps:
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Prune docker cache (self-hosted runner disk hygiene)
+        run: |
+          # This is now the ONLY heavy build in the run and lands on a host
+          # whose docker storage can be a size-bounded tmpfs; reclaim old garbage
+          # first so a cold build does not ENOSPC. Mirrors the consumer lanes;
+          # does not touch buildx/volumes an active lane may be using.
+          docker container prune -f --filter "until=2h" 2>/dev/null || true
+          docker image prune -af --filter "until=24h" 2>/dev/null || true
+
+      - name: Generate docker-compose file
+        run: |
+          # Generated by run-tests.sh, never committed. Regeneration is
+          # idempotent. The generated backend/test-runner services carry an
+          # explicit `image: ${TXWTF_TEST_IMAGE:-...}` tag so the build below,
+          # the docker-save, and each lane's docker-load all name one image.
+          ./scripts/run-tests.sh --generate-only
+
+      - name: Build test image (the only docker build in the run)
+        timeout-minutes: 75
+        run: |
+          # Serialise against a build from a DIFFERENT run sharing this host (a
+          # concurrent PR): they still race shared base layers in the containerd
+          # content store even though the final tags differ. This is now the
+          # ONLY docker build in the run, so contention is rare -- BUT it must
+          # actually serialise: when the lock dir was missing the job fell back
+          # to "unserialised", a concurrent build then starved I/O (a 14-minute
+          # apt step) and the whole thing blew past the step timeout.
+          #
+          # So ENSURE the lock dir exists (root:docker 2775 so both runner users
+          # can share it) even on a runner where the tmpfiles.d unit has not run,
+          # and make the lock file group-readable so the second user's O_RDONLY
+          # flock works under any umask. Best-effort: needs sudo; the
+          # unserialised branch remains only as a last resort.
+          sudo install -d -m 2775 -g docker /run/lock/txwtf 2>/dev/null \
+            || mkdir -p /run/lock/txwtf 2>/dev/null || true
+          LOCK=/run/lock/txwtf/image-build.lock
+          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
+          chmod g+rw "$LOCK" 2>/dev/null || true
+          if [ -r "$LOCK" ]; then
+            # Wait up to 20m for another run's build to finish, then fail clean
+            # (never build unserialised on timeout). 20m wait + a cold build fit
+            # inside the 75-minute step.
+            exec 9<"$LOCK"
+            flock -w 1200 9 || { echo "::error::could not acquire $LOCK within 20m"; exit 1; }
+          else
+            echo "::notice::shared build lock $LOCK unavailable; building unserialised"
+          fi
+          # backend and test-runner share one image tag, so a single build
+          # produces the image every service and lane uses.
+          #
+          # The lock only serialises txwtf's own builds; other repos' runners
+          # share this Docker daemon. When one of them exports the same base
+          # layer at the same moment, containerd fails ours with "failed to
+          # open writer: ref moby/... locked ... unavailable" (#282's run
+          # 40184796702). That race is transient, so retry it; any other
+          # failure is real.
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if docker compose -f docker-compose.test-suite.yml build backend 2>&1 \
+                 | tee "$CI_SCRATCH/build.log"; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -q 'failed to open writer: ref .* locked' "$CI_SCRATCH/build.log"; then
+              exit 1
+            fi
+            echo "::warning::containerd content-store race (attempt $attempt); retrying"
+            sleep 20
+          done
+
+      - name: Export image to a shareable artifact
+        run: |
+          # Stage under CI_SCRATCH (per-user, per-job, on the ramdisk, removed
+          # in Cleanup) -- NOT a fixed /tmp path: two runner services on one
+          # host run as different users (tfx, github-runner) and share /tmp, so
+          # a fixed path collides cross-user (EACCES) and lets concurrent lanes
+          # clobber each other's tar; and / is not for CI (it filled up).
+          # gzip -1 keeps the multi-GB save small on the tmpfs and over the
+          # wire; docker load reads the gzip transparently.
+          mkdir -p "$CI_SCRATCH/txwtf-img"
+          docker save "$TXWTF_TEST_IMAGE" | gzip -1 > "$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
+          ls -lh "$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
+
+      - name: Upload test image
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-suite-image-${{ github.run_id }}
+          path: ${{ env.CI_SCRATCH }}/txwtf-img/test-suite-image.tar.gz
+          # Backstop only: the cleanup-test-image job deletes this artifact as
+          # soon as the consumer lanes finish, so it normally lives just for the
+          # duration of the run. retention-days caps it at 1 day if that cleanup
+          # job never runs (e.g. the whole run is cancelled mid-flight).
+          retention-days: 1
+          # overwrite so "Re-run all jobs" (same run_id, so same artifact name)
+          # replaces the prior attempt's artifact instead of failing this
+          # required job with a 409 name conflict.
+          overwrite: true
+          # Already gzip-compressed above; skip the redundant zip pass.
+          compression-level: 0
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+
+  # =============================================================================
+  # Integration Tests - PostgreSQL/Redis/Bitcoin/Mail (PR and Master)
+  # =============================================================================
+  integration-postgres:
+    name: Integration Tests (PostgreSQL)
+    # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
+    # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
+    timeout-minutes: 300
+    runs-on: [self-hosted, Linux, X64]
+    needs: [unit-tests, build-image]
+    # Long-running integration suite; runs on merges to master, matching the
+    # other DB / storage integration jobs below. Skipped on PRs to keep
+    # iteration fast, unless the PR carries the `run-integration` label (add
+    # it, then push): a change to these lanes or to database code can be
+    # checked before it lands.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
+    env:
+      # pytest-xdist workers. Each gets its own database on the shared server
+      # (txwtf_test_gw0, ...) and its own Redis database number; see
+      # _isolate_worker_environment in tests/conftest.py. Serially the suite
+      # needs about 10h here (~3,000 tests, each building the app), so it ran
+      # out its timeout at about half done. About 300 MB per worker was
+      # measured, so two lanes at 4 sharing a runner host fit.
+      PYTEST_WORKERS: "4"
+      # Unique compose project per lane. Multiple GitHub Actions runners share
+      # ONE Docker daemon on the self-hosted host, and the integration lanes fan
+      # out in parallel. With a shared/default project name, one lane's Cleanup
+      # `docker compose down -v` tore down another still-running lane's
+      # containers and volumes (seen as exit 137 / "relation does not exist" /
+      # S3 "No such key"). Scoping every compose command to a per-lane
+      # project (compose targets containers by project label) isolates them.
+      COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
+      # Must match the build-image job's tag so the generated compose resolves
+      # backend/test-runner to the image we docker-load below (no rebuild).
+      TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
+    steps:
+      - name: Prune docker cache (self-hosted runner disk hygiene)
+        run: |
+          # Self-hosted runners accumulate buildx layer cache, dangling
+          # images, stopped containers, and orphaned volumes from prior
+          # CI runs. With /var/lib/docker on tmpfs (or any size-bounded
+          # storage), this quickly exhausts free space and causes "no
+          # space left on device" mid-build. Prune older garbage while
+          # preserving recent layer cache for fast incremental builds.
+          docker container prune -f --filter "until=2h" 2>/dev/null || true
+          docker image prune -af --filter "until=24h" 2>/dev/null || true
+          # NOTE: `docker volume prune -f` and `docker buildx prune` are
+          # deliberately NOT run here. On this shared self-hosted runner the
+          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # in parallel against ONE Docker daemon. An unfiltered volume prune
+          # deletes volumes another lane is mid-setup on (seen as S3
+          # "No such key" and Postgres "unexpected EOF"), and buildx prune
+          # resets an in-flight build in another lane (Playwright "connection
+          # reset by peer"). Each lane already reclaims its own resources via
+          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
+          # left to the scheduled Runner Cleanup workflow, which is guarded so
+          # it does not prune while a run is active.
+
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          # The test-runner container runs as root and may have left
+          # root-owned files (test-results/, playwright-report/, etc.)
+          # in the bind-mounted workspace. The runner user cannot unlink
+          # those, which makes actions/checkout fail with EACCES. Use a
+          # short-lived root container to wipe them before checkout.
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Generate docker-compose file
+        run: |
+          # Generated by run-tests.sh, never committed. The file is
+          # gitignored and checkout cleans the workspace, so the old
+          # "if absent" guard never protected anything, and `2>/dev/null
+          # || true` hid failures. Regeneration is idempotent.
+          ./scripts/run-tests.sh --generate-only
+
+      - name: Download prebuilt test image
+        uses: actions/download-artifact@v4
+        with:
+          name: test-suite-image-${{ github.run_id }}
+          path: ${{ env.CI_SCRATCH }}/txwtf-img
+
+      - name: Load prebuilt test image
+        run: |
+          # The build-image job built and docker-saved the identical image once.
+          # Load it so the compose `up`/`run` below find backend/test-runner
+          # present and never build (no `--build` is passed anywhere) -- which is
+          # what removes the concurrent-build content-store races. Serialise the
+          # load on the same host lock as the build: concurrent lanes on one
+          # shared daemon ingest the SAME layer blobs into the containerd content
+          # store at once, which can surface the very "ref ... locked" error a
+          # concurrent build would. CI_SCRATCH is per-job so lanes never
+          # clobber each other's tar. Compose resolves `image:` to TXWTF_TEST_IMAGE.
+          IMG="$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
+          LOCK=/run/lock/txwtf/image-build.lock
+          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
+          if [ -r "$LOCK" ]; then exec 9<"$LOCK"; flock -w 600 9 || echo "::notice::load lock wait timed out; loading anyway"; fi
+          docker load -i "$IMG"
+          docker image inspect "$TXWTF_TEST_IMAGE" >/dev/null
+          rm -f "$IMG"
+
+      - name: Start services
+        run: |
+          docker compose -f docker-compose.test-suite.yml up -d postgres redis bitcoin mail
+          sleep 10
+          # Wait for services to be healthy
+          docker compose -f docker-compose.test-suite.yml ps
+
+      - name: Wait for PostgreSQL
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.test-suite.yml exec -T postgres pg_isready -U txwtf_test -d txwtf_test; then
+              echo "PostgreSQL is ready"
+              break
+            fi
+            echo "Waiting for PostgreSQL... ($i/30)"
+            sleep 2
+          done
+
+      - name: Wait for Redis
+        run: |
+          for i in $(seq 1 20); do
+            if docker compose -f docker-compose.test-suite.yml exec -T redis valkey-cli ping | grep -q PONG; then
+              echo "Redis is ready"
+              break
+            fi
+            echo "Waiting for Redis... ($i/20)"
+            sleep 2
+          done
+
+      - name: Wait for Bitcoin
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.test-suite.yml exec -T bitcoin bitcoin-cli -regtest -rpcuser=txwtf -rpcpassword=txwtf -rpcport=18443 getblockchaininfo > /dev/null 2>&1; then
+              echo "Bitcoin is ready"
+              break
+            fi
+            echo "Waiting for Bitcoin... ($i/30)"
+            sleep 3
+          done
+
+      - name: Run integration tests
+        run: |
+          docker compose -f docker-compose.test-suite.yml run --rm test-runner \
+            pytest tests/ -v --color=yes --tb=short \
+            -n "${PYTEST_WORKERS}" --dist load
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker-compose.test-suite.yml logs --tail=100
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          docker compose -f docker-compose.test-suite.yml down -v --remove-orphans
+          # Remove any root-owned artifacts the test-runner container may
+          # have written into the bind-mounted workspace, so the next
+          # checkout on this self-hosted runner does not fail with EACCES.
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+  # =============================================================================
+  # Extended Tests - Only run on master merge
+  # =============================================================================
+
+  # Integration Tests with SQLite (master only)
+  integration-sqlite:
+    name: Integration Tests (SQLite)
+    # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
+    # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
+    timeout-minutes: 300
+    runs-on: [self-hosted, Linux, X64]
+    needs: unit-tests
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
+    env:
+      # Unique compose project per lane (see integration-postgres for rationale).
+      COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
+      # xdist workers, each with its own SQLite file and Redis database
+      # number (see integration-postgres). Serially this lane took 3h21m.
+      PYTEST_WORKERS: "4"
+    steps:
+      - name: Prune docker cache (self-hosted runner disk hygiene)
+        run: |
+          docker container prune -f --filter "until=2h" 2>/dev/null || true
+          docker image prune -af --filter "until=24h" 2>/dev/null || true
+          # NOTE: `docker volume prune -f` and `docker buildx prune` are
+          # deliberately NOT run here. On this shared self-hosted runner the
+          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # in parallel against ONE Docker daemon. An unfiltered volume prune
+          # deletes volumes another lane is mid-setup on (seen as S3
+          # "No such key" and Postgres "unexpected EOF"), and buildx prune
+          # resets an in-flight build in another lane (Playwright "connection
+          # reset by peer"). Each lane already reclaims its own resources via
+          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
+          # left to the scheduled Runner Cleanup workflow, which is guarded so
+          # it does not prune while a run is active.
+
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Create virtual environment
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install poetry
+          poetry install --with dev --extras "$TEST_EXTRAS"
+
+      - name: Start Redis for registry tests
+        run: |
+          docker run -d --name sqlite-test-redis \
+            -p 6390:6379 \
+            valkey/valkey:9.1.2-alpine \
+            valkey-server --appendonly no --save ""
+          sleep 3
+
+      - name: Run tests with SQLite backend
+        run: |
+          source .venv/bin/activate
+          export TXWTF_API_DB_URL="sqlite+aiosqlite:///./test_db.sqlite"
+          export TXWTF_TEST_DB_URL="sqlite+aiosqlite:///./test_db.sqlite"
+          export TXWTF_REDIS_URL="redis://localhost:6390/15"
+          export TXWTF_TEST_MODE=1
+          # Isolate uploads to a unique per-run dir. The default
+          # /tmp/txwtf-uploads is a shared host path on the self-hosted
+          # runner that prior containerized jobs leave root-owned, causing
+          # EACCES when this host-based lane writes attachments.
+          export TXWTF_STORAGE_PATH="$(mktemp -d)"
+          # No -x. Fail-fast made this lane actively misleading: pytest
+          # aborts on the first failure and unittest orders alphabetically,
+          # so test_job_logs_complete_event ran BEFORE
+          # test_job_logs_start_event and the run stopped there. The sibling
+          # that looked like it passed had simply never executed -- exactly
+          # the trap that hid the event_code corruption for weeks. On a lane
+          # this slow to re-run, a complete failure list is worth far more
+          # than an early exit.
+          pytest tests/ -v --color=yes --tb=short \
+            -n "${PYTEST_WORKERS}" --dist load \
+            --ignore=tests/test_wallet.py \
+            --ignore=tests/test_email.py \
+            --ignore=tests/test_storage_s3.py
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          docker stop sqlite-test-redis 2>/dev/null || true
+          docker rm sqlite-test-redis 2>/dev/null || true
+          rm -rf .venv test_db.sqlite
+
+  # Integration Tests with MySQL (master only)
+  integration-mysql:
+    name: Integration Tests (MySQL)
+    # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
+    # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
+    timeout-minutes: 300
+    runs-on: [self-hosted, Linux, X64]
+    needs: unit-tests
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
+    env:
+      # Unique compose project per lane (see integration-postgres for rationale).
+      COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
+      # xdist workers, each with its own database (see integration-postgres).
+      # Serially this lane was 78% done when its 300 min ran out.
+      PYTEST_WORKERS: "4"
+    steps:
+      - name: Prune docker cache (self-hosted runner disk hygiene)
+        run: |
+          docker container prune -f --filter "until=2h" 2>/dev/null || true
+          docker image prune -af --filter "until=24h" 2>/dev/null || true
+          # NOTE: `docker volume prune -f` and `docker buildx prune` are
+          # deliberately NOT run here. On this shared self-hosted runner the
+          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # in parallel against ONE Docker daemon. An unfiltered volume prune
+          # deletes volumes another lane is mid-setup on (seen as S3
+          # "No such key" and Postgres "unexpected EOF"), and buildx prune
+          # resets an in-flight build in another lane (Playwright "connection
+          # reset by peer"). Each lane already reclaims its own resources via
+          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
+          # left to the scheduled Runner Cleanup workflow, which is guarded so
+          # it does not prune while a run is active.
+
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Create virtual environment
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install poetry
+          poetry install --with dev --extras "$TEST_EXTRAS"
+          # Ensure MySQL driver is installed
+          pip install aiomysql cryptography
+
+      - name: Start MySQL container
+        run: |
+          docker run -d --name mysql-test-db \
+            -p 3307:3306 \
+            -e MYSQL_ROOT_PASSWORD=txwtf_test_root \
+            -e MYSQL_DATABASE=txwtf_test \
+            -e MYSQL_USER=txwtf_test \
+            -e MYSQL_PASSWORD=txwtf_test_password \
+            --tmpfs /var/lib/mysql \
+            mysql:8.0
+
+      - name: Start Redis for registry tests
+        run: |
+          docker run -d --name mysql-test-redis \
+            -p 6391:6379 \
+            valkey/valkey:9.1.2-alpine \
+            valkey-server --appendonly no --save ""
+          sleep 3
+
+      - name: Wait for MySQL to be ready
+        run: |
+          for i in $(seq 1 60); do
+            if docker exec mysql-test-db mysqladmin ping -h localhost -u txwtf_test -ptxwtf_test_password --silent 2>/dev/null; then
+              echo "MySQL is ready"
+              break
+            fi
+            echo "Waiting for MySQL... ($i/60)"
+            sleep 3
+          done
+
+      - name: Let the test user create per-worker databases
+        run: |
+          # Each xdist worker runs in its own database (txwtf_test_gw0, ...),
+          # which tests/conftest.py creates when it is missing. The image grants
+          # the test user txwtf_test only; extend that to txwtf_test_*.
+          # Retried: the entrypoint restarts mysqld once after initializing,
+          # and the readiness probe above can pass before that.
+          for i in $(seq 1 30); do
+            if docker exec mysql-test-db mysql -uroot -ptxwtf_test_root \
+                 -e "GRANT ALL PRIVILEGES ON \`txwtf\_test\_%\`.* TO 'txwtf_test'@'%'"; then
+              echo "Granted txwtf_test_* to txwtf_test"
+              break
+            fi
+            [ "$i" = 30 ] && { echo "::error::could not grant the per-worker databases"; exit 1; }
+            sleep 2
+          done
+
+      - name: Run tests with MySQL backend
+        run: |
+          source .venv/bin/activate
+          export TXWTF_API_DB_URL="mysql+aiomysql://txwtf_test:txwtf_test_password@localhost:3307/txwtf_test"
+          export TXWTF_TEST_DB_URL="mysql+aiomysql://txwtf_test:txwtf_test_password@localhost:3307/txwtf_test"
+          export TXWTF_REDIS_URL="redis://localhost:6391/15"
+          export TXWTF_TEST_MODE=1
+          # Isolate uploads to a unique per-run dir. The default
+          # /tmp/txwtf-uploads is a shared host path on the self-hosted
+          # runner that prior containerized jobs leave root-owned, causing
+          # EACCES when this host-based lane writes attachments.
+          export TXWTF_STORAGE_PATH="$(mktemp -d)"
+          # No -x. Fail-fast made this lane actively misleading: pytest
+          # aborts on the first failure and unittest orders alphabetically,
+          # so test_job_logs_complete_event ran BEFORE
+          # test_job_logs_start_event and the run stopped there. The sibling
+          # that looked like it passed had simply never executed -- exactly
+          # the trap that hid the event_code corruption for weeks. On a lane
+          # this slow to re-run, a complete failure list is worth far more
+          # than an early exit.
+          pytest tests/ -v --color=yes --tb=short \
+            -n "${PYTEST_WORKERS}" --dist load \
+            --ignore=tests/test_wallet.py \
+            --ignore=tests/test_email.py \
+            --ignore=tests/test_storage_s3.py
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          docker stop mysql-test-db 2>/dev/null || true
+          docker rm mysql-test-db 2>/dev/null || true
+          docker stop mysql-test-redis 2>/dev/null || true
+          docker rm mysql-test-redis 2>/dev/null || true
+          rm -rf .venv
+
+  # Integration Tests with SeaweedFS S3 Storage Backend (master only)
+  integration-seaweedfs-s3:
+    name: Integration Tests (SeaweedFS S3 Storage)
+    # 300, like the other DB lanes: the second step runs the whole suite on
+    # PostgreSQL again, with S3 storage.
+    timeout-minutes: 300
+    runs-on: [self-hosted, Linux, X64]
+    needs: [unit-tests, build-image]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
+    env:
+      # Unique compose project per lane (see integration-postgres for rationale).
+      COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
+      # xdist workers, each with its own database (see integration-postgres).
+      PYTEST_WORKERS: "4"
+      # The seaweedfs overlay only ADDS services and overrides test-runner env;
+      # the backend/test-runner image is the same one build-image produced.
+      TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
+    steps:
+      - name: Prune docker cache (self-hosted runner disk hygiene)
+        run: |
+          docker container prune -f --filter "until=2h" 2>/dev/null || true
+          docker image prune -af --filter "until=24h" 2>/dev/null || true
+          # NOTE: `docker volume prune -f` and `docker buildx prune` are
+          # deliberately NOT run here. On this shared self-hosted runner the
+          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # in parallel against ONE Docker daemon. An unfiltered volume prune
+          # deletes volumes another lane is mid-setup on (seen as S3
+          # "No such key" and Postgres "unexpected EOF"), and buildx prune
+          # resets an in-flight build in another lane (Playwright "connection
+          # reset by peer"). Each lane already reclaims its own resources via
+          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
+          # left to the scheduled Runner Cleanup workflow, which is guarded so
+          # it does not prune while a run is active.
+
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Generate docker-compose files
+        run: |
+          # Generated by run-tests.sh, never committed. The file is
+          # gitignored and checkout cleans the workspace, so the old
+          # "if absent" guard never protected anything, and `2>/dev/null
+          # || true` hid failures. Regeneration is idempotent.
+          ./scripts/run-tests.sh --generate-only
+
+      - name: Download prebuilt test image
+        uses: actions/download-artifact@v4
+        with:
+          name: test-suite-image-${{ github.run_id }}
+          path: ${{ env.CI_SCRATCH }}/txwtf-img
+
+      - name: Load prebuilt test image
+        run: |
+          # Same image as every other lane (the seaweedfs overlay does not
+          # rebuild it). Serialised load from CI_SCRATCH -- see integration-postgres.
+          IMG="$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
+          LOCK=/run/lock/txwtf/image-build.lock
+          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
+          if [ -r "$LOCK" ]; then exec 9<"$LOCK"; flock -w 600 9 || echo "::notice::load lock wait timed out; loading anyway"; fi
+          docker load -i "$IMG"
+          docker image inspect "$TXWTF_TEST_IMAGE" >/dev/null
+          rm -f "$IMG"
+
+      - name: Start the backing services and SeaweedFS
+        run: |
+          # Name the services, as the PostgreSQL lane does. A bare `up -d`
+          # also starts `backend` (the Playwright lane's API server), which
+          # points at the same txwtf_test database: its startup create_all and
+          # seeding raced the tests' per-test resets, failing them with
+          # `relation "..." does not exist` and duplicate pg_type rows.
+          docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml \
+            up -d postgres redis bitcoin mail seaweedfs seaweedfs-init
+          sleep 15
+
+      - name: Wait for SeaweedFS to be ready
+        run: |
+          # Probe SeaweedFS over the compose network via `exec` rather than a
+          # host-side request to a fixed published port. Host ports are
+          # ephemeral (random) so parallel lanes don't collide on the daemon.
+          # The image is Alpine-based, so wget is available inside it.
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml exec -T seaweedfs wget -q -O /dev/null http://127.0.0.1:8333/healthz; then
+              echo "SeaweedFS is ready"
+              break
+            fi
+            echo "Waiting for SeaweedFS... ($i/30)"
+            sleep 3
+          done
+
+      - name: Initialize SeaweedFS (create bucket)
+        run: |
+          COMPOSE="docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml"
+
+          # Wait for seaweedfs-init to actually finish, then FAIL if it did not
+          # succeed, so a missing bucket costs 30 seconds here instead of a
+          # whole suite of NoSuchBucket/AccessDenied failures in application
+          # code that is fine.
+          CID=$($COMPOSE ps -aq seaweedfs-init)
+          if [ -z "$CID" ]; then
+            echo "::error title=SeaweedFS init missing::seaweedfs-init container was never created"
+            exit 1
+          fi
+
+          for i in $(seq 1 90); do
+            STATE=$(docker inspect -f '{{.State.Status}}' "$CID" 2>/dev/null || echo unknown)
+            [ "$STATE" = "exited" ] && break
+            sleep 2
+          done
+
+          $COMPOSE logs seaweedfs-init
+
+          STATE=$(docker inspect -f '{{.State.Status}}' "$CID" 2>/dev/null || echo unknown)
+          if [ "$STATE" != "exited" ]; then
+            echo "::error title=SeaweedFS init hung::seaweedfs-init did not exit within 180s (state=$STATE)"
+            exit 1
+          fi
+
+          CODE=$(docker inspect -f '{{.State.ExitCode}}' "$CID" 2>/dev/null || echo 1)
+          if [ "$CODE" != "0" ]; then
+            echo "::error title=SeaweedFS init failed::seaweedfs-init exited $CODE - the bucket was not created or the S3 config is not enforced, so the S3 tests would fail. See the logs above."
+            exit 1
+          fi
+          echo "seaweedfs-init completed successfully"
+
+      - name: Wait for PostgreSQL
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.test-suite.yml exec -T postgres pg_isready -U txwtf_test -d txwtf_test; then
+              echo "PostgreSQL is ready"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Wait for Redis
+        run: |
+          for i in $(seq 1 20); do
+            if docker compose -f docker-compose.test-suite.yml exec -T redis valkey-cli ping | grep -q PONG; then
+              echo "Redis is ready"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Run tests with SeaweedFS S3 storage backend
+        run: |
+          docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml run --rm test-runner \
+            pytest tests/ -v --color=yes --tb=short \
+            -n "${PYTEST_WORKERS}" --dist load \
+            -k "storage or upload or attachment or profile_image or image"
+
+      - name: Run full test suite with S3 backend
+        run: |
+          docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml run --rm test-runner \
+            pytest tests/ -v --color=yes --tb=short \
+            -n "${PYTEST_WORKERS}" --dist load
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml logs --tail=100
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml down -v --remove-orphans
+
+  # =============================================================================
+  # Frontend Tests (Optional - if Playwright is configured)
+  # =============================================================================
+  frontend-tests:
+    name: Frontend Tests (Playwright)
+    # 110. The suite is ~182 tests and now runs on a pinned 4 workers
+    # (playwright.config.js) so the result stops depending on which runner
+    # takes the job. That trades wall-clock for determinism: the runner that
+    # produces the good result already takes ~62 minutes.
+    timeout-minutes: 110
+    runs-on: [self-hosted, Linux, X64]
+    # Needs build-image (the fast, image-only job) but deliberately NOT
+    # unit-tests, unlike the integration lanes. Those gate on the backend suite
+    # so a broken backend does not burn container builds. These test the SPA and
+    # do not depend on the Python suite passing, and queueing them behind a lane
+    # that takes hours is a large part of why the frontend went untested in
+    # practice: by the time the gate opened the run had often already been
+    # cancelled. build-image runs in parallel with unit-tests, so this still
+    # starts promptly.
+    needs: build-image
+    env:
+      # Unique compose project per lane (see integration-postgres for rationale).
+      COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
+      # Match the build-image job's tag so the generated compose resolves
+      # backend/test-runner to the image we docker-load below (no rebuild).
+      TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
+    steps:
+      - name: Prune docker cache (self-hosted runner disk hygiene)
+        run: |
+          docker container prune -f --filter "until=2h" 2>/dev/null || true
+          docker image prune -af --filter "until=24h" 2>/dev/null || true
+          # NOTE: `docker volume prune -f` and `docker buildx prune` are
+          # deliberately NOT run here. On this shared self-hosted runner the
+          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # in parallel against ONE Docker daemon. An unfiltered volume prune
+          # deletes volumes another lane is mid-setup on (seen as S3
+          # "No such key" and Postgres "unexpected EOF"), and buildx prune
+          # resets an in-flight build in another lane (Playwright "connection
+          # reset by peer"). Each lane already reclaims its own resources via
+          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
+          # left to the scheduled Runner Cleanup workflow, which is guarded so
+          # it does not prune while a run is active.
+
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Check if frontend tests exist
+        id: check_frontend
+        run: |
+          if [ -d "frontend/playwright" ] && ls frontend/playwright/*.spec.js 1> /dev/null 2>&1; then
+            echo "has_tests=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_tests=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Generate docker-compose file
+        if: steps.check_frontend.outputs.has_tests == 'true'
+        run: |
+          # The compose file is generated by run-tests.sh, not committed.
+          # No `2>/dev/null || true` and no "if absent" guard: the file is
+          # gitignored and checkout cleans the workspace, so it is ALWAYS
+          # absent, and swallowing stderr here once hid a six-hour stall.
+          # Regeneration is idempotent, so just run it and let it fail loudly.
+          ./scripts/run-tests.sh --generate-only
+
+      - name: Download prebuilt test image
+        if: steps.check_frontend.outputs.has_tests == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: test-suite-image-${{ github.run_id }}
+          path: ${{ env.CI_SCRATCH }}/txwtf-img
+
+      - name: Load prebuilt test image
+        if: steps.check_frontend.outputs.has_tests == 'true'
+        run: |
+          # The build-image job built and docker-saved the identical image once.
+          # Load it so the compose `up`/`run` below find backend/test-runner
+          # present and never build (no `--build` is passed anywhere) -- which is
+          # what removes the concurrent-build content-store races that killed
+          # this lane in ~4 minutes. Serialised load from CI_SCRATCH on the same
+          # host lock as the build -- see integration-postgres for the rationale.
+          IMG="$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
+          LOCK=/run/lock/txwtf/image-build.lock
+          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
+          if [ -r "$LOCK" ]; then exec 9<"$LOCK"; flock -w 600 9 || echo "::notice::load lock wait timed out; loading anyway"; fi
+          docker load -i "$IMG"
+          docker image inspect "$TXWTF_TEST_IMAGE" >/dev/null
+          rm -f "$IMG"
+
+      - name: Start backend services
+        if: steps.check_frontend.outputs.has_tests == 'true'
+        timeout-minutes: 10
+        run: |
+          docker compose -f docker-compose.test-suite.yml up -d
+          sleep 20
+
+      - name: Wait for backend
+        if: steps.check_frontend.outputs.has_tests == 'true'
+        run: |
+          # Probe the backend over the docker-compose network using the same
+          # hostname/port that the Playwright runner will use, so the wait and
+          # the test step agree on the target.
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.test-suite.yml run --rm --no-deps \
+                 test-runner bash -lc "curl -sf http://backend:8086/ > /dev/null"; then
+              echo "Backend is ready"
+              break
+            fi
+            echo "Waiting for backend... ($i/30)"
+            sleep 3
+          done
+
+      - name: Run Playwright tests in test-runner container
+        id: playwright
+        # 75. The 20-minute bound originally killed the first run that
+        # actually executed, mid-suite at test 73 of 180. 60 then proved too
+        # tight once workers were pinned to 4 -- a run was killed at test 147
+        # of 182, which tells us less than a noisy result does. Still a bound,
+        # not an invitation to hang: the job timeout backstops it.
+        timeout-minutes: 75
+        if: steps.check_frontend.outputs.has_tests == 'true'
+        # A failing Playwright run now fails this step. It used to exit 0
+        # unconditionally so a flaky UI test could not block merges, but
+        # combined with the runaway above that meant the lane reported success
+        # while executing no tests at all -- the worst of both worlds.
+        #
+        # This does not block merges: "Frontend Tests" is not a required check
+        # on master (only "Lint (black)" and "Unit Tests" are), so a red run
+        # marks the PR UNSTABLE and stays mergeable. The difference is that the
+        # result is now honest. The report artifact is still uploaded on
+        # failure by the step below, which runs on `always()`.
+        run: |
+          set +e
+          docker compose -f docker-compose.test-suite.yml run --rm \
+            -e PLAYWRIGHT_TEST_BASE_URL="http://backend:8086" \
+            test-runner \
+            bash -lc "npx playwright test --reporter=list"
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=Playwright tests failed::Playwright exited with status $status. See the playwright-report artifact for details."
+            echo "PLAYWRIGHT_STATUS=$status" >> "$GITHUB_ENV"
+          fi
+          exit "$status"
+
+      - name: Make Playwright artifacts readable
+        # Gated only on the tests having run. It used to also require
+        # env.PLAYWRIGHT_STATUS, which is set by the test step -- but that step
+        # now exits non-zero on failure, and the variable did not survive to be
+        # visible here, so both this and the upload below were skipped on the
+        # one run that actually had failures to report. Dropping the condition
+        # means the report exists exactly when there is something to look at.
+        # Only when there is something to diagnose. Uploading on every run
+        # cost 2.7GB of Actions storage in three days: a failing run retains
+        # a trace per failed test, and the 37-failure runs produced
+        # 300-560MB each. Keyed off the step's real outcome rather than an
+        # env var set inside it, which is what silently never fired before.
+        if: always() && steps.check_frontend.outputs.has_tests == 'true' && steps.playwright.outcome == 'failure'
+        run: |
+          # Make root-owned playwright artifacts (created inside the container)
+          # readable to the runner so actions/upload-artifact can read them.
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "chmod -R a+rX /work/frontend/playwright-report /work/test-results 2>/dev/null || true" \
+              || true
+          fi
+
+      - name: Upload Playwright report artifact
+        # Only when there is something to diagnose. Uploading on every run
+        # cost 2.7GB of Actions storage in three days: a failing run retains
+        # a trace per failed test, and the 37-failure runs produced
+        # 300-560MB each. Keyed off the step's real outcome rather than an
+        # env var set inside it, which is what silently never fired before.
+        if: always() && steps.check_frontend.outputs.has_tests == 'true' && steps.playwright.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          docker compose -f docker-compose.test-suite.yml down -v --remove-orphans 2>/dev/null || true
+          # Remove root-owned Playwright artifacts so the next checkout on
+          # this self-hosted runner does not hit EACCES on unlink.
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+  # =============================================================================
+  # Summary Job - Reports overall status
+  # =============================================================================
+  ci-summary:
+    name: CI Summary
+    timeout-minutes: 10
+    runs-on: [self-hosted, Linux, X64]
+    # `lint` is included deliberately: it was previously omitted, which made a
+    # red lint structurally invisible to this job.
+    needs:
+      - lint
+      - unit-tests
+      - build-image
+      - integration-postgres
+      - integration-sqlite
+      - integration-mysql
+      - integration-seaweedfs-s3
+      - frontend-tests
+    if: always()
+    steps:
+      - name: Check job results
+        # Results come through env rather than being interpolated into the
+        # script body, so a result string can never be spliced into bash.
+        env:
+          LINT: ${{ needs.lint.result }}
+          UNIT: ${{ needs.unit-tests.result }}
+          BUILD_IMAGE: ${{ needs.build-image.result }}
+          PG: ${{ needs.integration-postgres.result }}
+          SQLITE: ${{ needs.integration-sqlite.result }}
+          MYSQL: ${{ needs.integration-mysql.result }}
+          SEAWEEDFS: ${{ needs.integration-seaweedfs-s3.result }}
+          FRONTEND: ${{ needs.frontend-tests.result }}
+          IS_MASTER_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        run: |
+          echo "=== CI Pipeline Summary ==="
+          echo "Event: ${{ github.event_name }}"
+          echo "Ref: ${{ github.ref }}"
+          echo ""
+          echo "Lint (black):             $LINT"
+          echo "Unit Tests:               $UNIT"
+          echo "Build test image:         $BUILD_IMAGE"
+          echo "Integration (PostgreSQL): $PG"
+          echo "Integration (SQLite):     $SQLITE"
+          echo "Integration (MySQL):      $MYSQL"
+          echo "Integration (SeaweedFS):  $SEAWEEDFS"
+          echo "Frontend Tests:           $FRONTEND"
+          echo ""
+
+          failed=0
+
+          # Only `success` counts as a pass. The previous version compared
+          # against the literal string "failure", so `cancelled` and
+          # `timed_out` were reported as green -- a run with a cancelled unit
+          # lane printed "All required tests passed!".
+          require_pass() {
+            if [ "$2" != "success" ]; then
+              echo "::error::$1 did not pass: $2"
+              failed=1
+            fi
+          }
+
+          # The integration lanes are gated to master pushes, so `skipped` is
+          # their expected state on a PR. Anything other than success/skipped
+          # (failure, cancelled, timed_out) is still a real problem.
+          require_pass_or_skip() {
+            case "$2" in
+              success) ;;
+              skipped) echo "  (skipped: $1 runs on master pushes only)" ;;
+              *) echo "::error::$1 did not pass: $2"; failed=1 ;;
+            esac
+          }
+
+          # lint and unit-tests are unconditional -- they must actually succeed.
+          require_pass "Lint (black)" "$LINT"
+          require_pass "Unit Tests" "$UNIT"
+
+          # build-image runs on every event (frontend-tests consumes it), so it
+          # must succeed -- if it did not, the image-consuming lanes were skipped
+          # for lack of an image and their status is not trustworthy on its own.
+          require_pass "Build test image" "$BUILD_IMAGE"
+
+          require_pass_or_skip "Integration (PostgreSQL)" "$PG"
+
+          # Extended lanes run only on master, where a failure matters.
+          if [ "$IS_MASTER_PUSH" == "true" ]; then
+            require_pass_or_skip "Integration (SQLite)" "$SQLITE"
+            require_pass_or_skip "Integration (MySQL)" "$MYSQL"
+            require_pass_or_skip "Integration (SeaweedFS S3)" "$SEAWEEDFS"
+          fi
+
+          # frontend-tests is no longer report-only. It used to exit 0 come
+          # what may, which combined with the runaway in the generate step
+          # meant the lane could report success having run no tests at all.
+          # It runs on every event (no master-only gate), so `skipped` is not
+          # an expected state here.
+          #
+          # This still does not block merges: neither this summary nor
+          # "Frontend Tests" is a required check on master, so a red SPA run
+          # marks the PR UNSTABLE and leaves it mergeable. It just stops
+          # reporting green for work that never happened.
+          require_pass "Frontend Tests" "$FRONTEND"
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::CI Summary: one or more required jobs did not pass"
+            exit 1
+          fi
+
+          echo "::notice::All required jobs passed"
+
+  # =============================================================================
+  # Cleanup - delete this run's 1.2 GB test-suite-image artifact once the lanes
+  # that consume it have finished. The image only needs to exist to hand the
+  # built container from build-image to the integration/frontend lanes DURING
+  # the run; retaining it afterwards is what filled the org's Actions storage
+  # quota (~13 GB of accumulated per-run images). Deleting it here keeps
+  # steady-state image storage at ~0.
+  #
+  # Trade-off: a delayed "Re-run failed jobs" of a consumer lane can no longer
+  # download the image (it is gone) -- use "Re-run all jobs", which rebuilds it.
+  # =============================================================================
+  cleanup-test-image:
+    name: Delete test image artifact
+    needs: [integration-postgres, integration-seaweedfs-s3, frontend-tests]
+    if: always()
+    timeout-minutes: 10
+    runs-on: [self-hosted, Linux, X64]
+    permissions:
+      actions: write
+    steps:
+      - name: Delete this run's test-suite-image artifact
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const name = `test-suite-image-${context.runId}`;
+            const arts = await github.paginate(
+              github.rest.actions.listWorkflowRunArtifacts,
+              { owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId, per_page: 100 }
+            );
+            const mine = arts.filter(a => a.name === name);
+            if (mine.length === 0) { core.info(`No ${name} artifact to delete.`); return; }
+            for (const a of mine) {
+              await github.rest.actions.deleteArtifact({
+                owner: context.repo.owner, repo: context.repo.repo, artifact_id: a.id,
+              });
+              core.info(`Deleted artifact ${a.name} (id ${a.id}, ${a.size_in_bytes} bytes).`);
+            }

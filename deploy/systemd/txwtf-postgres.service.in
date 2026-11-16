@@ -1,0 +1,31 @@
+# txwtf's PostgreSQL, from cvcpkg's postgresql-server package. Rendered by
+# deploy/systemd/install-services.sh: @PG_PREFIX@ is the package's prefix,
+# @STATE_DIR@ the host state directory, @USER@ the account that owns the data.
+# The settings are docker-compose.production.yml's `postgres` command.
+[Unit]
+Description=txwtf PostgreSQL (cvcpkg postgresql-server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Environment=PATH=@PG_PREFIX@/bin:/usr/bin:/bin
+ExecStart=@PG_PREFIX@/bin/postgres -D @STATE_DIR@/postgres \
+    -c listen_addresses=127.0.0.1 -c port=@PG_PORT@ \
+    -c unix_socket_directories=@STATE_DIR@/run \
+    -c shared_buffers=256MB -c effective_cache_size=768MB \
+    -c work_mem=16MB -c maintenance_work_mem=128MB -c max_connections=100 \
+    -c checkpoint_timeout=15min -c max_wal_size=1GB -c min_wal_size=256MB \
+    -c wal_compression=on -c log_statement=mod -c log_min_duration_statement=1000
+ExecReload=/bin/kill -HUP $MAINPID
+# postgres's own fast shutdown: SIGINT to the postmaster, no SIGKILL storm.
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

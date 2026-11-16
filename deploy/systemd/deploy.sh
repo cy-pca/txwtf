@@ -1,0 +1,210 @@
+#!/bin/bash
+# deploy.sh — deploy a txwtf-cp312 release as the txwtf-backend systemd unit.
+#
+# Streamed over ssh by the deploy workflow (`ssh host 'bash -s -- <version>
+# <label>' < deploy/systemd/deploy.sh`), so the host keeps no source checkout:
+# the backend, its interpreter and every dependency come from the cvcpkg bundle.
+#   1. Installs atxcf/txwtf-cp312==<version> into a fresh prefix under
+#      $PREFIX_ROOT/releases/.
+#   2. Imports txwtf with the bundle's interpreter, so a missing native
+#      dependency fails before anything changes.
+#   3. Runs the release's alembic migrations (share/txwtf/alembic.ini) against
+#      the live database, as the compose deploy does before its restart.
+#   4. Renders the unit from the release's share/txwtf/deploy/, points
+#      $PREFIX_ROOT/current at the release, restarts txwtf-backend and waits for
+#      /health. On failure it points `current` back and restarts the old release.
+#      (Migrations are not rolled back; they are written to be additive.)
+#
+# Host prerequisites: deploy/systemd/README.md (state directory, txwtf.env,
+# install-services.sh, cvcpkg CLI, atxcf reader token, sudoers).
+#
+# Usage: deploy.sh <version> [<label>]
+set -euo pipefail
+
+VERSION="${1:?Usage: deploy.sh <version> [<label>]}"
+LABEL="${2:-manual}"
+
+STATE_DIR="${TXWTF_STATE_DIR:-/srv/txwtf}"
+SERVICE_USER="${TXWTF_USER:-txwtf}"
+PREFIX_ROOT="${TXWTF_PREFIX_ROOT:-/opt/txwtf}"
+RELEASES="$PREFIX_ROOT/releases"
+CURRENT="$PREFIX_ROOT/current"
+KEEP_RELEASES=3
+COMPONENT="atxcf/txwtf-cp312"
+CVCPKG="${CVCPKG:-$HOME/.local/bin/cvcpkg}"
+TOKEN_FILE="${TXWTF_TOKEN_FILE:-$HOME/.config/txwtf/cvcpkg-token}"
+UNIT_DST="/etc/systemd/system/txwtf-backend.service"
+DEPLOY_LOG="${TXWTF_DEPLOY_LOG:-$HOME/logs/txwtf-deploy.log}"
+
+mkdir -p "$(dirname "$DEPLOY_LOG")" "$RELEASES"
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$DEPLOY_LOG"; }
+die() { log "ERROR: $*"; exit 1; }
+
+log "=== Deploy started: $COMPONENT $VERSION ($LABEL) ==="
+[[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "invalid version: $VERSION"
+[[ "$LABEL" =~ ^[0-9A-Za-z._-]{1,40}$ ]] || die "invalid label: $LABEL"
+[[ -x "$CVCPKG" ]] || die "cvcpkg CLI not found at $CVCPKG"
+[[ -r "$TOKEN_FILE" ]] || die "atxcf org reader token not found at $TOKEN_FILE"
+[[ -r "$STATE_DIR/txwtf.env" ]] || die "$STATE_DIR/txwtf.env missing"
+PORT="$(sed -n 's/^TXWTF_BACKEND_PORT=//p' "$STATE_DIR/txwtf.env" | tail -n 1)"
+PORT="${PORT:-8086}"
+
+PREV_TARGET=""
+if [[ -L "$CURRENT" ]]; then
+    PREV_TARGET="$(readlink "$CURRENT")"
+    [[ "$PREV_TARGET" == "$RELEASES"/* && -d "$PREV_TARGET" ]] || PREV_TARGET=""
+fi
+log "Previous release: ${PREV_TARGET:-none}"
+
+# --- 1. Install ---
+NEW="$RELEASES/$VERSION-${LABEL:0:12}-$(date +%Y%m%d%H%M%S)"
+log "Installing $COMPONENT==$VERSION into $NEW"
+if ! CVCPKG_TOKEN="$(cat "$TOKEN_FILE")" "$CVCPKG" install "$COMPONENT==$VERSION" \
+        --org atxcf --prefix "$NEW" 2>&1 | tail -15 | tee -a "$DEPLOY_LOG"; then
+    rm -rf "$NEW"
+    die "cvcpkg install failed; nothing changed"
+fi
+# The unit templates come from the release itself; TXWTF_DEPLOY_TEMPLATES
+# overrides that (the CI rehearsal, and the first deploy of a release built
+# before share/txwtf/deploy existed).
+templates_of() { echo "${TXWTF_DEPLOY_TEMPLATES:-$1/share/txwtf/deploy}"; }
+TEMPLATE="$(templates_of "$NEW")/txwtf-backend.service.in"
+[[ -f "$TEMPLATE" ]] || { rm -rf "$NEW"; die "$NEW ships no share/txwtf/deploy (needs a release built with deploy/systemd)"; }
+RUN_PATH="$NEW/bin:/usr/local/bin:/usr/bin:/bin"
+
+# --- 2. Import check, the way the unit runs it ---
+if ! (cd / && env -i PATH="$RUN_PATH" "$NEW/bin/python3.12" -I -c \
+        'import txwtf, txwtf.api, txwtf.__main__; print("txwtf from", txwtf.__file__)' \
+        2>&1 | tail -5 | tee -a "$DEPLOY_LOG"); then
+    rm -rf "$NEW"
+    die "import check failed; nothing changed"
+fi
+
+# --- 3. Migrations ---
+# txwtf.env is systemd's EnvironmentFile format: KEY=VALUE taken literally
+# (no expansion), a value wrapped in matching quotes losing them. So it is read
+# line by line here the same way, never sourced: a password with `$` or a space
+# would not survive the shell.
+load_env() {
+    local line value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+        value="${line#*=}"
+        if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        fi
+        export "${line%%=*}=$value"
+    done < "$1"
+}
+in_env() {  # run a command the way the unit would: its defaults, txwtf.env, its PATH
+    (cd / \
+        && export TXWTF_STORAGE_PATH="$STATE_DIR/data/uploads" \
+                  GEOIP_DATABASE_PATH="$STATE_DIR/data/geoip/GeoLite2-City.mmdb" \
+        && load_env "$STATE_DIR/txwtf.env" && PATH="$RUN_PATH" "$@")
+}
+alembic() { in_env "$NEW/bin/python3.12" -I -m alembic -c "$NEW/share/txwtf/alembic.ini" "$@"; }
+fail_migrations() { rm -rf "$NEW"; die "migrations failed; still on ${PREV_TARGET:-the previous release}"; }
+
+# The migrations start from an existing schema, so a database is classified
+# first (scripts/run-production.sh and docs/PRODUCTION_DEPLOYMENT.md do the
+# same): an empty one is created at this release's schema by `txwtf init-db`
+# and stamped `head`; tables without alembic_version predate the migrations
+# and are stamped `initial_baseline`; then `upgrade head` either way.
+DB_STATE="$(in_env "$NEW/bin/python3.12" -I - <<'PY' 2>>"$DEPLOY_LOG"
+import asyncio, os
+from sqlalchemy import inspect
+from sqlalchemy.ext.asyncio import create_async_engine
+async def main():
+    engine = create_async_engine(os.environ["TXWTF_DB_URL"])
+    async with engine.connect() as conn:
+        names = await conn.run_sync(lambda c: inspect(c).get_table_names())
+    await engine.dispose()
+    print("versioned" if "alembic_version" in names else "legacy" if "user" in names else "empty")
+asyncio.run(main())
+PY
+)" || fail_migrations
+log "database: $DB_STATE"
+case "$DB_STATE" in
+    empty)
+        # init-db also writes the default avatar into TXWTF_STORAGE_PATH, which
+        # belongs to the service user, so it runs as that user. This happens
+        # once, on a new host's first deploy (a migrated database is never
+        # empty), and needs `sudo -u <service user>` with the environment kept.
+        # From $STATE_DIR/data: init-db writes the avatar to <cwd>/uploads/global
+        # (txwtf.core.create_default_global_avatar ignores TXWTF_STORAGE_PATH),
+        # and <cwd>/uploads is TXWTF_STORAGE_PATH there.
+        log "txwtf init-db as $SERVICE_USER (fresh database), then alembic stamp head"
+        if ! { in_env sudo --preserve-env=PATH,TXWTF_DB_URL,TXWTF_ROOT_PASSWORD,TXWTF_STORAGE_PATH,GEOIP_DATABASE_PATH \
+                    -u "$SERVICE_USER" env --chdir="$STATE_DIR/data" \
+                    "$NEW/bin/python3.12" -I -m txwtf init-db \
+                && alembic stamp head; } 2>&1 | tail -20 | tee -a "$DEPLOY_LOG"; then
+            fail_migrations
+        fi ;;
+    legacy)
+        log "alembic stamp initial_baseline (tables without migration tracking)"
+        if ! alembic stamp initial_baseline 2>&1 | tail -5 | tee -a "$DEPLOY_LOG"; then
+            fail_migrations
+        fi ;;
+    versioned) ;;
+    *) fail_migrations ;;
+esac
+log "alembic upgrade head"
+if ! alembic upgrade head 2>&1 | tail -20 | tee -a "$DEPLOY_LOG"; then
+    fail_migrations
+fi
+
+# --- 4. Switch, restart, verify ---
+render_unit() {  # release whose template to render; the unit runs `current`
+    # Rendered to one fixed path, so the sudoers rule for `install` can name it.
+    local t
+    t="$(templates_of "$1")/txwtf-backend.service.in"
+    local out="$PREFIX_ROOT/units/txwtf-backend.service"
+    [[ -f "$t" ]] || return 1
+    mkdir -p "$PREFIX_ROOT/units"
+    sed -e "s#@PREFIX@#$CURRENT#g" -e "s#@STATE_DIR@#$STATE_DIR#g" \
+        -e "s#@USER@#$SERVICE_USER#g" "$t" > "$out.new"
+    if grep -q '@[A-Z_]*@' "$out.new"; then return 1; fi
+    mv -f "$out.new" "$out"
+    sudo install -m 0644 "$out" "$UNIT_DST"
+    sudo systemctl daemon-reload
+}
+switch_to() {
+    ln -sfn "$1" "$CURRENT.next"
+    mv -Tf "$CURRENT.next" "$CURRENT"
+}
+healthy() {
+    for _ in $(seq 1 24); do
+        sleep 5
+        systemctl is-active --quiet txwtf-backend || continue
+        curl -sf -m 5 -o /dev/null "http://127.0.0.1:$PORT/health" && return 0
+    done
+    return 1
+}
+
+render_unit "$NEW" || { rm -rf "$NEW"; die "could not render the backend unit"; }
+switch_to "$NEW"
+log "current -> $NEW"
+sudo systemctl enable txwtf-backend >/dev/null 2>&1 || true
+sudo systemctl restart txwtf-backend
+
+if healthy; then
+    log "=== Deploy SUCCESS: $COMPONENT $VERSION ($LABEL) ==="
+else
+    log "WARNING: txwtf-backend unhealthy; rolling back"
+    if [[ -n "$PREV_TARGET" ]]; then
+        switch_to "$PREV_TARGET"
+        render_unit "$PREV_TARGET" || log "WARNING: $PREV_TARGET has no unit template; keeping the new unit"
+        log "current -> $PREV_TARGET"
+    fi
+    sudo systemctl restart txwtf-backend || true
+    log "=== Deploy FAILED: rolled back to ${PREV_TARGET:-no previous release} ==="
+    exit 1
+fi
+
+# --- 5. Keep the newest $KEEP_RELEASES releases (never the live one) ---
+live="$(readlink -f "$CURRENT")"
+ls -1dt "$RELEASES"/*/ 2>/dev/null | sed 's#/$##' | tail -n +$((KEEP_RELEASES + 1)) | while read -r old; do
+    [[ "$old" == "$live" ]] && continue
+    log "pruning $old"
+    rm -rf "$old"
+done

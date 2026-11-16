@@ -1,0 +1,503 @@
+"""
+Tests for paid/locked posts (POST_TYPES feature 2).
+
+Covers:
+- Creating a paid post requires a positive price.
+- A locked post hides content/HTML from non-owners until unlocked.
+- The author always sees their own paid-post content.
+- Unlocking transfers scrip (author net up, buyer down) and routes the
+  platform fee to ``__treasury__``.
+- A ``PostUnlock`` record is created; Post.unlock_count / revenue_scrip update.
+- After unlocking, the content is revealed to the buyer.
+- Self-unlock, duplicate unlock, insufficient balance, and unlocking a
+  non-paid post are rejected.
+- The unlock-status endpoint reflects access.
+"""
+
+from contextlib import asynccontextmanager
+from decimal import Decimal
+import unittest
+from uuid import uuid4
+
+from asgi_lifespan import LifespanManager
+from httpx import ASGITransport, AsyncClient
+from fastapi import FastAPI
+from sqlmodel import select
+
+from txwtf.api import create_app
+from txwtf.core.db import get_session
+from txwtf.core import gen_user
+from txwtf.core.model import Post, PostUnlock, User
+from txwtf.core.scrip import (
+    mint_scrip,
+    get_scrip_balance,
+    get_treasury_balance,
+    update_monetization_settings,
+)
+from tests.utils import reset_test_database
+
+
+@asynccontextmanager
+async def get_client(app: FastAPI, headers=None):
+    if headers is None:
+        headers = {}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://localhost", headers=headers
+    ) as ac:
+        yield ac
+
+
+class TestPaidPostsAPI(unittest.IsolatedAsyncioTestCase):
+    """Tests for the paid/locked post endpoints and core logic."""
+
+    async def asyncSetUp(self):
+        await reset_test_database()
+        self._app = create_app()
+
+    async def asyncTearDown(self):
+        if hasattr(self._app, "_engine") and self._app._engine is not None:
+            await self._app._engine.dispose()
+
+    async def _register_user(self, manager):
+        """Register + log in a user. Returns (headers, user_id, username)."""
+        fakeuser = gen_user()
+        username = f"{fakeuser.username[:20]}_{uuid4().hex[:8]}"
+        email = f"{uuid4().hex[:8]}_{fakeuser.email}"
+        async with get_client(manager.app) as ac:
+            reg = await ac.post(
+                "/user/register",
+                json={
+                    "username": username,
+                    "password": fakeuser.password,
+                    "verify_password": fakeuser.password,
+                    "name": fakeuser.name,
+                    "email": email,
+                    "add_user_to_default_group": True,
+                },
+            )
+            assert reg.status_code == 200, reg.text
+            login = await ac.post(
+                "/user/login",
+                json={"username": username, "password": fakeuser.password},
+            )
+            assert login.status_code == 200, login.text
+            token = login.json()["token"]
+
+        async with get_session(self._app._engine) as session:
+            res = await session.exec(select(User).where(User.username == username))
+            uid = res.first().id
+
+        return {"Authorization": f"Bearer {token}"}, uid, username
+
+    async def _create_paid_post(self, manager, headers, price="100", content="secret"):
+        async with get_client(manager.app, headers) as ac:
+            resp = await ac.post(
+                "/social/posts",
+                json={
+                    "content": content,
+                    "visibility": "public",
+                    "is_paid_content": True,
+                    "price_scrip": str(price),
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+    async def _fund(self, user_id, amount):
+        async with get_session(self._app._engine) as session:
+            await mint_scrip(session, user_id, Decimal(amount), "test_funding")
+            await session.commit()
+
+    async def _setup_author_and_buyer(self, manager, fund="1000"):
+        """Throwaway admin (id==1), then author + funded buyer."""
+        await self._register_user(manager)
+        author_headers, author_id, _ = await self._register_user(manager)
+        buyer_headers, buyer_id, _ = await self._register_user(manager)
+        if fund is not None:
+            await self._fund(buyer_id, fund)
+        return author_headers, author_id, buyer_headers, buyer_id
+
+    async def test_create_paid_post_requires_price(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            await self._register_user(manager)  # throwaway admin
+            author_headers, _, _ = await self._register_user(manager)
+            async with get_client(manager.app, author_headers) as ac:
+                resp = await ac.post(
+                    "/social/posts",
+                    json={
+                        "content": "secret",
+                        "visibility": "public",
+                        "is_paid_content": True,
+                        "price_scrip": "0",
+                    },
+                )
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertIn("PostUnlockInvalidPrice", resp.text)
+
+    async def test_locked_for_non_owner_visible_to_owner(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            created = await self._create_paid_post(
+                manager, author_headers, price="100", content="my secret content"
+            )
+            post_id = created["id"]
+
+            # Author sees their own content + is not locked.
+            self.assertFalse(created["is_locked"])
+            self.assertEqual(created["content"], "my secret content")
+            self.assertTrue(created["is_paid_content"])
+
+            # A different viewer sees a locked placeholder, no HTML.
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.get(f"/social/posts/{post_id}")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                body = resp.json()
+                self.assertTrue(body["is_locked"])
+                self.assertNotIn("my secret content", body["content"])
+                self.assertIsNone(body["content_html"])
+                self.assertEqual(Decimal(body["price_scrip"]), Decimal("100"))
+
+    async def test_unlock_transfers_scrip_and_reveals(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            created = await self._create_paid_post(
+                manager, author_headers, price="100", content="treasure"
+            )
+            post_id = created["id"]
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                body = resp.json()
+                self.assertEqual(Decimal(body["amount"]), Decimal("100"))
+                self.assertEqual(Decimal(body["fee_amount"]), Decimal("0"))
+                self.assertEqual(Decimal(body["net_amount"]), Decimal("100"))
+
+                # Content is now revealed to the buyer.
+                detail = await ac.get(f"/social/posts/{post_id}")
+                self.assertEqual(detail.status_code, 200, detail.text)
+                dbody = detail.json()
+                self.assertFalse(dbody["is_locked"])
+                self.assertEqual(dbody["content"], "treasure")
+
+            async with get_session(self._app._engine) as session:
+                self.assertEqual(
+                    await get_scrip_balance(session, author_id), Decimal("100")
+                )
+                self.assertEqual(
+                    await get_scrip_balance(session, buyer_id), Decimal("900")
+                )
+                self.assertEqual(await get_treasury_balance(session), Decimal("0"))
+
+                post = (
+                    await session.exec(select(Post).where(Post.id == post_id))
+                ).first()
+                self.assertEqual(post.unlock_count, 1)
+                self.assertEqual(post.revenue_scrip, Decimal("100"))
+
+                unlock = (
+                    await session.exec(
+                        select(PostUnlock).where(PostUnlock.post_id == post_id)
+                    )
+                ).first()
+                self.assertIsNotNone(unlock)
+                self.assertEqual(unlock.user_id, buyer_id)
+                self.assertEqual(unlock.amount_paid, Decimal("100"))
+
+    async def test_unlock_with_platform_fee(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+
+            async with get_session(self._app._engine) as session:
+                await update_monetization_settings(
+                    session, {"platform_unlock_fee_percent": "0.2"}
+                )
+                await session.commit()
+
+            created = await self._create_paid_post(manager, author_headers, price="100")
+            post_id = created["id"]
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                body = resp.json()
+                self.assertEqual(Decimal(body["fee_amount"]), Decimal("20"))
+                self.assertEqual(Decimal(body["net_amount"]), Decimal("80"))
+
+            async with get_session(self._app._engine) as session:
+                self.assertEqual(
+                    await get_scrip_balance(session, author_id), Decimal("80")
+                )
+                self.assertEqual(await get_treasury_balance(session), Decimal("20"))
+                post = (
+                    await session.exec(select(Post).where(Post.id == post_id))
+                ).first()
+                self.assertEqual(post.revenue_scrip, Decimal("80"))
+
+    async def test_cannot_unlock_own_post(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            await self._register_user(manager)  # throwaway admin
+            author_headers, author_id, _ = await self._register_user(manager)
+            await self._fund(author_id, "500")
+            created = await self._create_paid_post(manager, author_headers, price="50")
+            post_id = created["id"]
+
+            async with get_client(manager.app, author_headers) as ac:
+                resp = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertIn("PostUnlockSelfUnlock", resp.text)
+
+    async def test_unlock_insufficient_balance(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager, fund=None)
+            created = await self._create_paid_post(manager, author_headers, price="100")
+            post_id = created["id"]
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertIn("PostUnlockInsufficientBalance", resp.text)
+
+            async with get_session(self._app._engine) as session:
+                self.assertEqual(
+                    await get_scrip_balance(session, author_id), Decimal("0")
+                )
+
+    async def test_duplicate_unlock_rejected(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            created = await self._create_paid_post(manager, author_headers, price="100")
+            post_id = created["id"]
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                first = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(first.status_code, 200, first.text)
+                second = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(second.status_code, 400, second.text)
+                self.assertIn("PostUnlockAlreadyUnlocked", second.text)
+
+            async with get_session(self._app._engine) as session:
+                self.assertEqual(
+                    await get_scrip_balance(session, buyer_id), Decimal("900")
+                )
+
+    async def test_cannot_unlock_free_post(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            async with get_client(manager.app, author_headers) as ac:
+                created = await ac.post(
+                    "/social/posts",
+                    json={"content": "free", "visibility": "public"},
+                )
+                self.assertEqual(created.status_code, 200, created.text)
+                post_id = created.json()["id"]
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertIn("PostUnlockNotPaid", resp.text)
+
+    async def test_unlock_status_endpoint(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            created = await self._create_paid_post(manager, author_headers, price="100")
+            post_id = created["id"]
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                before = await ac.get(f"/social/posts/{post_id}/unlock/status")
+                self.assertEqual(before.status_code, 200, before.text)
+                self.assertTrue(before.json()["is_paid_content"])
+                self.assertFalse(before.json()["unlocked"])
+
+                await ac.post(f"/social/posts/{post_id}/unlock")
+
+                after = await ac.get(f"/social/posts/{post_id}/unlock/status")
+                self.assertEqual(after.status_code, 200, after.text)
+                self.assertTrue(after.json()["unlocked"])
+
+    async def test_paid_reply_locked_in_replies_list(self):
+        """A paid-content reply must be locked for non-owners when fetched via
+        the replies endpoints, and unlock once paid (POST_TYPES gap G3)."""
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+
+            # Parent post by the author.
+            async with get_client(manager.app, author_headers) as ac:
+                parent = await ac.post(
+                    "/social/posts",
+                    json={"content": "parent", "visibility": "public"},
+                )
+                self.assertEqual(parent.status_code, 200, parent.text)
+                parent_id = parent.json()["id"]
+
+                # Author posts a PAID reply to the parent.
+                reply = await ac.post(
+                    "/social/posts",
+                    json={
+                        "content": "secret reply body",
+                        "visibility": "public",
+                        "reply_to_id": parent_id,
+                        "is_paid_content": True,
+                        "price_scrip": "100",
+                    },
+                )
+                self.assertEqual(reply.status_code, 200, reply.text)
+                reply_id = reply.json()["id"]
+
+            # Non-owner fetches the authenticated replies list → reply locked.
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.get(f"/social/posts/{parent_id}/replies")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                replies = resp.json()["replies"]
+                target = next(r for r in replies if r["id"] == reply_id)
+                self.assertTrue(target["is_paid_content"])
+                self.assertTrue(target["is_locked"])
+                self.assertNotIn("secret reply body", target["content"])
+                self.assertIsNone(target["content_html"])
+
+                # After unlocking, the reply content is revealed.
+                await ac.post(f"/social/posts/{reply_id}/unlock")
+                resp2 = await ac.get(f"/social/posts/{parent_id}/replies")
+                target2 = next(
+                    r for r in resp2.json()["replies"] if r["id"] == reply_id
+                )
+                self.assertFalse(target2["is_locked"])
+                self.assertEqual(target2["content"], "secret reply body")
+
+            # The public (unauthenticated) replies list also locks it.
+            async with get_client(manager.app) as ac:
+                pub = await ac.get(f"/social/posts/{parent_id}/replies/public")
+                self.assertEqual(pub.status_code, 200, pub.text)
+                ptarget = next(r for r in pub.json()["replies"] if r["id"] == reply_id)
+                self.assertTrue(ptarget["is_locked"])
+                self.assertNotIn("secret reply body", ptarget["content"])
+
+    async def test_update_post_toggles_tip_and_revenue_visibility(self):
+        """An author can toggle tip/revenue total visibility via a content-less
+        update, and the gating is reflected for other viewers (gap G1)."""
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                viewer_headers,
+                viewer_id,
+            ) = await self._setup_author_and_buyer(manager)
+
+            async with get_client(manager.app, author_headers) as ac:
+                created = await ac.post(
+                    "/social/posts",
+                    json={"content": "visible body", "visibility": "public"},
+                )
+                self.assertEqual(created.status_code, 200, created.text)
+                post = created.json()
+                post_id = post["id"]
+                # Default: tip total shown, revenue total hidden.
+                self.assertTrue(post["show_tip_total"])
+
+                # Toggle WITHOUT supplying content (toggle-only edit).
+                upd = await ac.put(
+                    f"/social/posts/{post_id}",
+                    json={"show_tip_total": False, "show_revenue_total": True},
+                )
+                self.assertEqual(upd.status_code, 200, upd.text)
+                body = upd.json()
+                self.assertFalse(body["show_tip_total"])
+                # Content is unchanged by a toggle-only edit.
+                self.assertEqual(body["content"], "visible body")
+
+            # A non-owner viewer no longer sees the tip total, but does see
+            # the (now opted-in) revenue total.
+            async with get_client(manager.app, viewer_headers) as ac:
+                detail = await ac.get(f"/social/posts/{post_id}")
+                self.assertEqual(detail.status_code, 200, detail.text)
+                d = detail.json()
+                self.assertIsNone(d["tip_total_scrip"])
+                self.assertIsNotNone(d["revenue_scrip"])
+
+    async def test_paid_repost_locked_in_embedded_original(self):
+        """A repost of a paid post must mask the embedded original for a viewer
+        who has not unlocked it, and reveal it after unlocking (feature 2)."""
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            await self._register_user(manager)  # throwaway admin (id==1)
+            author_headers, author_id, _ = await self._register_user(manager)
+            reposter_headers, _, _ = await self._register_user(manager)
+            viewer_headers, viewer_id, _ = await self._register_user(manager)
+            await self._fund(viewer_id, "1000")
+
+            # Author publishes a paid post.
+            created = await self._create_paid_post(
+                manager, author_headers, price="100", content="secret repost body"
+            )
+            paid_id = created["id"]
+
+            # A different user reposts it.
+            async with get_client(manager.app, reposter_headers) as ac:
+                rt = await ac.post(
+                    "/social/posts",
+                    json={
+                        "content": "check this out",
+                        "visibility": "public",
+                        "repost_id": paid_id,
+                    },
+                )
+                self.assertEqual(rt.status_code, 200, rt.text)
+                repost_id = rt.json()["id"]
+
+            async with get_client(manager.app, viewer_headers) as ac:
+                # Viewer who has not unlocked sees the embedded original masked.
+                resp = await ac.get(f"/social/posts/{repost_id}")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                embedded = resp.json()["reposted_post"]
+                self.assertIsNotNone(embedded)
+                self.assertTrue(embedded["is_paid_content"])
+                self.assertTrue(embedded["is_locked"])
+                self.assertNotIn("secret repost body", embedded["content"])
+                self.assertIsNone(embedded["content_html"])
+
+                # After unlocking the original, the embedded content reveals.
+                unlock = await ac.post(f"/social/posts/{paid_id}/unlock")
+                self.assertEqual(unlock.status_code, 200, unlock.text)
+                resp2 = await ac.get(f"/social/posts/{repost_id}")
+                embedded2 = resp2.json()["reposted_post"]
+                self.assertFalse(embedded2["is_locked"])
+                self.assertEqual(embedded2["content"], "secret repost body")

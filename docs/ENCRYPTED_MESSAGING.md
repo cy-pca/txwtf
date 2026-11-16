@@ -1,0 +1,309 @@
+# End-to-end encrypted messaging
+
+TX.WTF supports **opt-in, end-to-end encrypted (E2EE) direct messages**. A
+conversation starts as an ordinary plaintext DM; either participant can click
+the **lock icon** in the conversation header to switch it to encrypted mode.
+From that point on, message bodies and attachments are encrypted **in the
+client** (browser or app) and the server — including any federated relay a
+cross-domain message passes through — only ever stores or forwards opaque
+ciphertext.
+
+This document is the **design of record** for the feature. It supersedes the
+earlier roadmap note that tracked E2EE as planned work; every phase (E1–E6)
+described below is implemented and tested, and the browser UI is wired to it.
+
+## User model — the lock icon
+
+- Every 1:1 conversation shows a lock button in its header. Open padlock =
+  plaintext; closed green padlock = encrypted.
+- Clicking the open padlock and confirming **forces the conversation to be
+  encrypted going forward**. This is a one-way cutover: legacy plaintext history
+  is hidden (the server cannot retroactively encrypt what it already read), and
+  all subsequent messages are E2EE.
+- Encryption is **opt-in, not mandatory** — plaintext DMs keep working until a
+  user chooses to lock a conversation. This is a deliberate relaxation of the
+  original "mandatory encryption" design so the feature is discoverable and
+  incremental.
+- Encrypted messages are composed and rendered as **plain text** locally
+  (the server can't sanitize ciphertext, so the client never trusts
+  server-rendered HTML for encrypted bodies).
+- Encryption is currently offered for **1:1 conversations** in the UI. Group
+  DMs have a Sender-Keys design (below) but are not yet exposed through the lock
+  toggle.
+
+## Threat model & guarantees
+
+- **Server is untrusted for content.** The server (and any federated relay it
+  forwards through) stores only public keys, opaque ciphertext, and an opaque
+  passphrase-wrapped private-key backup. It never holds a key that decrypts a
+  message body or private media.
+- **Forward secrecy & post-compromise security.** Encrypted DMs use a
+  Signal-style **X3DH** handshake to establish a shared secret, then a
+  **Double Ratchet** for per-message key evolution. Compromise of a device's
+  current keys does not retroactively expose past messages, and the ratchet
+  heals after compromise.
+- **Authenticity.** Each user publishes an Ed25519 identity key that signs
+  their signed prekey; recipients verify the signature before running X3DH.
+- **What we do NOT defend against (v1).** Traffic analysis / metadata (who
+  talks to whom and when is visible to the server), a malicious client, or a
+  user who voluntarily backs up their key with a weak passphrase. Group-DM
+  membership is server-managed metadata.
+
+## Cryptographic design
+
+All primitives are libsodium (`crypto_box` / `crypto_secretbox` /
+`crypto_sign`, X25519 + XChaCha20/XSalsa20-Poly1305 + Ed25519). The ratchet
+runs **entirely in the client** (the libsodium-sumo build in the browser,
+`txwtf/static/js/e2ee.js`).
+
+### Keys per user
+
+| Key | Type | Purpose | Server holds |
+| --- | --- | --- | --- |
+| Identity key (IK, sign) | Ed25519 | Sign the signed prekey; long-term identity | Public only |
+| Identity key (IK, DH) | X25519 | X3DH identity DH | Public only |
+| Signed prekey (SPK) | X25519 + Ed25519 sig | Medium-term X3DH prekey, rotated | Public only |
+| One-time prekeys (OPK) | X25519 | Single-use X3DH prekeys, replenished | Public only |
+| Registration id | int | Detect identity reset → reset ratchet | Yes |
+| Private key bundle backup | AEAD ciphertext | Passphrase-wrapped recovery blob | Opaque ciphertext |
+
+### X3DH handshake (session setup)
+
+Initiator Alice fetches Bob's **prekey bundle** (`IK_B`, `SPK_B` + signature,
+one `OPK_B`). She verifies the SPK signature with `IK_B`, generates an
+ephemeral key `EK_A`, and computes:
+
+```
+DH1 = DH(IK_A, SPK_B)
+DH2 = DH(EK_A, IK_B)
+DH3 = DH(EK_A, SPK_B)
+DH4 = DH(EK_A, OPK_B)        # omitted if no OPK available
+SK  = KDF(DH1 || DH2 || DH3 || DH4)
+```
+
+`SK` seeds the Double Ratchet. The first message carries Alice's `IK_A`,
+`EK_A`, and which `SPK` / `OPK` ids were used so Bob can derive the same `SK`.
+
+### Double Ratchet (per-message keys)
+
+Standard Double Ratchet: a Diffie-Hellman ratchet (new ephemeral keypair per
+reply turn) combined with symmetric-key sending/receiving chains (a KDF chain
+per message). Each message header carries the sender's current ratchet public
+key and message counters so out-of-order / skipped messages can be handled.
+
+### Group DMs (design)
+
+Group conversations use **Sender Keys**: each member maintains a sender-key
+chain for the group and distributes the chain key to every other member over
+the pairwise 1:1 Double Ratchet sessions. A message is encrypted once with the
+sender's chain and fanned out; membership changes rotate the sender key. This
+is designed but not yet surfaced in the lock-toggle UI.
+
+### Private key custody & recovery
+
+Private keys never leave the client in the clear. For multi-device / recovery,
+the client derives a symmetric key from a user passphrase (**Argon2id**) and
+encrypts the private key bundle, uploading only the ciphertext, KDF salt/params,
+and nonce (`PUT /e2ee/backup`). Restoring on a new device fetches the blob and
+re-derives the key from the passphrase. The server can never decrypt it.
+
+## Browser UI integration
+
+The opt-in flow is implemented as a thin controller module plus glue in the SPA:
+
+- `txwtf/static/js/messaging-e2ee.js` (`window.TxwtfMessagingE2EE`) is a
+  high-level controller over the low-level crypto (`e2ee.js`) and the REST API
+  (`api.js`). It manages the identity lifecycle (generate/publish/persist
+  private keys on first use), lazy X3DH session setup (initiator on first send;
+  responder bootstraps from the incoming message envelope), sealed send,
+  open-on-receive, and encrypted-attachment helpers. It keeps a **local
+  plaintext cache** so re-opening a conversation never re-runs the one-shot
+  ratchet and a sender can still render their own message bodies (the server
+  stores no key that would let the sender ratchet-decrypt their own text).
+- `txwtf/static/index.html` adds the lock button to the DM header and loads the
+  controller module.
+- `txwtf/static/js/app.js` wires the lock toggle (`toggleDMEncryption`), routes
+  the composer through the controller when a conversation is locked, and loads +
+  decrypts messages from the E2EE channel.
+- Private key material is persisted client-side via a pluggable store
+  (`TxwtfE2EEIndexedDBStore` in the browser, `TxwtfE2EEMemoryStore` under
+  tests). This module starts the ongoing modularization of the large `app.js`.
+
+Live updates: an encrypted send emits a **content-free** WebSocket event so
+other connected clients reload and locally decrypt, without leaking plaintext
+through the pub/sub bus.
+
+## Server API — key directory & backup (Phase E1)
+
+Zero-knowledge key directory. All endpoints require the caller's JWT.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/e2ee/keys` | Publish / rotate identity + signed prekey + OPK pool |
+| `POST` | `/e2ee/keys/one-time` | Replenish the one-time prekey pool |
+| `GET` | `/e2ee/keys/me` | The caller's own published public keys |
+| `GET` | `/e2ee/keys/{username}` | Fetch a user's X3DH bundle (consumes one OPK) |
+| `PUT` | `/e2ee/backup` | Store the passphrase-wrapped private-key backup |
+| `GET` | `/e2ee/backup` | Retrieve the wrapped backup |
+| `DELETE` | `/e2ee/backup` | Delete the wrapped backup |
+
+Server-side validation is intentionally shallow: it checks that submitted key
+material is well-formed base64 of the expected length (32-byte X25519/Ed25519
+public keys, 64-byte Ed25519 signatures). It does **not** verify the SPK
+signature — that is the recipient client's job during X3DH, and doing it
+server-side would add no security. Rotating the identity key wipes the user's
+stale prekeys.
+
+Tables (`migration d0e1f2`): `user_identity_key`, `user_signed_prekey`,
+`user_one_time_prekey`, `user_key_backup`.
+
+## Server API — encrypted DM store & transport (Phase E2)
+
+The server holds only opaque ciphertext plus, per recipient, the content key
+wrapped to that recipient's ratchet session and an opaque ratchet header. All
+endpoints require the caller's JWT.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/e2ee/dm/conversations/{id}/encrypt` | Cut a conversation over to encrypted mode (hides legacy plaintext) |
+| `POST` | `/e2ee/dm/conversations/{id}/messages` | Send an encrypted DM (ciphertext + per-recipient wrapped keys) |
+| `GET` | `/e2ee/dm/conversations/{id}/messages` | List encrypted DMs (caller's wrapped key when released) |
+| `GET` | `/e2ee/dm/messages/{id}/key` | The caller's wrapped key + ratchet header (402 if paid & unpaid) |
+| `POST` | `/e2ee/dm/messages/{id}/unlock` | Pay to unlock a paid DM, releasing the caller's wrapped key |
+
+Sending validates that `recipient_keys` covers **exactly** the other active
+participants. A conversation auto-encrypts on first encrypted send. Paid DMs
+store each recipient's wrapped key with `released=False`; the ciphertext is
+useless without it, so the server still never reads content until purchase. The
+`is_encrypted` flag is exposed on the conversation list/detail responses so the
+SPA can render the lock state.
+
+Tables (`migration e1f2a3`): `conversation.is_encrypted`, `encrypted_message`,
+`encrypted_message_key`.
+
+## Server API — cross-domain federation (Phase E4)
+
+Cross-domain federation of encrypted DMs. Servers forward opaque ciphertext
+only; the same RFC-9421-lite detached signatures that protect every other
+federation activity protect both the S2S request and the `EncryptedDM`
+envelope.
+
+**Peer-authenticated (server-to-server), no JWT:**
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/federation/e2ee/prekeys/{username}` | Serve a local user's X3DH bundle to a peer (consumes one OPK) |
+| `POST` | `/federation/e2ee/dm` | Accept an inbound `EncryptedDM` envelope; verify signature, store, notify (idempotent per Object-ID) |
+
+**Caller JWT (client-facing):**
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/e2ee/keys/remote/{user@domain}` | Fetch a remote user's prekey bundle (domain signs + relays the S2S call) |
+| `POST` | `/e2ee/dm/federated` | Send an encrypted DM to `user@domain` (records an outbound row, relays ciphertext) |
+| `GET` | `/e2ee/dm/federated` | List inbound/outbound federated encrypted DMs (filter by `direction`) |
+
+The relay is refused before any ciphertext moves if federation is disabled, if
+the target is local when a remote address is required (or vice-versa), if the
+remote bundle is unavailable, or if the peer is unknown / blocked / suspended.
+
+Tables (`migration f2a3b4`): `federated_encrypted_message` (one row per relayed
+DM per direction, unique `object_id` for idempotent inbound delivery).
+
+See [docs/FEDERATION.md](FEDERATION.md) for the surrounding
+federation transport.
+
+## Server API — media in transit (Phase E5)
+
+Attachments in encrypted conversations are encrypted client-side before upload;
+the server stores and serves only the opaque ciphertext and never processes it.
+
+The client wraps the raw attachment bytes with a fresh random file key + nonce
+(**XChaCha20-Poly1305**, `encryptAttachment` in `e2ee.js`) and uploads the
+ciphertext through the ordinary file API flagged `is_encrypted=true`, with the
+**non-secret** `encryption_algorithm` (`xchacha20poly1305`) and
+`encryption_nonce` recorded as metadata. The secret **file key is never sent to
+the server** — it is delivered client-to-client inside the ratchet-encrypted DM
+body, alongside the attachment's returned URL.
+
+When `is_encrypted` is set, the upload path treats the body as an opaque blob:
+no downsampling / transcoding / preview generation, no MIME allow-list check
+(the upload is accepted as `application/octet-stream`), and the bytes are stored
+and served **byte-for-byte**. `GET /social/files/{id}` and the listing surface
+the `is_encrypted` flag plus the `encryption_algorithm` / `encryption_nonce`
+metadata. API client helpers `uploadEncryptedFile` / `fetchEncryptedFileBytes`
+live in `api.js`.
+
+Full encryption of the user's media **store at rest** remains explicitly
+deferred; E5 guarantees ciphertext **in transit** (and, as a side effect, at
+rest for these specific blobs, since the server only ever receives ciphertext
+for them).
+
+Tables (`migration a3b4c5`): `userfile.is_encrypted`,
+`userfile.encryption_algorithm`, `userfile.encryption_nonce` (the file **key**
+is never stored).
+
+## Python client (Phase E6)
+
+The Python `txwtf.client` (`TxwtfClient`) exposes the full `/e2ee/*` surface
+through a `client.e2ee` sub-client: key-directory publish/rotate/replenish,
+`get_my_keys` / `get_prekey_bundle`, passphrase-wrapped backup
+put/get/delete, local encrypted DMs (`encrypt_conversation` / `send_message` /
+`list_messages` / `get_message_key` / `unlock_message`), and cross-domain
+federated DMs. Encrypted media is driven via
+`client.social.upload_encrypted_file` / `fetch_encrypted_file_bytes`. These are
+raw transport wrappers only — they carry public keys and opaque ciphertext,
+never deriving a private key. Porting the full X3DH / Double Ratchet / Argon2id
+crypto into the Python client is future work; E6's goal was API parity.
+
+## Group encrypted conversations
+
+Group DMs support the same opt-in lock as 1:1 conversations. Because the server
+stores a single opaque body per message plus one wrapped key **per recipient**
+(there is no group-wide session), the browser client encrypts each group
+message with a fresh random content key and then **fans that key out** to every
+other participant over an individual pairwise Double Ratchet session (X3DH
+bootstrap on first contact). This preserves full forward secrecy per member and
+requires no re-key when membership changes — a new member simply establishes
+their own pairwise session on the next message. Group messages carry the
+`algorithm` marker `grp-dr-v1`; each recipient's message header embeds their
+per-pair ratchet header (and, until the peer replies, the initiating X3DH
+envelope) so they can bootstrap independently. Encrypted media attached to a
+group message is granted to every current participant. See
+`encryptAndSendGroup` / `decryptIncomingGroup` in
+`txwtf/static/js/messaging-e2ee.js`.
+
+## Known limitations
+
+- **Per-recipient fan-out cost.** Group encryption wraps the content key once
+  per member, so very large groups incur linear send-side work (acceptable for
+  the small/medium groups the product targets).
+- **Per-device identity.** There is no automatic multi-device restore in the
+  browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
+- **Metadata is not hidden.** The server sees who talks to whom and when.
+- **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
+  history and cannot be undone.
+
+## Testing
+
+- `tests/test_e2ee_keys.py` — Phase E1 key directory: publish/rotate, bundle
+  fetch with OPK consumption, empty-pool bundles, top-up idempotency,
+  malformed-key rejection, identity-rotation prekey wipe, auth enforcement,
+  backup put/get/delete lifecycle.
+- `tests/test_e2ee_dm.py` — Phase E2 send + list, `recipient_keys` coverage,
+  non-participant rejection, paid-content gating, legacy plaintext hiding at
+  cutover, `is_encrypted` exposure on the conversation list, and group
+  fan-out (per-recipient wrapped keys + full-coverage enforcement).
+- `frontend/__tests__/e2ee-client.test.js` — Phase E3 client crypto with the
+  real libsodium sumo build: X3DH agreement + tamper rejection, Double Ratchet
+  round-trips, out-of-order delivery, Argon2id backup wrap/unwrap.
+- `frontend/__tests__/messaging-e2ee.test.js` — the opt-in controller:
+  enable/send/decrypt round-trip, multi-message ratchet, structured payloads,
+  server-never-sees-plaintext, tamper rejection, own-message cache, and group
+  fan-out (single-body/per-member key, non-member exclusion, multi-sender
+  interleave, attachment payloads).
+- `tests/test_e2ee_federation.py` — Phase E4 two-domain harness: prekey
+  discovery, encrypted-DM relay, idempotent re-delivery, address validation.
+- `frontend/__tests__/e2ee-media.test.js` + `tests/test_e2ee_media.py` — Phase
+  E5 attachment crypto and server passthrough.
+- `tests/test_e2ee_client.py` — Phase E6 Python client wrappers.

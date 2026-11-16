@@ -1,0 +1,41 @@
+# Dockerfile for running txwtf tests
+#
+# Build: docker build -f Dockerfile.test -t txwtf-test .
+# Run: docker run --rm txwtf-test pytest tests/
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install poetry using official installer
+ENV POETRY_HOME=/opt/poetry
+ENV POETRY_VERSION=2.4.1
+RUN curl -sSL https://install.python-poetry.org | python3 - && \
+    ln -s /opt/poetry/bin/poetry /usr/local/bin/poetry
+
+# Configure poetry to not create virtual environment (we're in a container)
+ENV POETRY_VIRTUALENVS_CREATE=false
+
+# Copy dependency files
+COPY pyproject.toml poetry.lock* ./
+# txwtf-client is a path dependency (pyproject), so poetry needs it here too
+COPY clients/python ./clients/python
+
+# Install dependencies, with every optional feature (pyproject extras) the
+# tests exercise
+RUN poetry install --no-interaction --no-ansi --no-root --with dev --all-extras
+
+# Copy application code
+COPY . .
+
+# Set Python path
+ENV PYTHONPATH=/app
+
+# Default command
+CMD ["pytest", "tests/", "-v"]

@@ -1,0 +1,296 @@
+# Statistics System Documentation
+
+## Overview
+
+The Statistics system provides comprehensive analytics for monitoring exchange activity, transfers, API usage, and user behavior. It includes:
+
+- **Real-time statistics** with configurable time periods (1h, 24h, 7d)
+- **Database caching** for efficient queries
+- **Background job processing** for computing complex statistics
+- **Permission-based access** to each statistics category
+- **Live polling updates** in the frontend
+
+## Architecture
+
+### Components
+
+1. **Permission Codes** (`txwtf/core/codes.py`)
+   - `StatsExchangeView` - View exchange statistics
+   - `StatsTransferView` - View transfer statistics
+   - `StatsApiView` - View API statistics
+   - `StatsUserView` - View user statistics
+
+2. **Database Models** (`txwtf/core/model.py`)
+   - `RequestLog` - Logs API requests for statistics
+   - `CachedStatistic` - Stores precomputed statistics
+
+3. **Core Stats Module** (`txwtf/core/stats.py`)
+   - Functions to compute and cache statistics
+   - Supports exchange, transfer, API, and user stats
+
+4. **Background Jobs** (`txwtf/core/jobs.py`)
+   - `StatsJobManager` - Manages periodic stats computation
+   - Runs every 60 seconds by default
+
+5. **API Endpoints** (`txwtf/api/__init__.py`)
+   - `/stats/exchange` - Exchange statistics
+   - `/stats/transfer` - Transfer statistics
+   - `/stats/api` - API statistics
+   - `/stats/user` - User statistics
+   - `/stats/user/{user_id}` - Detailed user statistics
+
+6. **Frontend** (`txwtf/static/`)
+   - Statistics screen with tabbed interface
+   - ApexCharts for time series visualization
+   - Auto-refresh every 30 seconds
+
+## API Reference
+
+### Exchange Statistics
+
+```
+GET /stats/exchange?hours=24
+```
+
+Returns:
+```json
+{
+  "total_trades": 150,
+  "total_volume": 25000.50,
+  "volume_by_pair": [
+    {
+      "from_currency_id": 1,
+      "to_currency_id": 2,
+      "trade_count": 50,
+      "from_volume": 10000.0,
+      "to_volume": 5000.0
+    }
+  ],
+  "trades_over_time": [
+    {"time": "2024-01-15T14:00:00Z", "count": 10}
+  ],
+  "period_hours": 24,
+  "computed_at": "2024-01-15T15:30:00Z"
+}
+```
+
+**Required Permission:** `StatsExchangeView`
+
+### Transfer Statistics
+
+```
+GET /stats/transfer?hours=24
+```
+
+Returns:
+```json
+{
+  "total_transfers": 500,
+  "total_volume": 100000.0,
+  "volume_by_currency": [
+    {
+      "currency_id": 1,
+      "transfer_count": 200,
+      "volume": 50000.0
+    }
+  ],
+  "transfers_over_time": [
+    {"time": "2024-01-15T14:00:00Z", "count": 25}
+  ],
+  "period_hours": 24,
+  "computed_at": "2024-01-15T15:30:00Z"
+}
+```
+
+**Required Permission:** `StatsTransferView`
+
+### API Statistics
+
+```
+GET /stats/api?hours=24
+```
+
+Returns:
+```json
+{
+  "total_requests": 10000,
+  "avg_response_time_ms": 45.2,
+  "requests_by_endpoint": [
+    {
+      "endpoint": "/user/info",
+      "count": 1500,
+      "avg_time_ms": 25.0
+    }
+  ],
+  "requests_by_status": [
+    {"status_code": 200, "count": 9500},
+    {"status_code": 401, "count": 250}
+  ],
+  "unique_hosts": 150,
+  "requests_over_time": [
+    {"time": "2024-01-15T14:00:00Z", "count": 500}
+  ],
+  "period_hours": 24,
+  "computed_at": "2024-01-15T15:30:00Z"
+}
+```
+
+**Required Permission:** `StatsApiView`
+
+### User Statistics
+
+```
+GET /stats/user?hours=24
+```
+
+Returns:
+```json
+{
+  "total_users": 1000,
+  "new_users": 25,
+  "active_sessions": 150,
+  "logins": 200,
+  "logouts": 180,
+  "activity_over_time": [
+    {"time": "2024-01-15T14:00:00Z", "logins": 15}
+  ],
+  "period_hours": 24,
+  "computed_at": "2024-01-15T15:30:00Z"
+}
+```
+
+**Required Permission:** `StatsUserView`
+
+### User Detail Statistics
+
+```
+GET /stats/user/{user_id}?hours=24
+```
+
+Returns:
+```json
+{
+  "user_id": 123,
+  "login_count": 5,
+  "last_login": "2024-01-15T10:00:00Z",
+  "session_count": 3,
+  "trade_count": 10,
+  "transfer_count": 25,
+  "period_hours": 24,
+  "computed_at": "2024-01-15T15:30:00Z"
+}
+```
+
+**Required Permission:** `StatsUserView`
+
+## Caching
+
+Statistics are cached in the `CachedStatistic` table with configurable TTL:
+
+- **Short TTL (60s)**: Real-time stats like current request counts
+- **Medium TTL (5min)**: Periodic summaries 
+- **Long TTL (1hr)**: Historical aggregates
+
+The cache is keyed by:
+- `category`: 'exchange', 'transfer', 'api', 'user'
+- `stat_key`: e.g., 'summary_24h'
+- `period_start`: Start of the period (or NULL for all-time)
+
+## Background Jobs
+
+The `StatsJobManager` runs automatically when the API starts:
+
+```python
+# In create_app() lifespan
+await start_stats_job(engine, interval_seconds=60)
+```
+
+It computes statistics for multiple time periods (1h, 24h, 7d) and caches results.
+
+## Request Logging
+
+All API requests (except static files and health checks) are logged to the `RequestLog` table via middleware:
+
+- Request method, endpoint, status code
+- Response time in milliseconds
+- User ID (if authenticated)
+- User agent, remote address, referrer
+- Request and response sizes
+
+## Frontend Usage
+
+1. Navigate to **Main Menu → Statistics**
+2. Use the period dropdown to select time range (1h, 24h, 7d)
+3. Switch between tabs based on your permissions:
+   - **Exchanges**: Trading volume and pair breakdown
+   - **Transfers**: Transfer volume by currency
+   - **API**: Request metrics and endpoint performance
+   - **Users**: Login activity and user search
+
+The frontend automatically refreshes every 30 seconds.
+
+## Permission Groups
+
+Statistics permissions are included in the `site_admin` group by default:
+
+```python
+site_admin = (
+    # ... other permissions ...
+    PermissionCode.StatsExchangeView,
+    PermissionCode.StatsTransferView,
+    PermissionCode.StatsApiView,
+    PermissionCode.StatsUserView,
+)
+```
+
+To grant stats access to other users, add the appropriate permission codes to their groups.
+
+## Configuration
+
+### Environment Variables
+
+None specific to statistics - uses standard database configuration.
+
+### Tuning
+
+Adjust these constants in `txwtf/core/stats.py`:
+
+```python
+CACHE_TTL_SHORT = 60    # 1 minute
+CACHE_TTL_MEDIUM = 300  # 5 minutes
+CACHE_TTL_LONG = 3600   # 1 hour
+```
+
+Adjust job interval in `txwtf/api/__init__.py`:
+
+```python
+await start_stats_job(engine, interval_seconds=60)
+```
+
+## Testing
+
+Run the statistics tests:
+
+```bash
+pytest tests/test_stats.py -v
+```
+
+## Troubleshooting
+
+### Stats not updating
+
+1. Check that the background job is running (look for log messages)
+2. Verify cache hasn't expired
+3. Check database connectivity
+
+### Missing permissions
+
+1. Ensure user is in a group with stats permissions
+2. Verify permission codes are correctly set
+3. Check the browser console for 401/403 errors
+
+### Charts not rendering
+
+1. Verify ApexCharts is loaded
+2. Check browser console for JavaScript errors
+3. Ensure data is being returned from API

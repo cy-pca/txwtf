@@ -1,0 +1,24 @@
+# txwtf's key-value store, from cvcpkg's valkey package (the same 9.1.2 the
+# compose stack runs, so its RDB/AOF files carry over unchanged). Rendered by
+# deploy/systemd/install-services.sh: @VALKEY_PREFIX@ is the package's prefix,
+# @STATE_DIR@ the host state directory, @USER@ the account that owns the data.
+# The flags are docker-compose.production.yml's `redis` command.
+[Unit]
+Description=txwtf Valkey (cvcpkg valkey)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+ExecStart=@VALKEY_PREFIX@/bin/valkey-server --bind 127.0.0.1 --port @VALKEY_PORT@ \
+    --dir @STATE_DIR@/valkey --daemonize no \
+    --appendonly yes --appendfsync everysec \
+    --maxmemory 512mb --maxmemory-policy noeviction \
+    --tcp-keepalive 300 --timeout 0 --rdb-version-check relaxed
+Restart=on-failure
+RestartSec=5
+MemoryMax=768M
+
+[Install]
+WantedBy=multi-user.target

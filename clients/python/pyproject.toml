@@ -1,0 +1,26 @@
+[project]
+name = "txwtf-client"
+# Released in step with txwtf (tests/test_version_consistency.py checks this).
+version = "0.5.0"
+description = "Async Python client for the txwtf API"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Joe Rivera", email = "t@tx.wtf" }]
+dependencies = ["httpx>=0.28.1"]
+
+[project.optional-dependencies]
+# client.ws (WebSocketClient): live event streams
+ws = ["websockets>=13.1"]
+
+[project.urls]
+Homepage = "https://github.com/atx-crypto-club/txwtf"
+Repository = "https://github.com/atx-crypto-club/txwtf"
+
+[tool.poetry]
+packages = [{ include = "txwtf_client" }]
+
+[build-system]
+requires = ["poetry-core>=2.0.0"]
+build-backend = "poetry.core.masonry.api"

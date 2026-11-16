@@ -1,0 +1,283 @@
+# TX.WTF cluster reference topology (Part I — intra-domain scaling / HA)
+#
+# Brings up a horizontally-scaled deployment:
+#
+#   nginx LB  ->  backend1 + backend2   (stateless app nodes, TXWTF_CLUSTER_MODE=1)
+#                     |  |  |
+#     Postgres primary + streaming replica  (write / read split)
+#     Redis            (event bus, WS fan-out, leader lease, RYOW window, locks)
+#     SeaweedFS (S3)   (node-agnostic object storage for uploads)
+#
+# This is a REFERENCE topology for validating clustering locally — not the
+# production deploy (see docs/PRODUCTION_DEPLOYMENT.md). Bring it up with:
+#
+#   TXWTF_JWT_SECRET=... TXWTF_ROOT_PASSWORD=... POSTGRES_PASSWORD=... \
+#     docker compose -f docker-compose.cluster.yml up --build
+#
+# Notes:
+# * The `migrate` one-shot runs Alembic against the primary before either app
+#   node starts, so there is no init-db race between nodes.
+# * Exactly one node holds the `singleton-jobs` leader lease at a time, so
+#   background jobs run once cluster-wide. Killing the leader lets the other
+#   node take over within ~1 lease TTL.
+# * SeaweedFS reads its S3 credentials from seaweedfs/s3.json (test-only pair)
+#   and the `seaweedfs-init` service creates the bucket
+#   (scripts/seaweedfs-init.sh) before either app node starts.
+
+services:
+    # -------------------------------------------------------------------
+    # Postgres primary (writes)
+    # -------------------------------------------------------------------
+    postgres-primary:
+        image: bitnamilegacy/postgresql:16
+        container_name: txwtf-cluster-pg-primary
+        restart: unless-stopped
+        environment:
+            POSTGRESQL_REPLICATION_MODE: master
+            POSTGRESQL_REPLICATION_USER: ${PG_REPL_USER:-replicator}
+            POSTGRESQL_REPLICATION_PASSWORD: ${PG_REPL_PASSWORD:-replicator_pw}
+            POSTGRESQL_USERNAME: ${POSTGRES_USER:-txwtf}
+            POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+            POSTGRESQL_DATABASE: ${POSTGRES_DB:-txwtf}
+        volumes:
+            - txwtf-cluster-pg-primary:/bitnami/postgresql
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-txwtf} -d ${POSTGRES_DB:-txwtf}"]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+            start_period: 30s
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # Postgres streaming replica (reads)
+    # -------------------------------------------------------------------
+    postgres-replica:
+        image: bitnamilegacy/postgresql:16
+        container_name: txwtf-cluster-pg-replica
+        restart: unless-stopped
+        depends_on:
+            postgres-primary:
+                condition: service_healthy
+        environment:
+            POSTGRESQL_REPLICATION_MODE: slave
+            POSTGRESQL_REPLICATION_USER: ${PG_REPL_USER:-replicator}
+            POSTGRESQL_REPLICATION_PASSWORD: ${PG_REPL_PASSWORD:-replicator_pw}
+            POSTGRESQL_MASTER_HOST: postgres-primary
+            POSTGRESQL_MASTER_PORT_NUMBER: "5432"
+            POSTGRESQL_USERNAME: ${POSTGRES_USER:-txwtf}
+            POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+        volumes:
+            - txwtf-cluster-pg-replica:/bitnami/postgresql
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-txwtf} -d ${POSTGRES_DB:-txwtf}"]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+            start_period: 30s
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # Valkey (Redis protocol, BSD-3): event bus, WS presence/fan-out, leader
+    # lease, locks, RYOW window. Service/volume keep the `redis` name.
+    # -------------------------------------------------------------------
+    redis:
+        image: valkey/valkey:9.1.2-alpine
+        container_name: txwtf-cluster-redis
+        restart: unless-stopped
+        # relaxed: a txwtf-cluster-redis volume left by the old redis:7 image
+        # holds RDB v12, which Valkey otherwise refuses to load.
+        command: >
+            valkey-server
+            --appendonly yes
+            --appendfsync everysec
+            --maxmemory 512mb
+            --maxmemory-policy noeviction
+            --rdb-version-check relaxed
+        volumes:
+            - txwtf-cluster-redis:/data
+        healthcheck:
+            test: ["CMD", "valkey-cli", "ping"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+            start_period: 10s
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # SeaweedFS: S3-compatible node-agnostic object storage for uploads
+    # (single-node `weed server -s3`, Apache-2.0)
+    # -------------------------------------------------------------------
+    seaweedfs:
+        image: chrislusf/seaweedfs:4.48
+        container_name: txwtf-cluster-seaweedfs
+        restart: unless-stopped
+        command: server -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -master.telemetry=false
+        volumes:
+            - txwtf-cluster-seaweedfs-data:/data
+            - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+        healthcheck:
+            test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+            start_period: 15s
+        networks:
+            - txwtf-cluster
+
+    seaweedfs-init:
+        image: chrislusf/seaweedfs:4.48
+        container_name: txwtf-cluster-seaweedfs-init
+        depends_on:
+            seaweedfs:
+                condition: service_healthy
+        environment:
+            BUCKET_NAME: txwtf-uploads
+        volumes:
+            - ./scripts/seaweedfs-init.sh:/seaweedfs-init.sh:ro
+        entrypoint: ["/bin/sh", "/seaweedfs-init.sh"]
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # One-shot: run DB migrations against the primary before any app node.
+    # Avoids an init-db race between the two backends.
+    # -------------------------------------------------------------------
+    migrate:
+        build:
+            context: .
+            dockerfile: Dockerfile.production
+            args:
+                TXWTF_RELEASE: ${TXWTF_RELEASE:-v0.1.0}
+        image: txwtf-backend:${TXWTF_RELEASE:-v0.1.0}
+        container_name: txwtf-cluster-migrate
+        depends_on:
+            postgres-primary:
+                condition: service_healthy
+        environment:
+            TXWTF_DB_URL: postgresql+asyncpg://${POSTGRES_USER:-txwtf}:${POSTGRES_PASSWORD}@postgres-primary:5432/${POSTGRES_DB:-txwtf}
+            PYTHONPATH: /app
+        entrypoint: ["/bin/sh", "-c", "cd /app && alembic upgrade head"]
+        restart: "no"
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # App node 1
+    # -------------------------------------------------------------------
+    backend1:
+        build:
+            context: .
+            dockerfile: Dockerfile.production
+            args:
+                TXWTF_RELEASE: ${TXWTF_RELEASE:-v0.1.0}
+        image: txwtf-backend:${TXWTF_RELEASE:-v0.1.0}
+        container_name: txwtf-cluster-backend1
+        restart: unless-stopped
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+            redis:
+                condition: service_healthy
+            seaweedfs-init:
+                condition: service_completed_successfully
+        environment: &backend_env
+            # Writes -> primary; reads -> replica (read-your-writes via Redis).
+            TXWTF_DB_URL: postgresql+asyncpg://${POSTGRES_USER:-txwtf}:${POSTGRES_PASSWORD}@postgres-primary:5432/${POSTGRES_DB:-txwtf}
+            TXWTF_API_DB_URL: postgresql+asyncpg://${POSTGRES_USER:-txwtf}:${POSTGRES_PASSWORD}@postgres-primary:5432/${POSTGRES_DB:-txwtf}
+            TXWTF_API_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-txwtf}:${POSTGRES_PASSWORD}@postgres-primary:5432/${POSTGRES_DB:-txwtf}
+            TXWTF_API_READ_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-txwtf}:${POSTGRES_PASSWORD}@postgres-replica:5432/${POSTGRES_DB:-txwtf}
+            # Cluster coordination
+            TXWTF_CLUSTER_MODE: "1"
+            TXWTF_REDIS_URL: redis://redis:6379/0
+            TXWTF_BROKER_TYPE: redis
+            # Node-agnostic object storage (SeaweedFS / S3); test-only
+            # credentials from seaweedfs/s3.json
+            TXWTF_STORAGE_BACKEND: s3
+            TXWTF_STORAGE_S3_BUCKET: txwtf-uploads
+            TXWTF_STORAGE_S3_REGION: us-east-1
+            TXWTF_STORAGE_S3_ACCESS_KEY: TXWTFTESTACCESSKEY01
+            TXWTF_STORAGE_S3_SECRET_KEY: txwtftestsecretkey0123456789abcdefghijkl
+            TXWTF_STORAGE_S3_ENDPOINT_URL: http://seaweedfs:8333
+            # App
+            TXWTF_BACKEND_HOSTNAME: 0.0.0.0
+            TXWTF_BACKEND_PORT: "8086"
+            TXWTF_JWT_SECRET: ${TXWTF_JWT_SECRET:?TXWTF_JWT_SECRET is required}
+            TXWTF_ROOT_PASSWORD: ${TXWTF_ROOT_PASSWORD:?TXWTF_ROOT_PASSWORD is required}
+            TXWTF_INIT_DB: "false"
+            TXWTF_NODE_ID: backend1
+            TZ: ${TXWTF_TIMEZONE:-UTC}
+            PYTHONPATH: /app
+        healthcheck:
+            test: ["CMD", "curl", "-f", "http://localhost:8086/readyz"]
+            interval: 15s
+            timeout: 10s
+            retries: 5
+            start_period: 45s
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # App node 2 (identical config, different node id)
+    # -------------------------------------------------------------------
+    backend2:
+        build:
+            context: .
+            dockerfile: Dockerfile.production
+            args:
+                TXWTF_RELEASE: ${TXWTF_RELEASE:-v0.1.0}
+        image: txwtf-backend:${TXWTF_RELEASE:-v0.1.0}
+        container_name: txwtf-cluster-backend2
+        restart: unless-stopped
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+            redis:
+                condition: service_healthy
+            seaweedfs-init:
+                condition: service_completed_successfully
+        environment:
+            <<: *backend_env
+            TXWTF_NODE_ID: backend2
+        healthcheck:
+            test: ["CMD", "curl", "-f", "http://localhost:8086/readyz"]
+            interval: 15s
+            timeout: 10s
+            retries: 5
+            start_period: 45s
+        networks:
+            - txwtf-cluster
+
+    # -------------------------------------------------------------------
+    # nginx load balancer
+    # -------------------------------------------------------------------
+    lb:
+        image: nginx:1.27-alpine
+        container_name: txwtf-cluster-lb
+        restart: unless-stopped
+        depends_on:
+            - backend1
+            - backend2
+        ports:
+            - "${CLUSTER_LB_PORT:-8080}:8080"
+        volumes:
+            - ./scripts/cluster/nginx.conf:/etc/nginx/nginx.conf:ro
+        networks:
+            - txwtf-cluster
+
+networks:
+    txwtf-cluster:
+        driver: bridge
+
+volumes:
+    txwtf-cluster-pg-primary:
+        name: txwtf-cluster-pg-primary
+    txwtf-cluster-pg-replica:
+        name: txwtf-cluster-pg-replica
+    txwtf-cluster-redis:
+        name: txwtf-cluster-redis
+    txwtf-cluster-seaweedfs-data:
+        name: txwtf-cluster-seaweedfs-data

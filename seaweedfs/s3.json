@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "txwtf",
+      "credentials": [
+        {
+          "accessKey": "TXWTFTESTACCESSKEY01",
+          "secretKey": "txwtftestsecretkey0123456789abcdefghijkl"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

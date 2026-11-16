@@ -1,0 +1,35 @@
+name: Scratch on the ramdisk
+description: >-
+  Point TMPDIR and the pip, Poetry, npm and XDG caches at a per-job directory
+  on /mnt/ramdisk, and export it as CI_SCRATCH for the job's own files (image
+  tarballs, upload dirs). The self-hosted runner host's root filesystem is
+  small and is not for CI: jobs that wrote there filled it and failed with
+  ENOSPC. The caches are per-job too, so nothing accumulates between runs;
+  end the job with `rm -rf "$CI_SCRATCH"` under `if: always()`. On a runner
+  without /mnt/ramdisk the directory goes under RUNNER_TEMP instead.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        # Per user: two runner services on one host run as different users.
+        base="/mnt/ramdisk/txwtf-ci-$(id -un)"
+        if ! mkdir -p "$base" 2>/dev/null; then
+          echo "::notice::/mnt/ramdisk is not writable on ${RUNNER_NAME}; scratch goes under RUNNER_TEMP"
+          base="${RUNNER_TEMP}/txwtf-ci"
+        fi
+        scratch="$base/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+        rm -rf "$scratch"
+        mkdir -p "$scratch/tmp" "$scratch/cache"
+        {
+          echo "CI_SCRATCH=$scratch"
+          echo "TMPDIR=$scratch/tmp"
+          echo "XDG_CACHE_HOME=$scratch/cache"
+          echo "PIP_CACHE_DIR=$scratch/cache/pip"
+          echo "POETRY_CACHE_DIR=$scratch/cache/pypoetry"
+          echo "npm_config_cache=$scratch/cache/npm"
+        } >> "$GITHUB_ENV"
+        echo "CI scratch: $scratch"
+        df -h "$base" | tail -1

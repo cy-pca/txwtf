@@ -1,0 +1,180 @@
+# Open Streaming Platform Docker Compose
+# Based on official OSP Docker configuration
+# For TX.WTF integration testing
+
+networks:
+  osp:
+    external: false
+
+volumes:
+  osp-mariadb:
+  osp-data:
+  osp-ejabberd:
+
+services:
+  osp_db:
+    image: mariadb:10.6
+    restart: unless-stopped
+    command: --transaction-isolation=READ-COMMITTED --binlog-format=ROW
+    volumes:
+      - osp-mariadb:/var/lib/mysql
+    environment:
+      - MYSQL_ROOT_PASSWORD=osp_root_password_change_me
+      - MYSQL_PASSWORD=osp_db_password_change_me
+      - MYSQL_DATABASE=osp
+      - MYSQL_USER=osp
+    networks:
+      - osp
+    healthcheck:
+      test: "/usr/bin/mysql --user=root --password=$$MYSQL_ROOT_PASSWORD --execute \"SHOW DATABASES;\""
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  osp_redis:
+    # Valkey: BSD-3, drop-in for Redis. relaxed: the anonymous /data volume a
+    # recreate inherits from the old redis:7 container may hold an RDB v12
+    # dump.rdb, which Valkey otherwise refuses to load.
+    image: valkey/valkey:9.1.2-alpine
+    command: valkey-server --rdb-version-check relaxed
+    restart: unless-stopped
+    networks:
+      - osp
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  osp_ejabberd:
+    image: deamos/osp-ejabberd:latest
+    restart: unless-stopped
+    ports:
+      - '5280:5280'  # BOSH HTTP
+      - '5222:5222'  # XMPP client
+    environment:
+      - EJABBERD_XMLRPC_ALLOWIP=0.0.0.0/0
+      - EJABBERD_PASSWORD=ejabberd_admin_password_change_me
+      - EJABBERD_DOMAIN=localhost
+      - OSP_API_PROTOCOL=http
+      - OSP_API_DOMAIN=localhost
+    volumes:
+      - osp-ejabberd:/opt/ejabberd/database
+    networks:
+      - osp
+    depends_on:
+      - osp_db
+
+  osp_core:
+    image: deamos/osp-core:latest
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      - OSP_SERVER_ADDRESS=localhost
+      - OSP_REDIS_HOST=osp_redis
+      - OSP_REDIS_PORT=6379
+      - OSP_REDIS_PASSWORD=
+      - OSP_CORE_DB=mysql+pymysql://osp:osp_db_password_change_me@osp_db/osp
+      - OSP_CORE_SECRETKEY=txwtf_osp_flask_secret_key_change_me_12345
+      - OSP_CORE_PASSWORD_SALT=txwtf_osp_password_salt_change_me_67890
+      - OSP_CORE_ALLOWREGISTRATION=True
+      - OSP_CORE_REQUIREEMAILREGISTRATION=False
+      - OSP_EJABBERD_PASSWORD=ejabberd_admin_password_change_me
+      - OSP_EJABBERD_RPCHOST=osp_ejabberd
+      - OSP_EJABBERD_BOSHDOMAIN=localhost
+      - OSP_SMTP_SENDAS=noreply@localhost
+      - OSP_SMTP_SERVERADDRESS=localhost
+      - OSP_SMTP_SERVERPORT=25
+      - OSP_SMTP_ENCRYPTION=none
+      - OSP_SMTP_USERNAME=
+      - OSP_SMTP_PASSWORD=
+      - OSP_RTMP_SERVER=osp_rtmp
+    volumes:
+      - osp-data:/var/www
+    networks:
+      - osp
+    depends_on:
+      osp_db:
+        condition: service_healthy
+      osp_redis:
+        condition: service_healthy
+      osp_ejabberd:
+        condition: service_started
+
+  osp_celery:
+    image: deamos/osp-core:latest
+    restart: unless-stopped
+    environment:
+      - OSP_SERVER_ADDRESS=localhost
+      - OSP_REDIS_HOST=osp_redis
+      - OSP_REDIS_PORT=6379
+      - OSP_REDIS_PASSWORD=
+      - OSP_CORE_DB=mysql+pymysql://osp:osp_db_password_change_me@osp_db/osp
+      - OSP_CORE_SECRETKEY=txwtf_osp_flask_secret_key_change_me_12345
+      - OSP_CORE_PASSWORD_SALT=txwtf_osp_password_salt_change_me_67890
+      - OSP_CORE_ALLOWREGISTRATION=True
+      - OSP_CORE_REQUIREEMAILREGISTRATION=False
+      - OSP_EJABBERD_PASSWORD=ejabberd_admin_password_change_me
+      - OSP_EJABBERD_RPCHOST=osp_ejabberd
+      - OSP_EJABBERD_BOSHDOMAIN=localhost
+      - OSP_SMTP_SENDAS=noreply@localhost
+      - OSP_SMTP_SERVERADDRESS=localhost
+      - OSP_SMTP_SERVERPORT=25
+      - OSP_SMTP_ENCRYPTION=none
+      - OSP_SMTP_USERNAME=
+      - OSP_SMTP_PASSWORD=
+      - OSP_CORE_TYPE=celery
+    volumes:
+      - osp-data:/var/www
+    networks:
+      - osp
+    depends_on:
+      - osp_core
+
+  osp_celery_beat:
+    image: deamos/osp-core:latest
+    restart: unless-stopped
+    environment:
+      - OSP_SERVER_ADDRESS=localhost
+      - OSP_REDIS_HOST=osp_redis
+      - OSP_REDIS_PORT=6379
+      - OSP_REDIS_PASSWORD=
+      - OSP_CORE_DB=mysql+pymysql://osp:osp_db_password_change_me@osp_db/osp
+      - OSP_CORE_SECRETKEY=txwtf_osp_flask_secret_key_change_me_12345
+      - OSP_CORE_PASSWORD_SALT=txwtf_osp_password_salt_change_me_67890
+      - OSP_CORE_ALLOWREGISTRATION=True
+      - OSP_CORE_REQUIREEMAILREGISTRATION=False
+      - OSP_EJABBERD_PASSWORD=ejabberd_admin_password_change_me
+      - OSP_EJABBERD_RPCHOST=osp_ejabberd
+      - OSP_EJABBERD_BOSHDOMAIN=localhost
+      - OSP_SMTP_SENDAS=noreply@localhost
+      - OSP_SMTP_SERVERADDRESS=localhost
+      - OSP_SMTP_SERVERPORT=25
+      - OSP_SMTP_ENCRYPTION=none
+      - OSP_SMTP_USERNAME=
+      - OSP_SMTP_PASSWORD=
+      - OSP_CORE_TYPE=beat
+    volumes:
+      - osp-data:/var/www
+    networks:
+      - osp
+    depends_on:
+      - osp_core
+
+  osp_rtmp:
+    image: deamos/osp-rtmp:latest
+    restart: unless-stopped
+    ports:
+      - '1935:1935'  # RTMP streaming port
+    environment:
+      - OSP_API_HOST=http://osp_core
+      - OSP_RTMP_SECRETKEY=txwtf_rtmp_secret_key_change_me
+    volumes:
+      - osp-data:/var/www
+    networks:
+      - osp
+    depends_on:
+      - osp_core
