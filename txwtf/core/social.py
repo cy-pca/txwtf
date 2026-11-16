@@ -81,6 +81,7 @@ from txwtf.core.events import (
 )
 from txwtf.core.codes import ErrorCode, PermissionCode, SystemLogEventCode
 from txwtf.core.errors import SocialError
+from txwtf.core.upload_access import upload_url_for
 
 logger = logging.getLogger(__name__)
 
@@ -3758,7 +3759,11 @@ async def get_post_attachments(
             # Build preview URL if thumbnail exists
             preview_url = None
             if user_file.preview_storage_key:
-                preview_url = f"/uploads/{user_file.preview_storage_key}"
+                preview_url = upload_url_for(
+                    f"/uploads/{user_file.preview_storage_key}",
+                    user_file.preview_storage_key,
+                    user_file.is_private,
+                )
 
             attachments.append(
                 {
@@ -3766,7 +3771,11 @@ async def get_post_attachments(
                     "filename": user_file.original_name,
                     "mime_type": user_file.mime_type,
                     "file_size": user_file.file_size,
-                    "url": user_file.cached_url or f"/uploads/{user_file.storage_key}",
+                    "url": upload_url_for(
+                        user_file.cached_url or f"/uploads/{user_file.storage_key}",
+                        user_file.storage_key,
+                        user_file.is_private,
+                    ),
                     "preview_url": preview_url,
                     "display_order": attachment.display_order,
                     "alt_text": user_file.alt_text,
@@ -3819,7 +3828,11 @@ async def get_dm_attachments(
             # Build preview URL if thumbnail exists
             preview_url = None
             if user_file.preview_storage_key:
-                preview_url = f"/uploads/{user_file.preview_storage_key}"
+                preview_url = upload_url_for(
+                    f"/uploads/{user_file.preview_storage_key}",
+                    user_file.preview_storage_key,
+                    user_file.is_private,
+                )
 
             attachments.append(
                 {
@@ -3827,7 +3840,11 @@ async def get_dm_attachments(
                     "original_name": user_file.original_name,
                     "mime_type": user_file.mime_type,
                     "file_size": user_file.file_size,
-                    "url": user_file.cached_url or f"/uploads/{user_file.storage_key}",
+                    "url": upload_url_for(
+                        user_file.cached_url or f"/uploads/{user_file.storage_key}",
+                        user_file.storage_key,
+                        user_file.is_private,
+                    ),
                     "preview_url": preview_url,
                     "display_order": attachment.display_order,
                     "alt_text": user_file.alt_text,
