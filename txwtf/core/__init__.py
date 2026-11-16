@@ -13,7 +13,18 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import time
-from typing import Tuple, Any, Iterable, List, Optional, Dict, Set, Union, Type
+from typing import (
+    Tuple,
+    Any,
+    Iterable,
+    List,
+    Optional,
+    Dict,
+    Sequence,
+    Set,
+    Union,
+    Type,
+)
 import uuid
 
 import anyio
@@ -404,37 +415,61 @@ def valid_identifier(value):
     return re.match(ident_re, value) is not None
 
 
-# Substrings that mark a setting var as holding a SECRET (private keys or
-# credentials). Only these unowned/system settings are restricted to the
-# top-tier SettingRead/Has/List — restricting ALL unowned settings broke
-# legitimate readers (e.g. federated search reading non-secret federation
-# config). Kept deliberately narrow to avoid false positives on ordinary
-# system settings (feature flags, domain, limits, ...).
+# Settings that hold a SECRET (private keys or credentials). Only these
+# unowned/system settings are restricted to the top-tier SettingRead/Has/List
+# -- restricting ALL unowned settings broke legitimate readers (e.g. federated
+# search reading non-secret federation config).
+#
+# Every credential the code itself stores is flagged explicitly here by its
+# full dotted path; add new ones when you add a credential setting.
+_SECRET_SETTING_PATHS = frozenset(
+    {
+        "email.smtp.password",
+        "email.imap.password",
+        "square.access_token",
+        "square.webhook_signature_key",
+        "miab.admin_password",
+        "miab.encryption_key",
+    }
+)
+
+# As a backstop, a var whose own name contains one of these is treated as
+# secret wherever it sits in the tree. "passwd" is deliberately absent: the
+# passwd_* settings are the password POLICY, not passwords.
 _SECRET_SETTING_MARKERS = (
     "private_pem",
     "private_key",
     "signing_private",
     "_pem",
-    "smtp_password",
-    "imap_password",
-    "mail_password",
+    "password",
     "client_secret",
     "secret_key",
     "access_key_secret",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "signature_key",
+    "encryption_key",
 )
 
 
-def _is_secret_setting_var(var: Optional[str]) -> bool:
-    """Whether a setting var name holds a secret (signing keys / credentials).
+def _is_secret_setting_var(var: Optional[str], parents: Sequence[str] = ()) -> bool:
+    """Whether a setting holds a secret (signing keys / credentials).
+
+    ``var`` is the setting's own name and ``parents`` the names above it, so
+    ``("email", "smtp")`` and ``"password"`` is ``email.smtp.password``.
 
     Secret system settings must never be exposed through the owner/group
-    settings tiers — only the top-tier ``SettingRead``. Non-secret system
+    settings tiers -- only the top-tier ``SettingRead``. Non-secret system
     settings remain readable at the lower tiers as before.
     """
     if not var:
         return False
     v = var.lower()
-    return any(marker in v for marker in _SECRET_SETTING_MARKERS)
+    if any(marker in v for marker in _SECRET_SETTING_MARKERS):
+        return True
+    path = ".".join([str(p).lower() for p in parents] + [v])
+    return path in _SECRET_SETTING_PATHS
 
 
 async def get_setting_record(
@@ -539,7 +574,7 @@ async def get_setting_record(
                 # permission — the owner/group tiers must NOT read them.
                 # Non-secret system settings stay readable at the lower tiers
                 # (restricting all of them broke legitimate readers).
-                if _is_secret_setting_var(setting.var):
+                if _is_secret_setting_var(setting.var, args[:idx]):
                     raise PermissionError(
                         ErrorCode.AccessDenied, "No permission to read this setting"
                     )
@@ -624,7 +659,7 @@ async def has_setting(
     if not can_check_all and not can_check_owner and not can_check_group:
         raise PermissionError(ErrorCode.AccessDenied, "No permission to check settings")
 
-    for var in args:
+    for idx, var in enumerate(args):
         statement = select(GlobalSettings).where(
             GlobalSettings.var == var, GlobalSettings.parent_id == parent_id
         )
@@ -643,7 +678,7 @@ async def has_setting(
             if setting.user_id is None:
                 # SECURITY: hide SECRET system settings (keys/creds) from the
                 # owner/group tiers. Non-secret system settings remain visible.
-                if _is_secret_setting_var(setting.var):
+                if _is_secret_setting_var(setting.var, args[:idx]):
                     return False
                 # non-secret unowned -> present at owner/group tier
             elif can_check_owner and setting.user_id == session_user_id:
@@ -729,7 +764,7 @@ async def list_setting(
                     # SECURITY: exclude SECRET system settings (keys/creds)
                     # from owner/group-tier listings; non-secret system
                     # settings are listed as before.
-                    if not _is_secret_setting_var(child.var):
+                    if not _is_secret_setting_var(child.var, args):
                         retval.append(child.var)
                 elif can_list_owner and child.user_id == session_user_id:
                     retval.append(child.var)
