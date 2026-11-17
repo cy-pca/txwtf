@@ -661,6 +661,14 @@ def _content_url_for(file_id: int) -> str:
     return f"/social/files/{file_id}/content"
 
 
+def _client_url(user_file: "UserFile", url: Optional[str]) -> Optional[str]:
+    """``url`` for a client: signed when the file is private (see
+    txwtf.core.upload_access)."""
+    from txwtf.core.upload_access import upload_url_for
+
+    return upload_url_for(url, user_file.storage_key, user_file.is_private)
+
+
 def _build_file_response(
     user_file: "UserFile",
     url: str,
@@ -677,7 +685,7 @@ def _build_file_response(
         original_name=user_file.original_name,
         mime_type=user_file.mime_type,
         file_size=user_file.file_size,
-        url=url,
+        url=_client_url(user_file, url),
         downsampled=downsampled,
         original_size=original_size,
         is_encrypted=user_file.is_encrypted,
@@ -750,7 +758,7 @@ def _blob_item_dict(
         "original_name": user_file.original_name,
         "mime_type": user_file.mime_type,
         "file_size": user_file.file_size,
-        "url": url,
+        "url": _client_url(user_file, url),
         "content_url": _content_url_for(user_file.id),
         "created_at": (
             user_file.created_at.isoformat() if user_file.created_at else None
@@ -5149,7 +5157,7 @@ def create_social_router(
                     original_name=user_file.original_name,
                     mime_type=user_file.mime_type,
                     file_size=user_file.file_size,
-                    url=url,
+                    url=_client_url(user_file, url),
                     content_url=_content_url_for(user_file.id),
                     owner_id=user_file.user_id,
                     is_encrypted=user_file.is_encrypted,

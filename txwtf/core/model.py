@@ -2334,13 +2334,13 @@ class UserFile(SystemObject, table=True):
 
     # Storage backend info
     storage_backend: StorageBackendType = Field(default=StorageBackendType.FILESYSTEM)
-    storage_key: str = Field(
-        sa_type=String(512), max_length=512
-    )  # Backend-specific key/path
+    # Backend-specific key/path. Indexed (as is the preview key) because the
+    # /uploads mount looks up the file behind every request path.
+    storage_key: str = Field(sa_type=String(512), max_length=512, index=True)
 
     # Optional preview/thumbnail
     preview_storage_key: Optional[str] = Field(
-        default=None, sa_type=String(512), max_length=512
+        default=None, sa_type=String(512), max_length=512, index=True
     )
 
     # Checksums for integrity

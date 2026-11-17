@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -342,15 +343,58 @@ class SecureUploadStaticFiles(StaticFiles):
       * ``Content-Security-Policy: default-src 'none'; sandbox``
                                                     -> no script/plugin exec
 
-    TODO(security): private-file authorization should move behind an
-    authenticated handler backed by the storage layer, so access control is
-    enforced per file/owner instead of relying on unguessable paths. That
-    requires the storage/ownership layer and is tracked separately; the header
-    hardening below is the required, storage-independent mitigation and does
-    not depend on that refactor.
+    Private files (``UserFile.is_private``) are also access-checked: given
+    the app's ``engine``, the mount looks up the file a path belongs to, and
+    serves a private one only with a valid signature from
+    :mod:`txwtf.core.upload_access` in the query string. The API hands signed
+    URLs only to callers it has authorized for the file. A path whose file
+    record is soft-deleted is not served. Paths with no file record (site
+    assets written straight to disk) are served as before.
     """
 
+    def __init__(self, *args, engine=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._engine = engine
+
+    async def _may_serve(self, path: str, scope) -> bool:
+        from urllib.parse import parse_qs
+
+        from sqlalchemy import or_
+
+        from txwtf.core import upload_access
+        from txwtf.core.model import UserFile
+
+        key = path.replace(os.sep, "/")
+        async with get_session(self._engine) as session:
+            rows = (
+                await session.exec(
+                    select(UserFile.is_private, UserFile.deleted).where(
+                        or_(
+                            UserFile.storage_key == key,
+                            UserFile.preview_storage_key == key,
+                        )
+                    )
+                )
+            ).all()
+        if not rows:
+            return True
+        live = [is_private for is_private, deleted in rows if not deleted]
+        if not live:
+            return False
+        if not any(live):
+            return True
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        return upload_access.signature_valid(
+            key,
+            (query.get("exp") or [None])[0],
+            (query.get("sig") or [None])[0],
+        )
+
     async def get_response(self, path, scope):
+        if self._engine is not None and not await self._may_serve(path, scope):
+            # The same answer as a missing file, so a path does not reveal
+            # whether a private file exists there.
+            raise StarletteHTTPException(status_code=404)
         response = await super().get_response(path, scope)
         response.headers["Content-Disposition"] = "attachment"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -7159,6 +7203,11 @@ def create_app(
     # it was supplied (argument, --jwt-secret/TXWTF_JWT_SECRET, or
     # TXWTF_API_JWT_SECRET).
     txwtf.core.set_code_hmac_key(jwt_secret)
+    # Private files under /uploads are served only with URLs signed by a key
+    # derived from this secret (txwtf.core.upload_access).
+    from txwtf.core import upload_access
+
+    upload_access.set_upload_signing_key(jwt_secret)
     if db_url is None:
         db_url = config("TXWTF_API_DB_URL", default="sqlite+aiosqlite://")
     if use_null_pool is None:
@@ -8523,9 +8572,8 @@ def create_app(
     # Content-Disposition: attachment, X-Content-Type-Options: nosniff and a
     # locked-down Content-Security-Policy on every response, so .html/.svg and
     # friends can never execute inline on the app origin (stored-XSS).
-    # NOTE: this does not yet gate private files behind authentication -- see
-    # the TODO on SecureUploadStaticFiles; the header hardening is the required
-    # storage-independent fix here.
+    # Private files are served only with a signed URL; see
+    # SecureUploadStaticFiles and txwtf.core.upload_access.
     uploads_dir = Path(config("TXWTF_STORAGE_PATH", default="/tmp/txwtf-uploads"))
     uploads_url = config("TXWTF_STORAGE_URL", default="/uploads")
     if not uploads_dir.exists():
@@ -8533,7 +8581,7 @@ def create_app(
         uploads_dir.mkdir(parents=True, exist_ok=True)
     app.mount(
         uploads_url,
-        SecureUploadStaticFiles(directory=str(uploads_dir)),
+        SecureUploadStaticFiles(directory=str(uploads_dir), engine=engine),
         name="uploads",
     )
 
