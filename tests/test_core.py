@@ -1595,7 +1595,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
                 code, msg = e.args
 
             # then
-            self.assertEqual(code, ErrorCode.UserDoesNotExist)
+            self.assertEqual(code, ErrorCode.InvalidCredentials)
             self.assertEqual(msg, "Access denied!")
 
     async def test_execute_login_password_error(self):
@@ -1645,7 +1645,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(e, LoginError)
                 code, msg = e.args
 
-            self.assertEqual(code, ErrorCode.UserPasswordIncorrect)
+            self.assertEqual(code, ErrorCode.InvalidCredentials)
             self.assertEqual(msg, "Access denied!")
 
     async def test_execute_logout(self):

@@ -3912,20 +3912,16 @@ async def execute_login(
         check_password_hash, password_hash, password or ""
     )
 
-    if user is None:
-        raise LoginError(ErrorCode.UserDoesNotExist, "Access denied!")
-    if not password_ok:
-        raise LoginError(ErrorCode.UserPasswordIncorrect, "Access denied!")
+    # One error for an unknown username, a wrong password and a shadow
+    # account, so the response does not tell a caller which usernames exist.
+    #
     # A shadow account stands in for someone whose credentials live on a peer
     # instance; it has no usable password and must only ever be authenticated
     # by its home instance (see txwtf.core.fed_auth). Refused explicitly rather
     # than relying on the placeholder hash never matching -- a future change to
     # how shadow accounts are seeded must not quietly become a login bypass.
-    if user.home_domain:
-        raise LoginError(
-            ErrorCode.UserPasswordIncorrect,
-            "Access denied!",
-        )
+    if user is None or not password_ok or user.home_domain:
+        raise LoginError(ErrorCode.InvalidCredentials, "Access denied!")
 
     # Opt-in email second factor (#16). The password is correct, but the
     # session is NOT launched yet: the caller gets a challenge handle instead

@@ -300,6 +300,10 @@ ErrorCode = IntEnum(
         # e.g. load/unload on Dogecoin Core 1.14 or dumpwallet on a Bitcoin
         # Core descriptor wallet (appended to preserve values).
         "WalletUnsupportedOperation",
+        # A login with an unknown username, a wrong password or a shadow
+        # account. One code for all three, so the response does not say
+        # whether the account exists (appended to preserve values).
+        "InvalidCredentials",
     ],
 )
 
