@@ -39,6 +39,12 @@ env:
   # install. Everything except "postgres": psycopg2 has no Linux wheel and the
   # runners have no libpq-dev; the Docker test images install --all-extras.
   TEST_EXTRAS: "s3 geo sim tui mail perf kafka sftp"
+  # When PyPI cuts a download short (ChunkedEncodingError, IncompleteRead),
+  # Poetry resumes it with a Range request up to this many times instead of
+  # failing `poetry install`; its default is 0 (requests.max-retries). The
+  # install commands also run under .github/scripts/retry.sh, which reruns
+  # the whole command when it still fails.
+  POETRY_REQUESTS_MAX_RETRIES: "3"
 
 jobs:
   # =============================================================================
@@ -88,8 +94,8 @@ jobs:
           [ -n "${BLACK_VERSION}" ] || { echo "::error::poetry.lock has no black package"; exit 1; }
           python3 -m venv .venv-lint
           source .venv-lint/bin/activate
-          pip install --upgrade pip
-          pip install "black==${BLACK_VERSION}"
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install "black==${BLACK_VERSION}"
           black --version
 
       - name: Check formatting
@@ -102,7 +108,7 @@ jobs:
       - name: txwtf-client installs standalone
         run: |
           python3 -m venv .venv-client
-          .venv-client/bin/pip install --quiet ./clients/python
+          .github/scripts/retry.sh .venv-client/bin/pip install --quiet ./clients/python
           .venv-client/bin/python -c "import txwtf_client; txwtf_client.TxwtfClient('http://localhost'); print('txwtf-client', txwtf_client.__version__, 'ws:', txwtf_client.HAS_WEBSOCKETS)"
           .venv-client/bin/pip list --format=freeze
 
@@ -173,9 +179,11 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install --upgrade pip
-          pip install poetry
-          poetry install --with dev --extras "$TEST_EXTRAS"
+          # retry.sh reruns an install that a cut-short PyPI download failed;
+          # `poetry install` is idempotent against the same .venv.
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
 
       - name: Run unit tests (no external dependencies)
         env:
@@ -675,9 +683,11 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install --upgrade pip
-          pip install poetry
-          poetry install --with dev --extras "$TEST_EXTRAS"
+          # retry.sh reruns an install that a cut-short PyPI download failed;
+          # `poetry install` is idempotent against the same .venv.
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
 
       - name: Start Redis for registry tests
         run: |
@@ -771,11 +781,13 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install --upgrade pip
-          pip install poetry
-          poetry install --with dev --extras "$TEST_EXTRAS"
+          # retry.sh reruns an install that a cut-short PyPI download failed;
+          # `poetry install` is idempotent against the same .venv.
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
           # Ensure MySQL driver is installed
-          pip install aiomysql cryptography
+          .github/scripts/retry.sh pip install aiomysql cryptography
 
       - name: Start MySQL container
         run: |
