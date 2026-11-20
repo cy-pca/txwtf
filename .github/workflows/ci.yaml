@@ -4,10 +4,18 @@
 # - PR push: Unit tests + Integration tests (PostgreSQL/Redis/Bitcoin/Mail)
 # - Master merge: Full test matrix including SQLite, MySQL, and SeaweedFS S3 storage
 #
-# Every job runs on GitHub-hosted runners. This repository is public, and a
-# pull request from a fork runs its own copy of these workflows, so no
-# self-hosted runner may be attached to it. The Lint job fails if any workflow
-# asks for one.
+# Runners: while this repository is private, jobs run on the project's own
+# runners (label txwtf-ci, in the cy-pca runner group txwtf-private), because
+# GitHub-hosted minutes for private repositories are billed. Once it is
+# public they run on GitHub-hosted ubuntu-24.04, which is free for public
+# repositories. Each runs-on picks by github.event.repository.private.
+#
+# A public repository must never reach a self-hosted runner: a pull request
+# from a fork runs its own copy of these workflows and can name any label.
+# The txwtf-private group does not allow public repositories, so GitHub stops
+# routing this repository's jobs to it the moment it turns public, and the
+# Lint job fails if a workflow asks for a self-hosted runner without that
+# private-only switch.
 
 name: CI Pipeline
 
@@ -41,7 +49,7 @@ jobs:
   lint:
     name: Lint (black)
     timeout-minutes: 20
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     steps:
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -54,13 +62,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: No self-hosted runners
+      - name: Self-hosted runners only while private
         run: |
           # A fork's pull request can point any job at any runner label this
-          # repository can reach, so the public repository uses GitHub-hosted
-          # runners only. Prod deploys live in a private operations repository.
-          if grep -rnE '^[^#]*runs-on:.*self-hosted' .github/workflows/; then
-            echo "::error::a workflow asks for a self-hosted runner; use a GitHub-hosted one"
+          # repository can reach, so once public it must use GitHub-hosted
+          # runners only. A runs-on may name self-hosted only behind the
+          # github.event.repository.private switch (see the header).
+          # Prod deploys live in a private operations repository.
+          bad=$(grep -rnE '^[^#]*runs-on:.*self-hosted' .github/workflows/ \
+            | grep -v 'github.event.repository.private && ' || true)
+          if [ -n "$bad" ]; then
+            echo "$bad"
+            echo "::error::self-hosted runners only behind github.event.repository.private"
             exit 1
           fi
 
@@ -129,7 +142,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     timeout-minutes: 300
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     steps:
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -295,7 +308,7 @@ jobs:
   build-image:
     name: Build test image
     timeout-minutes: 90
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     # integration-postgres / integration-seaweedfs-s3 / frontend-tests all run the
     # IDENTICAL Dockerfile.test-suite image. They used to EACH `docker compose
     # build` it against the one shared Docker daemon on a self-hosted host; two
@@ -441,7 +454,7 @@ jobs:
     # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
     # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
     timeout-minutes: 300
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     needs: [unit-tests, build-image]
     # Long-running integration suite; runs on merges to master, matching the
     # other DB / storage integration jobs below. Skipped on PRs to keep
@@ -618,7 +631,7 @@ jobs:
     # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
     # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
     timeout-minutes: 300
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     needs: unit-tests
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
     env:
@@ -714,7 +727,7 @@ jobs:
     # 300, like unit-tests: on the shared self-hosted runners the DB suites ran
     # past 150 min and were cancelled on every 0.4.0 candidate (2026-10-13).
     timeout-minutes: 300
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     needs: unit-tests
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
     env:
@@ -853,7 +866,7 @@ jobs:
     # 300, like the other DB lanes: the second step runs the whole suite on
     # PostgreSQL again, with S3 storage.
     timeout-minutes: 300
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     needs: [unit-tests, build-image]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
     env:
@@ -1036,7 +1049,7 @@ jobs:
     # takes the job. That trades wall-clock for determinism: the runner that
     # produces the good result already takes ~62 minutes.
     timeout-minutes: 110
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     # Needs build-image (the fast, image-only job) but deliberately NOT
     # unit-tests, unlike the integration lanes. Those gate on the backend suite
     # so a broken backend does not burn container builds. These test the SPA and
@@ -1238,7 +1251,7 @@ jobs:
   ci-summary:
     name: CI Summary
     timeout-minutes: 10
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     # `lint` is included deliberately: it was previously omitted, which made a
     # red lint structurally invisible to this job.
     needs:
@@ -1357,7 +1370,7 @@ jobs:
     needs: [integration-postgres, integration-seaweedfs-s3, frontend-tests]
     if: always()
     timeout-minutes: 10
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     permissions:
       actions: write
     steps:

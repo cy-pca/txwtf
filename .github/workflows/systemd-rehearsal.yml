@@ -34,6 +34,9 @@ env:
 jobs:
   rehearse:
     name: install-services + deploy on ubuntu-24.04
+    # It creates a system user and systemd units, so it never runs on the
+    # project's own runners: skipped while the repository is private.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
