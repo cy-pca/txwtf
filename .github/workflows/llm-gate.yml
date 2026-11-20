@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   llm-gate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: cy-pca/llm-gate@v1

@@ -58,7 +58,7 @@ jobs:
   validate:
     name: cvcpkg validate
     timeout-minutes: 20
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
