@@ -1111,6 +1111,105 @@ def rotate_oidc_key(obj, db_url, db_file, grace_hours, prune):
         run_db_command(do_rotate, db_url)
 
 
+@root.command("copy-emoji-images")
+@_group_db_opts
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Download and check each image, but store and change nothing",
+)
+@click.option(
+    "--emoji-id",
+    "emoji_ids",
+    type=click.INT,
+    multiple=True,
+    help="Only this emoji (repeat for more)",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Handle at most this many emojis",
+)
+@click.pass_obj
+def copy_emoji_images(obj, db_url, db_file, dry_run, emoji_ids, limit):
+    """
+    Copy off-site custom emoji images into this instance's storage.
+
+    Every enabled emoji whose image is still only a remote URL -- all of a
+    Slack import from before tx.wtf kept copies, and any a user made from a
+    link -- is downloaded once and stored where uploads go, and from then on
+    GET /social/emojis/{id}/image serves that copy. Each emoji copied, and each
+    one that failed and why, is printed. Re-running is safe: emojis already
+    copied are not touched again, so a second run only retries the failures.
+
+    \b
+    Run it where the backend runs, with the same environment, so the copies
+    land in the storage the backend serves (TXWTF_STORAGE_BACKEND,
+    TXWTF_STORAGE_PATH, TXWTF_STORAGE_S3_*, ...). Exits 1 if any emoji failed.
+
+    \b
+    EXAMPLES:
+    txwtf copy-emoji-images --dry-run
+    txwtf copy-emoji-images
+    txwtf copy-emoji-images --emoji-id 2288
+    """
+    from txwtf.core import emoji_images
+    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.storage import (
+        backend_storage_config,
+        init_storage_backend,
+        shutdown_storage_backend,
+    )
+
+    db_url = _resolve_db_url(db_url, db_file)
+    failures = []
+
+    async def body():
+        engine = get_engine(db_url)
+        await init_storage_backend(backend_storage_config())
+        try:
+            async with get_session(engine) as session:
+                report = await emoji_images.copy_remote_emoji_images(
+                    session,
+                    dry_run=dry_run,
+                    emoji_ids=list(emoji_ids) or None,
+                    limit=limit,
+                )
+        finally:
+            await shutdown_storage_backend()
+            await engine.dispose()
+
+        verb = "would copy" if dry_run else "copied"
+        for entry in report["copied"]:
+            click.echo(
+                f"{verb}  :{entry['name']}: (id {entry['id']}) "
+                f"{entry['content_type']}, {entry['bytes']} bytes "
+                f"<- {entry['source_url']}"
+            )
+        for entry in report["skipped"]:
+            click.echo(
+                f"skipped :{entry['name']}: (id {entry['id']}) {entry['reason']}"
+            )
+        for entry in report["failed"]:
+            click.echo(
+                f"FAILED  :{entry['name']}: (id {entry['id']}) {entry['error']} "
+                f"<- {entry['source_url']}"
+            )
+        click.echo(
+            f"\n{len(report['copied'])} {verb}, {len(report['failed'])} failed, "
+            f"{len(report['skipped'])} skipped"
+            + (" (dry run: nothing stored or changed)" if dry_run else "")
+        )
+        failures.extend(report["failed"])
+
+    with txwtf.core.cli_context(obj):
+        run_db_command(body, db_url)
+    if failures:
+        sys.exit(1)
+
+
 @root.command()
 @click.option(
     "--host",

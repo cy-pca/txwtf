@@ -1785,6 +1785,31 @@ class Emoji(SystemObject, table=True):
     unicode: Optional[str] = Field(
         default=None, sa_type=String(16), max_length=16
     )  # Unicode emoji
+
+    # This instance's own copy of an image emoji (txwtf/core/emoji_images.py).
+    # ``source_url`` is where the image came from: a Slack export's
+    # emoji.slack-edge.com URL, or the URL its owner gave. Its bytes are
+    # copied once into the storage backend under ``image_storage_key`` and
+    # served by GET /social/emojis/{id}/image, which ``url`` then names.
+    source_url: Optional[str] = Field(
+        default=None, sa_type=String(1024), max_length=1024
+    )
+    image_storage_key: Optional[str] = Field(
+        default=None, sa_type=String(1024), max_length=1024
+    )
+    image_mime_type: Optional[str] = Field(
+        default=None, sa_type=String(32), max_length=32
+    )
+    image_sha256: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    # The last attempt to copy ``source_url`` and, when it failed, why. A
+    # failure holds off another attempt from an image request for a while.
+    image_fetch_attempted_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    image_fetch_error: Optional[str] = Field(
+        default=None, sa_type=String(256), max_length=256
+    )
     description: Optional[str] = Field(
         default=None, sa_type=String(256), max_length=256
     )

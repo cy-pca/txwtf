@@ -458,6 +458,32 @@ The shortlink backfill can also be driven from GitHub through the
 `backfill-shortlinks` workflow; `rerender_posts.py` currently has no workflow
 and must be run by hand on the prod host.
 
+### Maintenance: Copy Custom Emoji Images
+
+`GET /social/emojis/{id}/image` serves the instance's own copy of a custom
+emoji's image (see
+[Custom Emoji Shortcodes](POSTS_AND_FEED.md#custom-emoji-shortcodes)). Emojis
+made before that, such as a whole Slack import, still name the image on
+another server. Each is copied on its first image request, but copy them all at
+once after deploying, inside the running backend container so the copies land
+in the storage it serves from:
+
+```bash
+# Download and check every image; store and change nothing
+docker exec txwtf-prod-backend txwtf copy-emoji-images --dry-run
+
+# Copy them
+docker exec txwtf-prod-backend txwtf copy-emoji-images
+```
+
+Each emoji copied and each failure, with its reason and source URL, is
+printed, and the exit status is 1 when any failed. The command is idempotent: a
+second run touches only the emojis that failed. With the cvcpkg/systemd deploy,
+run `/opt/txwtf/current/bin/python3.12 -I -m txwtf copy-emoji-images` as the
+service user from the state directory, with the variables
+`txwtf-backend.service` sets (its `Environment=` lines, among them
+`TXWTF_STORAGE_PATH`, and `txwtf.env`).
+
 ---
 
 ## Automated Deploys from the prod Branch

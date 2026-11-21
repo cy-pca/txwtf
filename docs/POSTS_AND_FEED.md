@@ -573,6 +573,19 @@ Custom image emoji render as `<img class="custom-emoji">` served from
 `/social/emojis/{id}/image`; standard emoji render as `<span class="emoji">`
 with the glyph. Unknown names are left as typed.
 
+That endpoint serves the instance's own copy of the image, never a redirect to
+where it came from, so it carries the instance's CORS headers (the same ones
+`/uploads` answers with) and a browser client on another origin can read its
+pixels. A custom emoji made from an image URL, including every emoji a Slack
+import brings in, keeps that URL as `source_url`; the image is downloaded once
+into the storage uploads use (PNG, GIF, JPEG or WebP, at most 2 MiB, through
+the same SSRF guard as link previews) and `url` becomes
+`/social/emojis/{id}/image`. The Slack import downloads as it imports and
+reports an image it can't get in `errors` instead of creating the emoji.
+Other emojis are copied on their first image request, or all at once by
+[`txwtf copy-emoji-images`](CLI.md#copy-emoji-images). A copy that fails is
+a 502 with `Retry-After`, and is not tried again for ten minutes.
+
 A shortcode only counts when it **stands on its own**: the opening colon may
 not be preceded by a letter, digit or underscore, and the closing colon may
 not be followed by one. `:smile:`, `(:smile:)`, `":smile:"` and adjacent
