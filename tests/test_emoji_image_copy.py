@@ -638,6 +638,64 @@ class TestEmojiImageCopyAPI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recopied.url, f"/social/emojis/{emoji.id}/image")
             self.assertNotEqual(recopied.image_storage_key, key)
 
+    async def test_the_background_job_copies_what_is_still_off_site(self):
+        """The job every start runs, so each deploy backfills on its own."""
+        from txwtf.core.jobs import EmojiImageCopyJobManager
+
+        ok = f"{SLACK}/job_ok/m3.png"
+        bad = f"{SLACK}/job_bad/n4.png"
+        self.remote.serve(ok, PNG)
+        self.remote.serve(bad, status=404)
+        async with LifespanManager(self._app, startup_timeout=30):
+            async with get_session(self._app._engine) as session:
+                session.add_all(
+                    [
+                        Emoji(name="j_ok", shortcode="j_ok", url=ok, custom=True),
+                        Emoji(name="j_bad", shortcode="j_bad", url=bad, custom=True),
+                    ]
+                )
+                await session.commit()
+
+            job = EmojiImageCopyJobManager(self._app._engine)
+            result = await job.run_once()
+            self.assertTrue(result.success, result.error)
+            self.assertEqual(result.data["copied"], 1)
+            self.assertEqual(result.data["failed"], 1)
+            self.assertIn(":j_bad: download failed: HTTP 404", result.data["failures"])
+            copied = await self._emoji("j_ok")
+            self.assertEqual(copied.url, f"/social/emojis/{copied.id}/image")
+            self.assertTrue(copied.image_storage_key)
+
+            # The next run (hourly) only retries the failure.
+            self.remote.calls.clear()
+            again = await job.run_once()
+            self.assertEqual(again.data["copied"], 0)
+            self.assertEqual(again.data["failed"], 1)
+            self.assertEqual(self.remote.calls, [bad])
+
+    async def test_the_job_skips_a_run_before_storage_is_up(self):
+        from txwtf.core.jobs import EmojiImageCopyJobManager
+
+        source = f"{SLACK}/early/o5.png"
+        self.remote.serve(source, PNG)
+        async with LifespanManager(self._app, startup_timeout=30):
+            async with get_session(self._app._engine) as session:
+                session.add(
+                    Emoji(name="j_early", shortcode="j_early", url=source, custom=True)
+                )
+                await session.commit()
+            job = EmojiImageCopyJobManager(self._app._engine)
+            with patch(
+                "txwtf.core.storage.get_storage_backend",
+                side_effect=RuntimeError("not initialized"),
+            ):
+                result = await job.run_once()
+            self.assertTrue(result.success, result.error)
+            self.assertIn("skipped", result.data)
+            self.assertEqual(self.remote.calls, [])
+            emoji = await self._emoji("j_early")
+            self.assertIsNone(emoji.image_fetch_error)  # not held back
+
 
 # =============================================================================
 # txwtf copy-emoji-images

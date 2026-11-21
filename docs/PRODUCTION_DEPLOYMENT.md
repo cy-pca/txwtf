@@ -464,9 +464,12 @@ and must be run by hand on the prod host.
 emoji's image (see
 [Custom Emoji Shortcodes](POSTS_AND_FEED.md#custom-emoji-shortcodes)). Emojis
 made before that, such as a whole Slack import, still name the image on
-another server. Each is copied on its first image request, but copy them all at
-once after deploying, inside the running backend container so the copies land
-in the storage it serves from:
+another server. Nothing needs to be run after a deploy: the backend's
+[emoji image copy job](JOBS.md#emojiimagecopyjobmanager) copies them 30 seconds
+after every start, then hourly, and each emoji is also copied on its first image
+request. Its log lines start with `[emoji_image_copy:`. To run it by hand, for
+example to see each failure, use the command inside the running backend
+container, so the copies land in the storage it serves from:
 
 ```bash
 # Download and check every image; store and change nothing

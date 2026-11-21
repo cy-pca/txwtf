@@ -7242,6 +7242,7 @@ def create_app(
         stop_federation_outbox_job,
         start_federation_reconcile_job,
         stop_federation_reconcile_job,
+        EmojiImageCopyJobManager,
     )
     from txwtf.core.events import init_event_bus, shutdown_event_bus
     from txwtf.core.storage import (
@@ -7670,6 +7671,22 @@ def create_app(
         # Initialize storage backend for file uploads (always needed)
         await init_storage_backend(backend_storage_config(config))
 
+        # Copy custom emoji images still only off-site into that storage:
+        # shortly after every start (so each deploy backfills whatever an
+        # older release left off-site), then hourly. Started after the
+        # storage backend, which it writes to. The app owns the instance.
+        app._emoji_copy_job = None
+        if not disable_background_jobs:
+            app._emoji_copy_job = _gate(
+                EmojiImageCopyJobManager(
+                    engine,
+                    interval_seconds=int(
+                        config("TXWTF_EMOJI_COPY_JOB_INTERVAL", default="3600")
+                    ),
+                )
+            )
+            await app._emoji_copy_job.start()
+
         app._engine = engine
         app._jwt_secret = jwt_secret
         app._jwt_algorithm = jwt_algorithm
@@ -7716,6 +7733,10 @@ def create_app(
 
             # Stop federation reserve reconciliation job
             await stop_federation_reconcile_job()
+
+            # Stop the emoji image copy job
+            if app._emoji_copy_job is not None:
+                await app._emoji_copy_job.stop()
 
         # Always shutdown event bus and storage
         await shutdown_event_bus()

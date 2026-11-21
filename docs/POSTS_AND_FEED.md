@@ -582,8 +582,10 @@ into the storage uploads use (PNG, GIF, JPEG or WebP, at most 2 MiB, through
 the same SSRF guard as link previews) and `url` becomes
 `/social/emojis/{id}/image`. The Slack import downloads as it imports and
 reports an image it can't get in `errors` instead of creating the emoji.
-Other emojis are copied on their first image request, or all at once by
-[`txwtf copy-emoji-images`](CLI.md#copy-emoji-images). A copy that fails is
+Other emojis are copied on their first image request, and all at once by
+the [emoji image copy job](JOBS.md#emojiimagecopyjobmanager) 30 seconds after
+every start and hourly (or by hand with
+[`txwtf copy-emoji-images`](CLI.md#copy-emoji-images)). A copy that fails is
 a 502 with `Retry-After`, and is not tried again for ten minutes.
 
 A shortcode only counts when it **stands on its own**: the opening colon may

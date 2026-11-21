@@ -136,9 +136,11 @@ Copy custom emoji images that are still only on another server into this
 instance's storage. `GET /social/emojis/{id}/image` serves the copy, with this
 instance's CORS and cache headers, so browser clients on other origins can draw
 it. Emojis made before tx.wtf kept copies (every one a Slack import brought in,
-and any a user made from a link) need this once; new imports store copies as
-they import, and an emoji not copied yet is also copied on its first image
-request.
+and any a user made from a link) need this once. The backend's
+[emoji image copy job](JOBS.md#emojiimagecopyjobmanager) does the same 30 seconds
+after every start and hourly, so this is for running it by hand. New imports
+store copies as they import, and an emoji not copied yet is also copied on its
+first image request.
 
 ```bash
 txwtf copy-emoji-images --dry-run   # download and check each image, change nothing
