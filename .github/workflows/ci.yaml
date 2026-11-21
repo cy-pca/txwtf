@@ -1152,15 +1152,35 @@ jobs:
           # Probe the backend over the docker-compose network using the same
           # hostname/port that the Playwright runner will use, so the wait and
           # the test step agree on the target.
+          ready=0
           for i in $(seq 1 30); do
             if docker compose -f docker-compose.test-suite.yml run --rm --no-deps \
                  test-runner bash -lc "curl -sf http://backend:8086/ > /dev/null"; then
               echo "Backend is ready"
+              ready=1
               break
             fi
             echo "Waiting for backend... ($i/30)"
             sleep 3
           done
+          # A backend that never answers used to fall through to the test
+          # step, which then failed every test with ERR_NAME_NOT_RESOLVED
+          # (the container had exited, so compose DNS dropped it), and
+          # Cleanup's `down -v` removed the container, so its output was never
+          # seen. Show why it died, then fail here instead.
+          if [ "$ready" != 1 ]; then
+            echo "::error title=Backend never became ready::see the backend's state and log below"
+            docker compose -f docker-compose.test-suite.yml ps -a || true
+            for c in $(docker compose -f docker-compose.test-suite.yml ps -aq backend 2>/dev/null || true); do
+              docker inspect -f 'backend {{.Name}}: status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$c" || true
+            done
+            echo "--- backend log (last 300 lines) ---"
+            docker compose -f docker-compose.test-suite.yml logs --no-color --tail=300 backend || true
+            echo "--- host ---"
+            df -h / /var/lib/docker 2>/dev/null || true
+            free -m || true
+            exit 1
+          fi
 
       - name: Run Playwright tests in test-runner container
         id: playwright
