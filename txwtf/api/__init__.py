@@ -365,7 +365,7 @@ class SecureUploadStaticFiles(StaticFiles):
         from txwtf.core.model import UserFile
 
         key = path.replace(os.sep, "/")
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             rows = (
                 await session.exec(
                     select(UserFile.is_private, UserFile.deleted).where(

@@ -6,7 +6,10 @@ description: >-
   small and is not for CI: jobs that wrote there filled it and failed with
   ENOSPC. The caches are per-job too, so nothing accumulates between runs;
   end the job with `rm -rf "$CI_SCRATCH"` under `if: always()`. On a runner
-  without /mnt/ramdisk the directory goes under RUNNER_TEMP instead.
+  without /mnt/ramdisk the directory goes under /tmp/txwtf-ci-<uid> instead:
+  a short path, because Python's multiprocessing puts AF_UNIX sockets in
+  TMPDIR and those paths are limited to 107 bytes (a self-hosted
+  RUNNER_TEMP such as ~/actions-runner-<name>/_work/_temp is too deep).
 
 runs:
   using: composite
@@ -17,8 +20,9 @@ runs:
         # Per user: two runner services on one host run as different users.
         base="/mnt/ramdisk/txwtf-ci-$(id -un)"
         if ! mkdir -p "$base" 2>/dev/null; then
-          echo "::notice::/mnt/ramdisk is not writable on ${RUNNER_NAME}; scratch goes under RUNNER_TEMP"
-          base="${RUNNER_TEMP}/txwtf-ci"
+          base="/tmp/txwtf-ci-$(id -u)"
+          echo "::notice::/mnt/ramdisk is not writable on ${RUNNER_NAME}; scratch goes under $base"
+          mkdir -p "$base"
         fi
         scratch="$base/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
         rm -rf "$scratch"
