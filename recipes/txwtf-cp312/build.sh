@@ -60,11 +60,12 @@ tar -C "${SRC}" --exclude='__pycache__' --exclude='*.pyc' -cf - migrations | tar
 # The systemd deployment (deploy/systemd/README.md): unit templates and the
 # scripts that render them, so a host is set up from this bundle alone.
 mkdir -p "${SHARE}/deploy"
-cp "${SRC}"/deploy/systemd/*.service.in "${SRC}"/deploy/systemd/*.sh \
-    "${SRC}/deploy/systemd/README.md" "${SHARE}/deploy/"
+cp "${SRC}"/deploy/systemd/*.service.in "${SRC}"/deploy/systemd/*.timer.in \
+    "${SRC}"/deploy/systemd/*.sh "${SRC}/deploy/systemd/README.md" "${SHARE}/deploy/"
 chmod 0755 "${SHARE}"/deploy/*.sh
 for f in txwtf-backend.service.in txwtf-postgres.service.in txwtf-valkey.service.in \
-         deploy.sh install-services.sh; do
+         txwtf-backup.service.in txwtf-backup.timer.in \
+         deploy.sh install-services.sh backup.sh; do
     [ -f "${SHARE}/deploy/${f}" ] || { echo "${NAME}: deploy/systemd/${f} is missing" >&2; exit 1; }
 done
 

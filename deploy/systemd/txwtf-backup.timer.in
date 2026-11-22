@@ -1,0 +1,14 @@
+# Starts txwtf-backup.service once a day. Installed and enabled by
+# deploy/systemd/install-services.sh. 04:15 UTC, so the dump is on disk before
+# tx.wtf's nightly host backup runs at 05:00 UTC (README.md, "Backups").
+[Unit]
+Description=Daily txwtf database dump
+
+[Timer]
+OnCalendar=*-*-* 04:15:00 UTC
+RandomizedDelaySec=10min
+# A run missed while the host was down happens at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
