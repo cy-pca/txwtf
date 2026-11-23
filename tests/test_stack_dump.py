@@ -33,8 +33,24 @@ class TestStackDump(unittest.TestCase):
             out += chunk
         return out.decode()
 
+    @staticmethod
+    def _read_to_eof(r, w):
+        # Close the write end, then read until EOF. Reading a non-blocking pipe
+        # only until it is momentarily empty once returned a dump cut off
+        # mid-line on a loaded CI worker (master run 44899066504, SQLite lane).
+        os.close(w)
+        os.set_blocking(r, True)
+        out = b""
+        while True:
+            chunk = os.read(r, 65536)
+            if not chunk:
+                break
+            out += chunk
+        return out.decode()
+
     def test_dumps_every_other_thread_once_the_timeout_passes(self):
-        r, w = self._pipe()
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
         ready, release = threading.Event(), threading.Event()
         parked = threading.Thread(
             target=_parked_here, args=(ready, release), name="parked-thread"
@@ -50,9 +66,10 @@ class TestStackDump(unittest.TestCase):
             name="dumper-under-test",
         )
         dumper.start()
-        dumper.join(10)
+        dumper.join(30)
+        self.assertFalse(dumper.is_alive(), "dump_after did not finish in 30s")
 
-        out = self._read(r)
+        out = self._read_to_eof(r, w)
         self.assertIn("Still running after 0:00:00: tests/x.py::test_slow", out)
         self.assertIn("(parked-thread)", out)
         self.assertIn("in _parked_here", out)
