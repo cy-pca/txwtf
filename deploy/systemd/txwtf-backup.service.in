@@ -1,0 +1,31 @@
+# The daily database dump (deploy/systemd/backup.sh), started by
+# txwtf-backup.timer. Rendered by deploy/systemd/install-services.sh:
+# @PREFIX_ROOT@ holds the `current` release, whose backup.sh runs, so a release
+# updates it; @PG_PREFIX@ is the PostgreSQL package's prefix (pg_dump);
+# @STATE_DIR@ the host state directory, @USER@ the service account.
+#
+#   systemctl start txwtf-backup        one dump now (label daily)
+#   journalctl -u txwtf-backup          what the last runs did
+[Unit]
+Description=txwtf database dump (backup.sh daily)
+Requires=txwtf-postgres.service
+After=txwtf-postgres.service
+
+[Service]
+Type=oneshot
+User=@USER@
+UMask=0077
+Environment=PATH=/usr/bin:/bin
+Environment=TXWTF_STATE_DIR=@STATE_DIR@
+Environment=TXWTF_PG_BIN=@PG_PREFIX@/bin
+EnvironmentFile=@STATE_DIR@/txwtf.env
+ExecStart=/bin/bash @PREFIX_ROOT@/current/share/txwtf/deploy/backup.sh daily
+# Let the site have the CPU and the disk first.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=512M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes

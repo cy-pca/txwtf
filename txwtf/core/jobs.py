@@ -1337,3 +1337,75 @@ async def stop_federation_reconcile_job() -> None:
 
 def get_federation_reconcile_job_manager() -> Optional[FederationReconcileJobManager]:
     return _federation_reconcile_job_manager
+
+
+class EmojiImageCopyJobManager(BaseJobManager):
+    """
+    Copies custom emoji images that are still only on another server into
+    this instance's storage (txwtf/core/emoji_images.py).
+
+    It runs shortly after every start, so each deploy copies whatever an older
+    release left off-site (a Slack import from before tx.wtf kept copies) on
+    every instance, with nobody running ``txwtf copy-emoji-images``; then
+    hourly, for emojis made from a link since. Copied emojis are never
+    selected again, so a run with nothing to do is one query, and one that
+    failed is retried on the next run. Image requests copy an emoji on demand
+    as well; this gets ahead of them.
+
+    The app's lifespan creates and stops it (``app._emoji_copy_job``); there is
+    no module-level instance.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 3600,
+        initial_delay_seconds: int = 30,
+        batch_limit: int = 1000,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="emoji_image_copy",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+        )
+        self._batch_limit = batch_limit
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core.emoji_images import copy_remote_emoji_images
+        from txwtf.core.storage import get_storage_backend
+
+        try:
+            get_storage_backend()
+        except RuntimeError:
+            # Nothing to copy into yet; recording every emoji as failed would
+            # only hold them back. The next run tries again.
+            logger.warning(
+                f"[{self._job_name}:{self._instance_id}] "
+                "Storage backend not initialized; skipping this run"
+            )
+            return {"skipped": "storage backend not initialized"}
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            report = await copy_remote_emoji_images(session, limit=self._batch_limit)
+
+        for entry in report["failed"]:
+            logger.warning(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"Could not copy emoji :{entry['name']}: (id {entry['id']}) "
+                f"from {entry['source_url']}: {entry['error']}"
+            )
+        copied, failed = len(report["copied"]), len(report["failed"])
+        if copied or failed:
+            logger.info(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"Copied {copied} emoji image(s), {failed} failed"
+            )
+        return {
+            "copied": copied,
+            "failed": failed,
+            "skipped": len(report["skipped"]),
+            "failures": [f":{e['name']}: {e['error']}" for e in report["failed"][:20]],
+        }

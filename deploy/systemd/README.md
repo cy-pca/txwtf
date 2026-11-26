@@ -8,9 +8,10 @@ as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
 
 | File | What it does |
 |---|---|
-| `install-services.sh` | One-time: installs PostgreSQL + Valkey prefixes, initializes the cluster, installs and starts `txwtf-postgres` and `txwtf-valkey`. |
-| `deploy.sh <version> [<label>]` | Every release: installs `txwtf-cp312==<version>` into a new release prefix, import-checks it, runs `alembic upgrade head`, switches `current`, restarts `txwtf-backend`, waits for `/health`, rolls back on failure. |
-| `txwtf-*.service.in` | Unit templates (`@PREFIX@`, `@STATE_DIR@`, `@USER@`, ...). |
+| `install-services.sh` | One-time: installs PostgreSQL + Valkey prefixes, initializes the cluster, installs and starts `txwtf-postgres` and `txwtf-valkey`, enables `txwtf-backup.timer`. |
+| `deploy.sh <version> [<label>]` | Every release: installs `txwtf-cp312==<version>` into a new release prefix, import-checks it, hands over to that release's own `deploy.sh`, dumps the database, runs `alembic upgrade head`, switches `current`, restarts `txwtf-backend`, waits for `/health`, rolls back on failure. |
+| `backup.sh [<label>]` | One `pg_dump -Fc` into `/srv/txwtf/backups`, checked before it replaces anything; keeps the newest few per label. Run daily by `txwtf-backup.timer` and before every migration by `deploy.sh`. |
+| `txwtf-*.service.in`, `txwtf-backup.timer.in` | Unit templates (`@PREFIX@`, `@STATE_DIR@`, `@USER@`, ...). |
 
 ## Host layout
 
@@ -23,6 +24,7 @@ as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
     txwtf.env       configuration and secrets (mode 0600)
     postgres/       the cluster;  valkey/  appendonly data;  run/  sockets
     data/uploads/   TXWTF_STORAGE_PATH;  data/geoip/  GeoLite2-City.mmdb;  logs/
+    backups/        <db>-<label>-<UTC time>.dump (daily, pre-deploy, ...)
 ```
 
 ## Prerequisites (once per host)
@@ -67,7 +69,49 @@ share/txwtf/deploy/deploy.sh <version> first
 ```
 
 `deploy.sh` needs a release whose bundle contains `share/txwtf/deploy/`
-(built from a commit that has this directory).
+(built from a commit that has this directory, 0.5.0 or later).
+
+`deploy.sh` runs from the live release (`/opt/txwtf/current/share/txwtf/deploy/`)
+and hands over to the new release's `deploy.sh` once that is installed and
+imports, so a change to the script takes effect in the release that ships it.
+A release whose `deploy.sh` predates the handover is deployed by the running
+one.
+
+## Deploying a release remotely
+
+A deploy is one command as the deploy account:
+
+```
+/opt/txwtf/current/share/txwtf/deploy/deploy.sh <version> [<label>]
+```
+
+To start it from CI, give the CI job an SSH key whose `authorized_keys` entry
+forces a small wrapper that accepts only `release <version> [<label>]`,
+validates both, and runs the command above. Then the key can deploy a
+published version and nothing else; it cannot run a script of its choosing.
+tx.wtf's own workflow and wrapper live in its operators' private repository.
+The site only misses the backend restart (about 10-30 s).
+
+## Backups
+
+- **Daily:** `txwtf-backup.timer` starts `txwtf-backup.service` at 04:15 UTC
+  (within 10 minutes), which runs the live release's `backup.sh` as the service
+  user and keeps the newest 7 `<db>-daily-*.dump`.
+- **Before migrations:** `deploy.sh` runs `backup.sh pre-deploy` (newest 5
+  kept). If the dump fails, the deploy stops before anything changes.
+  `TXWTF_DEPLOY_SKIP_BACKUP=1` skips it, for a deploy right after a restore
+  from a dump kept elsewhere.
+- Each dump is written to a `.part` file, read back with `pg_restore --list`,
+  and only then renamed into place, so a failed or truncated dump never
+  replaces a good one. Dumps are mode 0600.
+- Restore one with the package's client:
+  `pg_restore --clean --if-exists --no-owner -h 127.0.0.1 -U <user> -d <db> <dump>`.
+- **These dumps live on the host's own disk, and uploads (`data/uploads/`) are
+  not in them.** Off-host copies are the host backup's job: copy the newest
+  dump, `txwtf.env` and `data/uploads/` (incrementally) to wherever the host's
+  backups go. For tx.wtf that is the fleet's nightly host backup, which has to
+  learn this layout before a host is cut over: it only looks for
+  `txwtf-prod-postgres` containers.
 
 ## Migrating from docker compose
 
@@ -83,3 +127,11 @@ Do this in a maintenance window, with the compose stack stopped:
    `./data/geoip` to `/srv/txwtf/data/geoip/`.
 4. Deploy the release with `deploy.sh`, check `/health`, then retire the
    compose stack.
+
+Compose's `.env.production` is not a `txwtf.env` as it is. Build `txwtf.env`
+from the backend container's environment (`docker inspect txwtf-prod-backend`)
+plus `POSTGRES_USER/PASSWORD/DB`, without the image's own variables (`PATH`,
+`PYTHON*`, `LANG`, `GPG_KEY`), `TXWTF_RELEASE` and `TXWTF_INIT_DB`, and
+without `TXWTF_STORAGE_PATH` and `GEOIP_DATABASE_PATH`: those are `/app/...`
+paths there, and a value in `txwtf.env` overrides the unit's `/srv/txwtf/...`
+defaults. The hosts `postgres` and `redis` become `127.0.0.1`.

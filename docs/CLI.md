@@ -130,6 +130,38 @@ txwtf register-oidc-client --name nicotina --public --first-party --device-grant
 The `client_secret` is printed **once** and only its hash is stored — record it
 immediately. To rotate it, register a new client and retire the old one.
 
+### `copy-emoji-images`
+
+Copy custom emoji images that are still only on another server into this
+instance's storage. `GET /social/emojis/{id}/image` serves the copy, with this
+instance's CORS and cache headers, so browser clients on other origins can draw
+it. Emojis made before tx.wtf kept copies (every one a Slack import brought in,
+and any a user made from a link) need this once. The backend's
+[emoji image copy job](JOBS.md#emojiimagecopyjobmanager) does the same 30 seconds
+after every start and hourly, so this is for running it by hand. New imports
+store copies as they import, and an emoji not copied yet is also copied on its
+first image request.
+
+```bash
+txwtf copy-emoji-images --dry-run   # download and check each image, change nothing
+txwtf copy-emoji-images             # copy them all
+txwtf copy-emoji-images --emoji-id 2288
+```
+
+Every emoji copied, and every one that failed and why, is printed; the exit
+status is 1 when any failed. Emojis already copied are not touched again, so a
+re-run only retries the failures. Run it where the backend runs, with the same
+environment, so the copies land in the storage the backend serves from
+(`TXWTF_STORAGE_BACKEND`, `TXWTF_STORAGE_PATH`, `TXWTF_STORAGE_S3_*`).
+
+| Option | Env Var | Description |
+|---|---|---|
+| `--db-url` | `TXWTF_DB_URL` | Database URL |
+| `--db-file` | - | SQLite database file path |
+| `--dry-run` | - | Download and check each image, but store and change nothing |
+| `--emoji-id` | - | Only this emoji; repeat for more |
+| `--limit` | - | Handle at most this many emojis |
+
 ### `backend`
 
 Launch the FastAPI backend server.

@@ -10,6 +10,8 @@
 #      from $STATE_DIR/txwtf.env.
 #   3. Renders txwtf-postgres.service and txwtf-valkey.service, installs and
 #      starts them, and creates the $POSTGRES_DB database if it is missing.
+#   4. Installs txwtf-backup.service and enables txwtf-backup.timer (a daily
+#      pg_dump into $STATE_DIR/backups; README.md, "Backups").
 #
 # Re-running is safe: installed prefixes and an initialized cluster are kept.
 # Moving the data of an existing compose deployment over is a separate,
@@ -20,7 +22,8 @@ set -euo pipefail
 
 STATE_DIR="${TXWTF_STATE_DIR:-/srv/txwtf}"
 SERVICE_USER="${TXWTF_USER:-txwtf}"
-SERVICES_ROOT="${TXWTF_SERVICES_ROOT:-/opt/txwtf/services}"
+PREFIX_ROOT="${TXWTF_PREFIX_ROOT:-/opt/txwtf}"
+SERVICES_ROOT="${TXWTF_SERVICES_ROOT:-$PREFIX_ROOT/services}"
 CVCPKG="${CVCPKG:-$HOME/.local/bin/cvcpkg}"
 PG_VERSION="${PG_VERSION:-18.4}"
 VALKEY_VERSION="${VALKEY_VERSION:-9.1.2}"
@@ -68,6 +71,10 @@ for d in postgres valkey run data data/uploads data/geoip logs; do
     sudo install -d -o "$SERVICE_USER" -m 0750 "$STATE_DIR/$d"
 done
 sudo chmod 0700 "$STATE_DIR/postgres"
+# Dumps: the daily ones are written by the service user, deploy.sh's pre-deploy
+# ones by the deploy account, so the directory is shared through the deploy
+# account's group (setgid). Each dump file itself is mode 0600.
+sudo install -d -o "$SERVICE_USER" -g "$(id -gn)" -m 2770 "$STATE_DIR/backups"
 if [[ -z "$(sudo ls -A "$STATE_DIR/postgres")" ]]; then
     log "initializing the cluster in $STATE_DIR/postgres (superuser $PG_USER)"
     # The file goes to the service user for initdb, and /tmp's sticky bit then
@@ -87,13 +94,14 @@ fi
 render() {  # template -> unit
     sed -e "s#@PG_PREFIX@#$PG_PREFIX#g" -e "s#@VALKEY_PREFIX@#$VALKEY_PREFIX#g" \
         -e "s#@STATE_DIR@#$STATE_DIR#g" -e "s#@USER@#$SERVICE_USER#g" \
+        -e "s#@PREFIX_ROOT@#$PREFIX_ROOT#g" \
         -e "s#@PG_PORT@#$PG_PORT#g" -e "s#@VALKEY_PORT@#$VALKEY_PORT#g" "$1" > "$2"
     ! grep -q '@[A-Z_]*@' "$2" || die "$2 still has placeholders"
 }
 tmp="$(mktemp -d)"
-for unit in txwtf-postgres txwtf-valkey; do
-    render "$HERE/$unit.service.in" "$tmp/$unit.service"
-    sudo install -m 0644 "$tmp/$unit.service" "$UNIT_DIR/$unit.service"
+for unit in txwtf-postgres.service txwtf-valkey.service txwtf-backup.service txwtf-backup.timer; do
+    render "$HERE/$unit.in" "$tmp/$unit"
+    sudo install -m 0644 "$tmp/$unit" "$UNIT_DIR/$unit"
 done
 rm -rf "$tmp"
 sudo systemctl daemon-reload
@@ -112,3 +120,9 @@ if ! "$PG_PREFIX/bin/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d postgres 
 fi
 "$VALKEY_PREFIX/bin/valkey-cli" -p "$VALKEY_PORT" ping | grep -q PONG || die "Valkey does not answer"
 log "PostgreSQL $PG_VERSION on 127.0.0.1:$PG_PORT and Valkey $VALKEY_VERSION on 127.0.0.1:$VALKEY_PORT are up"
+
+# --- 4. Daily dump ---
+# txwtf-backup.service runs the `current` release's backup.sh, so its runs fail
+# (and say so in the journal) until the first deploy.sh.
+sudo systemctl enable --now txwtf-backup.timer
+log "daily dumps: txwtf-backup.timer -> $STATE_DIR/backups"

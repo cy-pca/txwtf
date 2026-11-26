@@ -196,15 +196,18 @@ There are two deployment paths:
   host. [`deploy/systemd/README.md`](../deploy/systemd/README.md) covers the host
   layout, prerequisites, sudoers rules and the migration from Compose.
   [`systemd-rehearsal.yml`](../.github/workflows/systemd-rehearsal.yml) tests the
-  whole path on a clean Ubuntu 24.04 runner on every PR that touches it. The
-  production cutover hasn't been scheduled yet. It needs a data migration, since
-  production runs PostgreSQL 16 and cvcpkg packages 18.4.
+  whole path on a clean Ubuntu 24.04 runner on every PR that touches it. Once a
+  host runs it, one command deploys a published release there
+  ([deploy/systemd/README.md](../deploy/systemd/README.md), "Deploying a
+  release remotely"). The production cutover
+  hasn't been scheduled yet. It needs a data migration, since production runs
+  PostgreSQL 16 and cvcpkg packages 18.4.
 
 The Docker deploy path (`Dockerfile.production`, the production compose files,
 `scripts/auto-deploy.sh`, `run-production.sh`, `deploy-production.sh`,
-`rollback-prod.sh`, and the `deploy-prod` and ncviz workflows) is removed at the
-cutover. That leaves cvcpkg as the only way txwtf is built and deployed. Docker
-stays for the test stacks.
+`rollback-prod.sh`, and the `deploy-prod`, `deploy-prod-ncviz` and
+`promote-ncviz` workflows) is removed after the cutover. That leaves cvcpkg as
+the only way txwtf is built and deployed. Docker stays for the test stacks.
 
 ## Moving the cvcpkg pin
 
