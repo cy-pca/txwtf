@@ -495,9 +495,9 @@ class EmojiImageCopies:
             task.exception()
 
     async def _load(self, emoji_id: int) -> Optional[EmojiImage]:
-        from txwtf.core.db import get_session
+        from txwtf.core.db import get_session, SYSTEM_USER_ID
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             emoji = await session.get(Emoji, emoji_id)
             if emoji is None or emoji.deleted or not emoji.enabled:
                 return None

@@ -474,10 +474,15 @@ class TestEmojiImageCopyAPI(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await waiter
             self.remote.gate.set()
+            # Wait for the copy's own task, not by reading the row meanwhile:
+            # create_app()'s in-memory SQLite gives every session one shared
+            # connection, so a poll that closes its session between the
+            # copy's UPDATE and its commit rolls the UPDATE back.
             for _ in range(500):
-                if (await self._emoji("t_hangup")).image_storage_key:
+                if emoji_id not in copies._running:
                     break
                 await asyncio.sleep(0.01)
+            self.assertNotIn(emoji_id, copies._running)
 
             emoji = await self._emoji("t_hangup")
             self.assertTrue(emoji.image_storage_key)

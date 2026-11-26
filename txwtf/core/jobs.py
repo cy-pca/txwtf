@@ -1388,7 +1388,7 @@ class EmojiImageCopyJobManager(BaseJobManager):
             )
             return {"skipped": "storage backend not initialized"}
 
-        async with get_session(self._engine) as session:
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             report = await copy_remote_emoji_images(session, limit=self._batch_limit)
 
         for entry in report["failed"]:

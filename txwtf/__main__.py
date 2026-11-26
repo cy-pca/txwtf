@@ -1156,7 +1156,7 @@ def copy_emoji_images(obj, db_url, db_file, dry_run, emoji_ids, limit):
     txwtf copy-emoji-images --emoji-id 2288
     """
     from txwtf.core import emoji_images
-    from txwtf.core.db import get_engine, get_session
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
     from txwtf.core.storage import (
         backend_storage_config,
         init_storage_backend,
@@ -1170,7 +1170,7 @@ def copy_emoji_images(obj, db_url, db_file, dry_run, emoji_ids, limit):
         engine = get_engine(db_url)
         await init_storage_backend(backend_storage_config())
         try:
-            async with get_session(engine) as session:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 report = await emoji_images.copy_remote_emoji_images(
                     session,
                     dry_run=dry_run,
