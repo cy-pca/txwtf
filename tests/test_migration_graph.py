@@ -72,3 +72,24 @@ class TestMigrationGraph(unittest.TestCase):
         (head,) = script.get_heads()
         ancestors = {r.revision for r in script.iterate_revisions(head, "base")}
         self.assertEqual(ancestors, set(_declared_revisions()))
+
+    def test_the_old_repositorys_prod_stamp_upgrades_through_every_change(self):
+        # tx.wtf's database ran atx-crypto-club/txwtf's emoji m6n7o8 (on
+        # k4l5m6) and never l5m6n7, so alembic_version there reads m6n7o8.
+        # That id must keep its old meaning here, and `upgrade head` from it
+        # must run every migration the old prod branch didn't have.
+        script = _script_directory()
+        stamp = script.get_revision("m6n7o8")
+        self.assertTrue(stamp.path.endswith("m6n7o8_emoji_local_image_copy.py"))
+        self.assertEqual(stamp.down_revision, "k4l5m6")
+        (head,) = script.get_heads()
+
+        def ancestors(rev):
+            return {r.revision for r in script.iterate_revisions(rev, "base")}
+
+        applied = ancestors("m6n7o8")
+        to_run = ancestors(head) - applied  # what `upgrade head` runs
+        self.assertTrue(
+            {"l5m6n7", "n7o8p9", "c1a0e7", "c1a0e8", "c1a0e9"} <= to_run, to_run
+        )
+        self.assertNotIn("l5m6n7", applied)
