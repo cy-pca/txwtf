@@ -1,0 +1,50 @@
+name: cvcpkg test environment
+description: >-
+  Install the test lanes' Python environment from cvcpkg.org into
+  $CI_SCRATCH/prefix (.github/cvcpkg-test-requirements.yaml, plus `components`),
+  check it against poetry.lock, and export TEST_PYTHON (the prefix's
+  python3.12) with the checkout and clients/python on PYTHONPATH. No pip, no
+  Poetry, no PyPI. Run after ramdisk-scratch and cvcpkg-cli; reads TEST_EXTRAS
+  and CVCPKG_TEST_SKIP from the workflow's env.
+
+inputs:
+  components:
+    description: Extra cvcpkg components for this lane, space-separated.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        EXTRA_COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        prefix="$CI_SCRATCH/prefix"
+        rm -rf "$prefix"
+        # retry.sh reruns an install that a stalled download failed; a rerun
+        # keeps what the first attempt installed.
+        .github/scripts/retry.sh cvcpkg install \
+          --from .github/cvcpkg-test-requirements.yaml --prefix "$prefix"
+        if [ -n "$EXTRA_COMPONENTS" ]; then
+          # shellcheck disable=SC2086
+          .github/scripts/retry.sh cvcpkg install --prefix "$prefix" $EXTRA_COMPONENTS
+        fi
+        py="$prefix/bin/python3.12"
+        export PYTHONNOUSERSITE=1
+        # The list still matches poetry.lock, and the prefix holds every
+        # package at the lock's version: a package cvcpkg ships at another
+        # version fails here rather than being tested against.
+        pins=(--extras "${TEST_EXTRAS// /,}" --with dev --skip "$CVCPKG_TEST_SKIP")
+        "$py" scripts/cvcpkg_pins.py "${pins[@]}" \
+          --recipe .github/cvcpkg-test-requirements.yaml recipe-check
+        "$py" scripts/cvcpkg_pins.py "${pins[@]}" installed-check
+        {
+          echo "TEST_PYTHON=$py"
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/clients/python"
+          # Only the prefix's packages: not the runner account's user site.
+          echo "PYTHONNOUSERSITE=1"
+        } >> "$GITHUB_ENV"
+        echo "$prefix/bin" >> "$GITHUB_PATH"
+        "$py" --version

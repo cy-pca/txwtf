@@ -1,0 +1,33 @@
+name: cvcpkg CLI
+description: >-
+  Put cvcpkg's release binary on PATH: CVCPKG_CLI_VERSION from the cy-pca/cvcpkg
+  GitHub release, checked against CVCPKG_CLI_SHA256 (both set in the
+  workflow's env). The release binary is self-contained, so nothing comes from
+  PyPI. The binary and cvcpkg's download cache (CVCPKG_CACHE) live beside the
+  per-job scratch directories rather than in one: both are immutable and
+  checked by sha256, so the jobs on one runner host share them instead of
+  downloading every archive again (cvcpkg.org stalls under bursts of
+  downloads). Run after ramdisk-scratch.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        : "${CVCPKG_CLI_VERSION:?}" "${CVCPKG_CLI_SHA256:?}" "${CI_SCRATCH:?run ramdisk-scratch first}"
+        base="$(dirname "$CI_SCRATCH")"
+        dir="$base/cvcpkg-cli/$CVCPKG_CLI_VERSION"
+        if ! echo "$CVCPKG_CLI_SHA256  $dir/cvcpkg" | sha256sum -c --status 2>/dev/null; then
+          mkdir -p "$dir"
+          part="$dir/cvcpkg.$GITHUB_RUN_ID.$GITHUB_JOB.part"
+          .github/scripts/retry.sh curl -fsSL -o "$part" \
+            "https://github.com/cy-pca/cvcpkg/releases/download/cvcpkg-v$CVCPKG_CLI_VERSION/cvcpkg-linux-x86_64"
+          echo "$CVCPKG_CLI_SHA256  $part" | sha256sum -c --quiet \
+            || { rm -f "$part"; echo "::error::cvcpkg $CVCPKG_CLI_VERSION does not match CVCPKG_CLI_SHA256"; exit 1; }
+          chmod 0755 "$part"
+          mv -f "$part" "$dir/cvcpkg"
+        fi
+        echo "$dir" >> "$GITHUB_PATH"
+        echo "CVCPKG_CACHE=$base/cvcpkg-cache" >> "$GITHUB_ENV"
+        "$dir/cvcpkg" --version

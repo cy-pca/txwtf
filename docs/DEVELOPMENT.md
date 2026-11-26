@@ -104,7 +104,7 @@ to merge.
 
 | Workflow | When it runs | What it checks |
 |---|---|---|
-| `ci.yaml` | PRs to `master` and pushes to `master` | **Lint** (black, plus the jest frontend unit tests), **Unit Tests** and the Playwright frontend tests. The PostgreSQL, SQLite, MySQL and SeaweedFS integration lanes run on pushes to `master`, and on a PR labelled `run-integration` (add the label, then push). They run 4-wide, each worker on its own database. |
+| `ci.yaml` | PRs to `master` and pushes to `master` | **Lint** (black, plus the jest frontend unit tests), **Unit Tests** and the Playwright frontend tests. The PostgreSQL, SQLite, MySQL and SeaweedFS integration lanes run on pushes to `master`, and on a PR labelled `run-integration` (add the label, then push). They run 4-wide, each worker on its own database. Lint, Unit Tests and the SQLite and MySQL lanes install their Python packages from cvcpkg.org, not PyPI (`.github/cvcpkg-test-requirements.yaml`, see [CVCPKG.md](CVCPKG.md)). |
 | `llm-gate.yml` | PRs, pushes to `master` and the merge queue | **Required.** Fails when a commit carries AI-assistant attribution: a co-author trailer naming an AI, a "generated with" footer, a session link or a bot author. Keep commits free of these. |
 | `cvcpkg-validate.yml` | PRs that touch `recipes/`, `pyproject.toml`, `poetry.lock`, `clients/python/pyproject.toml`, `alembic.ini`, `scripts/cvcpkg_pins.py` or the cvcpkg workflows | The recipes and the cvcpkg version pins. See [CVCPKG.md](CVCPKG.md). |
 | `systemd-rehearsal.yml` | PRs that touch `deploy/systemd/` or the server recipe | Runs the systemd deployment end to end on a clean Ubuntu runner, including the pre-deploy and daily database dumps |

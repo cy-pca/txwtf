@@ -19,6 +19,9 @@ usage:
   python scripts/cvcpkg_pins.py --recipes-dir DIR [--recipes-dir DIR ...] write
   python scripts/cvcpkg_pins.py --extras E1,E2 --recipe recipes/X/recipe.yaml recipe-check
   python scripts/cvcpkg_pins.py --extras E1,E2 --recipe recipes/X/recipe.yaml recipe-write
+  python scripts/cvcpkg_pins.py --extras E1,E2 --with dev --skip P1,P2 \
+      --recipe .github/cvcpkg-test-requirements.yaml recipe-check
+  python3.12 scripts/cvcpkg_pins.py --extras E1,E2 --with dev --skip P1,P2 installed-check
 
 ``--recipes-dir`` takes cvcpkg recipe trees in overlay order, later wins (the
 same rule as ``cvcpkg --recipes-dir``): a cy-pca/cvcpkg checkout's
@@ -37,6 +40,18 @@ closure for ``--extras`` (``python312`` plus ``<name>-cp312`` for every
 package, this project's own path/git packages included); ``recipe-write``
 rewrites the list between the ``# >>> poetry.lock`` and ``# <<< poetry.lock``
 marker comments.
+
+``--with`` adds Poetry groups to the closure (``--with dev`` for the test
+lanes), and ``--skip`` leaves named packages out (dev tools the lanes never
+run); a kept package that depends on a skipped one is an error. ``--recipe``
+may also name a cvc-requirements.yaml (``cvcpkg install --from``): its
+``components`` list is checked and written like ``depends.runtime``, without
+this project's own packages, which the lanes import from the checkout.
+
+``installed-check`` compares the closure with what the running interpreter
+has installed (``importlib.metadata``) and exits 1 when a package is missing
+or at another version than the lock's: run it with the cvcpkg prefix's
+python3.12 after ``cvcpkg install``.
 
 Versions are compared under PEP 440 and taken from the recipe's pinned
 sdist/wheel filename when there is one: cvcpkg displays python-dateutil
@@ -122,31 +137,41 @@ def recipe_versions(dirs):
     return found
 
 
-def runtime_closure(lock_path, extras):
-    """{name: (version, marker or None, own)} for the main group plus extras.
+def runtime_closure(lock_path, extras, groups=("main",), skip=()):
+    """{name: (version, marker or None, own)} for ``groups`` plus extras.
 
     Evaluated for CPython 3.12 on linux-x86_64 and win-amd64; ``marker`` is
     set for a package only one of them installs, ``own`` for path/git
-    packages (this project's, not cvcpkg recipes).
+    packages (this project's, not cvcpkg recipes). ``skip`` names packages
+    to leave out.
     """
     lock = tomllib.loads(Path(lock_path).read_text())
     if extras == ["all"]:
         extras = sorted(lock.get("extras", {}))
-    hits, own = {}, set()
+    skip = {norm(n) for n in skip}
+    hits, own, needs = {}, set(), {}
     for pkg in lock["package"]:
-        if "main" not in pkg.get("groups", ["main"]):
-            continue
-        marker = pkg.get("markers")
-        if isinstance(marker, dict):
-            marker = marker.get("main")
-        for plat, env in ENVS.items():
-            if marker is None or any(
-                Marker(marker).evaluate({**PY, **env, "extra": e})
-                for e in extras + [""]
-            ):
-                hits.setdefault(norm(pkg["name"]), {})[plat] = pkg["version"]
+        name = norm(pkg["name"])
+        markers = pkg.get("markers")
+        for group in set(pkg.get("groups", ["main"])) & set(groups):
+            marker = markers.get(group) if isinstance(markers, dict) else markers
+            if marker == "<empty>":  # Poetry's "never"
+                continue
+            for plat, env in ENVS.items():
+                if marker is None or any(
+                    Marker(marker).evaluate({**PY, **env, "extra": e})
+                    for e in extras + [""]
+                ):
+                    hits.setdefault(name, {})[plat] = pkg["version"]
+        if name in hits:
+            needs[name] = {norm(d) for d in pkg.get("dependencies", {})}
         if (pkg.get("source") or {}).get("type") in ("directory", "git", "file", "url"):
-            own.add(norm(pkg["name"]))
+            own.add(name)
+    for name in sorted(set(hits) - skip):
+        dropped = sorted(needs.get(name, set()) & skip & set(hits))
+        if dropped:
+            sys.exit(f"{name} depends on {', '.join(dropped)}, which --skip leaves out")
+    hits = {n: p for n, p in hits.items() if n not in skip}
     closure = {}
     for name, plats in sorted(hits.items()):
         if len(set(plats.values())) > 1:
@@ -210,26 +235,35 @@ def write(pyproject, closure, cvc):
     return 1 if missing else 0
 
 
-def recipe_deps(closure):
+def recipe_deps(closure, own=True):
     """depends.runtime names for the linux (POSIX) bundle."""
     names = [
         f"{n}-{ABI}"
-        for n, (_, marker, _) in closure.items()
-        if marker != "sys_platform == 'win32'"
+        for n, (_, marker, is_own) in closure.items()
+        if marker != "sys_platform == 'win32'" and (own or not is_own)
     ]
     return [INTERPRETER] + sorted(names)
 
 
+def deps_list(raw):
+    """(entries, own): a recipe's depends.runtime, or a requirements file's
+    components, which leave out this project's own packages."""
+    if "components" in raw:
+        return raw["components"], False
+    return raw["depends"]["runtime"], True
+
+
 def recipe_check(path, closure):
     raw = yaml.safe_load(Path(path).read_text())
-    have = [d["name"] if isinstance(d, dict) else d for d in raw["depends"]["runtime"]]
-    want = recipe_deps(closure)
+    entries, own = deps_list(raw)
+    have = [d["name"] if isinstance(d, dict) else d for d in entries]
+    want = recipe_deps(closure, own)
     extra = sorted(set(have) - set(want))
     missing = sorted(set(want) - set(have))
     for n in missing:
-        print(f"MISSING   {n}: in the lock closure, not in {path} depends.runtime")
+        print(f"MISSING   {n}: in the lock closure, not in {path}")
     for n in extra:
-        print(f"EXTRA     {n}: in {path} depends.runtime, not in the lock closure")
+        print(f"EXTRA     {n}: in {path}, not in the lock closure")
     print(
         f"{path}: {len(want)} runtime dependencies expected, {len(missing) + len(extra)} off"
     )
@@ -238,21 +272,44 @@ def recipe_check(path, closure):
 
 def recipe_write(path, closure):
     text = Path(path).read_text()
+    _, own = deps_list(yaml.safe_load(text))
     m = re.search(
         rf"^( *){re.escape(BEGIN)}[^\n]*\n.*?^ *{re.escape(END)}[^\n]*\n",
         text,
         re.M | re.S,
     )
     if not m:
-        sys.exit(f"{path}: no '{BEGIN}' ... '{END}' block in depends.runtime")
+        sys.exit(f"{path}: no '{BEGIN}' ... '{END}' block")
     ind = m.group(1)
     head, tail = m.group(0).splitlines(True)[0], m.group(0).splitlines(True)[-1]
     body = "".join(
-        f"{ind}- name: {n}\n" for n in recipe_deps(closure) if n != INTERPRETER
+        f"{ind}- name: {n}\n" for n in recipe_deps(closure, own) if n != INTERPRETER
     )
     Path(path).write_text(text[: m.start()] + head + body + tail + text[m.end() :])
     print(f"wrote {body.count('- name:')} runtime dependencies to {path}")
     return 0
+
+
+def installed_check(closure):
+    """The running interpreter has every closure package at the lock's version."""
+    from importlib.metadata import distributions
+
+    have = {norm(d.metadata["Name"]): d.version for d in distributions()}
+    pkgs = {
+        n: v
+        for n, (v, marker, own) in closure.items()
+        if not own and marker != "sys_platform == 'win32'"
+    }
+    bad = 0
+    for name, version in pkgs.items():
+        if name not in have:
+            print(f"MISSING   {name} {version}: not installed")
+            bad += 1
+        elif not same_version(version, have[name]):
+            print(f"MISMATCH  {name}: lock {version}, installed {have[name]}")
+            bad += 1
+    print(f"{len(pkgs)} packages: {len(pkgs) - bad} installed at the lock's version, {bad} not")
+    return 1 if bad else 0
 
 
 def main():
@@ -261,13 +318,25 @@ def main():
     ap.add_argument("--lock", default="poetry.lock")
     ap.add_argument("--pyproject", default="pyproject.toml")
     ap.add_argument("--extras", default="all", help="'all', 'none' or a comma list")
-    ap.add_argument("--recipe", help="recipe.yaml for recipe-check / recipe-write")
     ap.add_argument(
-        "command", choices=["check", "write", "recipe-check", "recipe-write"]
+        "--recipe",
+        help="recipe.yaml or cvc-requirements.yaml for recipe-check / recipe-write",
+    )
+    ap.add_argument(
+        "--with", dest="groups", default="", help="Poetry groups beyond main, comma list"
+    )
+    ap.add_argument("--skip", default="", help="packages to leave out, comma list")
+    ap.add_argument(
+        "command",
+        choices=["check", "write", "recipe-check", "recipe-write", "installed-check"],
     )
     args = ap.parse_args()
     extras = [] if args.extras == "none" else args.extras.split(",")
-    closure = runtime_closure(args.lock, extras)
+    groups = ["main"] + [g for g in args.groups.split(",") if g]
+    skip = [s for s in args.skip.split(",") if s]
+    closure = runtime_closure(args.lock, extras, groups, skip)
+    if args.command == "installed-check":
+        return installed_check(closure)
     if args.command.startswith("recipe-"):
         if not args.recipe:
             ap.error(f"{args.command} needs --recipe")
