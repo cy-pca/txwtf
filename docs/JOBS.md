@@ -150,6 +150,29 @@ await status_manager.start()
 - `user-away-timeout`: Minutes of inactivity before AWAY (default: 60)
 - `activity-excluded-endpoints`: API paths excluded from activity tracking
 
+### EmojiImageCopyJobManager
+
+Copies custom emoji images that are still only on another server into this
+instance's storage, so `GET /social/emojis/{id}/image` serves them itself (see
+[Custom Emoji Shortcodes](POSTS_AND_FEED.md#custom-emoji-shortcodes)).
+
+**Location:** `txwtf/core/jobs.py`
+
+**What it does:**
+- Runs 30 seconds after every start, so each deploy copies whatever an older
+  release left off-site (such as a Slack import from before tx.wtf kept copies)
+  on every instance, with nobody running `txwtf copy-emoji-images` by hand
+- Then runs hourly, for emojis made from a link since
+- Copied emojis are never selected again, so a run with nothing to do is one
+  query. An emoji that failed is retried on the next run, and each failure is
+  logged with its reason and source URL
+- Runs only on the cluster leader. It starts after the storage backend, and
+  skips a run if storage isn't initialized
+
+**Configuration:** the app's lifespan creates it (as `app._emoji_copy_job`, not a
+module global) when background jobs are enabled.
+`TXWTF_EMOJI_COPY_JOB_INTERVAL` sets the interval in seconds (default 3600).
+
 ## Event Logging
 
 Jobs emit events for observability:

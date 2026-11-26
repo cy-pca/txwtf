@@ -21691,7 +21691,9 @@ async function loadEmojiDetail(emojiId) {
         if (emoji.can_edit) {
             editForm.classList.remove('is-hidden');
             document.getElementById('emoji-detail-edit-description').value = emoji.description || '';
-            document.getElementById('emoji-detail-edit-url').value = emoji.url || '';
+            // Once copied, url is this instance's own /social/emojis/{id}/image;
+            // show where the image came from. Saving either back changes nothing.
+            document.getElementById('emoji-detail-edit-url').value = emoji.source_url || emoji.url || '';
         } else {
             editForm.classList.add('is-hidden');
         }

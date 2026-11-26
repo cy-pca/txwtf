@@ -6,8 +6,10 @@ refuse private files without a signed URL, so both key columns need an index.
 Guarded like the other additions: fresh deployments get their schema from
 SQLModel metadata (``txwtf init-db``), so the indexes may already exist.
 
-Revision ID: n7o8p9
-Revises: m6n7o8
+This was ``n7o8p9`` until the emoji port (see c1a0e7).
+
+Revision ID: c1a0e8
+Revises: c1a0e7
 Create Date: 2026-11-16
 """
 
@@ -17,8 +19,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "n7o8p9"
-down_revision: Union[str, None] = "m6n7o8"
+revision: str = "c1a0e8"
+down_revision: Union[str, None] = "c1a0e7"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

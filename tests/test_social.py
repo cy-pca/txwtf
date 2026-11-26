@@ -11,9 +11,11 @@ Tests cover:
 - Client SDK social methods
 """
 
+import base64
 from contextlib import asynccontextmanager
 from decimal import Decimal
 import unittest
+from unittest.mock import patch
 
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
@@ -22,11 +24,31 @@ from fastapi import FastAPI
 
 from txwtf.api import create_app
 from txwtf.core.db import get_session
-from txwtf.core import gen_user, register_user
+from txwtf.core import emoji_images, gen_user, register_user
 from txwtf.core.model import PostVisibility
 from txwtf.core.scrip import mint_scrip
 from txwtf.client import TxwtfClient
 from tests.utils import reset_test_database
+
+# Custom emoji images are downloaded into the instance's storage; tests serve
+# them from a table instead of the network (see tests/test_emoji_image_copy.py).
+_PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+
+class _FakeEmojiRemote:
+    """Stands in for ``emoji_images.safe_get``: URL -> image bytes."""
+
+    def __init__(self, images):
+        self.images = images
+
+    async def __call__(self, url, **kwargs):
+        if url not in self.images:
+            return httpx.Response(404, request=httpx.Request("GET", url))
+        return httpx.Response(
+            200, content=self.images[url], request=httpx.Request("GET", url)
+        )
 
 
 @asynccontextmanager
@@ -4298,8 +4320,12 @@ class TestSocialPublicEndpoints(unittest.IsolatedAsyncioTestCase):
                 response = await ac.delete(f"/social/emojis/{emoji_id}")
                 self.assertEqual(response.status_code, 200)
 
-    async def test_emoji_image_endpoint_redirects(self):
-        """The image endpoint 302-redirects image emojis to their URL."""
+    async def test_emoji_image_endpoint_serves_its_own_copy(self):
+        """The image endpoint serves this instance's copy, never a redirect.
+
+        Detailed coverage is in tests/test_emoji_image_copy.py.
+        """
+        remote = _FakeEmojiRemote({"https://cdn.example.com/i.png": _PNG_1X1})
         async with LifespanManager(self._app, startup_timeout=30) as manager:
             user, token, _ = await self._register_and_login(manager)
 
@@ -4316,14 +4342,15 @@ class TestSocialPublicEndpoints(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 emoji_id = response.json()["id"]
 
-                response = await ac.get(
-                    f"/social/emojis/{emoji_id}/image",
-                    follow_redirects=False,
-                )
-                self.assertEqual(response.status_code, 302)
-                self.assertEqual(
-                    response.headers["location"], "https://cdn.example.com/i.png"
-                )
+                with patch.object(emoji_images, "safe_get", remote):
+                    response = await ac.get(
+                        f"/social/emojis/{emoji_id}/image",
+                        follow_redirects=False,
+                    )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertNotIn("location", response.headers)
+                self.assertEqual(response.headers["content-type"], "image/png")
+                self.assertEqual(response.content, _PNG_1X1)
 
                 # Unknown emoji id -> 404
                 response = await ac.get(
@@ -4333,6 +4360,13 @@ class TestSocialPublicEndpoints(unittest.IsolatedAsyncioTestCase):
 
     async def test_import_slack_emojis(self):
         """Slack export import creates custom emojis and resolves aliases."""
+        remote = _FakeEmojiRemote(
+            {"https://emoji.slack-edge.com/x/slackmoji.png": _PNG_1X1}
+        )
+        with patch.object(emoji_images, "safe_get", remote):
+            await self._import_slack_emojis()
+
+    async def _import_slack_emojis(self):
         async with LifespanManager(self._app, startup_timeout=30) as manager:
             user, token, _ = await self._register_and_login(manager)
 

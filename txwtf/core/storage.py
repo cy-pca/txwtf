@@ -285,6 +285,35 @@ class StorageConfig:
         )
 
 
+def backend_storage_config(setting=None) -> StorageConfig:
+    """The storage configuration ``txwtf backend`` runs with.
+
+    ``setting(name, default=...)`` looks a setting up; it defaults to
+    python-decouple's ``config`` (the environment, then a ``.env`` file), which
+    is what the API reads. The API's startup and the CLI commands that write
+    into the same storage (``txwtf copy-emoji-images``) both build their
+    configuration here, so a command run beside the server stores files where
+    the server serves them from.
+    """
+    if setting is None:
+        from decouple import config as setting
+
+    backend_type = setting("TXWTF_STORAGE_BACKEND", default="filesystem")
+    if backend_type != "filesystem":
+        # S3/SFTP: read the full backend config (endpoint, bucket,
+        # credentials, region, ...) from the environment so a cluster of
+        # nodes can share node-agnostic object storage.
+        return StorageConfig.from_env()
+    return StorageConfig(
+        backend_type=StorageBackendType(backend_type),
+        fs_base_path=setting("TXWTF_STORAGE_PATH", default="/tmp/txwtf-uploads"),
+        fs_url_prefix=setting("TXWTF_STORAGE_URL", default="/uploads"),
+        max_file_size=int(
+            setting("TXWTF_STORAGE_MAX_SIZE", default=str(50 * 1024 * 1024))
+        ),  # 50MB default
+    )
+
+
 # =============================================================================
 # Stored File Result
 # =============================================================================
