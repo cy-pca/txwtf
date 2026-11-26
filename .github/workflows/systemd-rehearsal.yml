@@ -4,8 +4,11 @@ name: systemd rehearsal
 # PostgreSQL and Valkey from cvcpkg.org and starts their units, then deploy.sh
 # installs a published txwtf-cp312 release, runs its migrations, starts
 # txwtf-backend and waits for /health -- twice, so the second deploy switches
-# releases. Apart from the scripts under test, everything comes from cvcpkg
-# packages: no pip install of txwtf, no Docker, no source checkout on the "host".
+# releases (and dumps the now versioned database first). Then backup.sh runs the
+# way txwtf-backup.service runs it, and a third deploy uses the release's own
+# deploy files, as a host does. Apart from the scripts under test, everything
+# comes from cvcpkg packages: no pip install of txwtf, no Docker, no source
+# checkout on the "host".
 #
 # Needs no secrets: txwtf-cp312 is installed from the public `cy-pca` org.
 on:
@@ -17,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "txwtf-cp312 version to deploy"
+        description: "txwtf-cp312 version to deploy (0.5.0 or later: it ships share/txwtf/deploy)"
         default: "0.5.0"
         type: string
 
@@ -92,10 +95,56 @@ jobs:
           readlink /opt/txwtf/current
           curl -sf "http://127.0.0.1:8086/health"; echo
 
+      - name: The second deploy dumped the database first
+        run: |
+          set -euo pipefail
+          # Under pipefail, nothing here may stop reading a pipe early
+          # (grep -q, head): the writer then fails with EPIPE and so does the step.
+          ls -l "$TXWTF_STATE_DIR/backups"
+          dump="$(ls -1t "$TXWTF_STATE_DIR"/backups/txwtf-pre-deploy-*.dump | sed -n 1p)"
+          /opt/txwtf/services/postgresql-18.4/bin/pg_restore --list "$dump" > "$RUNNER_TEMP/dump.list"
+          grep -q 'TABLE DATA public user ' "$RUNNER_TEMP/dump.list"
+          echo "pre-deploy dump: $dump ($(wc -l < "$RUNNER_TEMP/dump.list") TOC entries)"
+
+      - name: backup.sh as txwtf-backup.service runs it (service user, EnvironmentFile)
+        run: |
+          set -euo pipefail
+          systemctl is-enabled txwtf-backup.timer
+          systemctl list-timers --all --no-pager txwtf-backup.timer
+          # The installed unit runs the live release's backup.sh, which a
+          # release older than this change does not have; run this checkout's
+          # with the unit's settings instead.
+          sudo install -m 0755 deploy/systemd/backup.sh /usr/local/bin/txwtf-backup-under-test
+          sudo systemd-run --wait --pipe --collect --unit=txwtf-backup-rehearsal \
+            -p User=txwtf -p UMask=0077 -p EnvironmentFile="$TXWTF_STATE_DIR/txwtf.env" \
+            -p Environment=TXWTF_STATE_DIR="$TXWTF_STATE_DIR" \
+            -p Environment=TXWTF_PG_BIN=/opt/txwtf/services/postgresql-18.4/bin \
+            /bin/bash /usr/local/bin/txwtf-backup-under-test daily
+          sudo ls -l "$TXWTF_STATE_DIR/backups"
+          daily="$(sudo ls -1t "$TXWTF_STATE_DIR/backups" | grep '^txwtf-daily-.*\.dump$' | sed -n 1p)"
+          [ -n "$daily" ] || { echo "::error::no txwtf-daily-*.dump"; exit 1; }
+          [ "$(sudo stat -c '%U %a' "$TXWTF_STATE_DIR/backups/$daily")" = "txwtf 600" ]
+          # Retention: three runs with KEEP=2 leave two.
+          for _ in 1 2 3; do TXWTF_BACKUP_KEEP=2 bash deploy/systemd/backup.sh rehearsal; sleep 1; done
+          [ "$(ls -1 "$TXWTF_STATE_DIR"/backups/txwtf-rehearsal-*.dump | wc -l)" = 2 ]
+          if ls "$TXWTF_STATE_DIR"/backups/*.part 2>/dev/null; then echo "::error::left a .part file"; exit 1; fi
+
+      - name: deploy.sh ${{ env.VERSION }} with the release's own deploy files (as a host runs it)
+        run: |
+          set -euo pipefail
+          # No TXWTF_DEPLOY_TEMPLATES: the unit comes from the release; a
+          # release whose deploy.sh predates the handover keeps running this
+          # one, which takes backup.sh from beside itself.
+          bash deploy/systemd/deploy.sh "$VERSION" rehearsal-3
+          readlink /opt/txwtf/current
+          curl -sf "http://127.0.0.1:8086/health"; echo
+          [ "$(ls -1 "$TXWTF_STATE_DIR"/backups/txwtf-pre-deploy-*.dump | wc -l)" = 2 ]
+
       - name: Units, journals and the deploy log
         if: always()
         run: |
           systemctl --no-pager status txwtf-postgres txwtf-valkey txwtf-backend || true
           sudo journalctl --no-pager -n 60 -u txwtf-backend || true
           sudo journalctl --no-pager -n 30 -u txwtf-postgres || true
+          sudo journalctl --no-pager -n 30 -u txwtf-backup -u txwtf-backup-rehearsal || true
           tail -n 60 "$HOME/logs/txwtf-deploy.log" || true
