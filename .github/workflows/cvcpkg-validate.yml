@@ -74,8 +74,9 @@ jobs:
           V="${CI_SCRATCH}/cvcpkg-venv"
           rm -rf "${V}"
           python3 -m venv "${V}"
-          "${V}/bin/pip" install --quiet --upgrade pip
-          "${V}/bin/pip" install --quiet \
+          # retry.sh reruns an install that a cut-short download failed.
+          .github/scripts/retry.sh "${V}/bin/pip" install --quiet --upgrade pip
+          .github/scripts/retry.sh "${V}/bin/pip" install --quiet \
             "cvcpkg[validate] @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" \
             packaging pyyaml tomli
           echo "${V}/bin" >> "${GITHUB_PATH}"

@@ -95,8 +95,9 @@ jobs:
           rm -rf "${V}" "${CI_SCRATCH}/prefix" dist
           mkdir -p "${XDG_CACHE_HOME}"
           python3 -m venv "${V}"
-          "${V}/bin/pip" install --quiet --upgrade pip
-          "${V}/bin/pip" install --quiet "cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}"
+          # retry.sh reruns an install that a cut-short download failed.
+          .github/scripts/retry.sh "${V}/bin/pip" install --quiet --upgrade pip
+          .github/scripts/retry.sh "${V}/bin/pip" install --quiet "cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}"
           echo "${V}/bin" >> "${GITHUB_PATH}"
           "${V}/bin/cvcpkg" --version
 

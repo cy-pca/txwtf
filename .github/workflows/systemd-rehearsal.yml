@@ -48,7 +48,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/cvcpkg-cli"
-          "$RUNNER_TEMP/cvcpkg-cli/bin/pip" install --quiet \
+          # retry.sh reruns an install that a cut-short download failed.
+          .github/scripts/retry.sh "$RUNNER_TEMP/cvcpkg-cli/bin/pip" install --quiet \
             "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}"
           mkdir -p "$HOME/.local/bin"
           ln -sf "$RUNNER_TEMP/cvcpkg-cli/bin/cvcpkg" "$HOME/.local/bin/cvcpkg"
