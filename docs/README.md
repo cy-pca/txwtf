@@ -68,6 +68,7 @@ says "retired from the roadmap" describes shipped work.
 | [Modularization](roadmap/MODULARIZATION_ROADMAP.md) | Splitting the `txwtf` package into layered distributions |
 | [Analytics & Permissions](roadmap/ANALYTICS_AND_PERMISSIONS_ROADMAP.md) | Analytics and permission-family roadmap |
 | [Traffic Analytics](roadmap/TRAFFIC_ANALYTICS.md) | Operator traffic analytics: live connections, requests, bytes, refusals, countries, downsampled history |
+| [Multi-device E2EE](roadmap/MULTI_DEVICE_E2EE.md) | Encrypted DMs on every device of an account: device keys, signed device lists, `dr-v2` |
 | [Cloud Infrastructure](roadmap/CLOUD_INFRASTRUCTURE_PLAN.md) | Cloud infrastructure platform plan |
 | [Federated Ecosystem](roadmap/FEDERATED_ECOSYSTEM.md) | Running many deployments as one ecosystem (proposal) |
 | [Encrypted Media Store](roadmap/ENCRYPTED_MEDIA_STORE.md) | M5 hardening |
