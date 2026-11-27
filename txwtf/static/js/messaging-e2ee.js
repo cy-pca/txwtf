@@ -33,6 +33,17 @@
  * responder must bootstrap on the initiator's first message). Callers MUST
  * feed decryptIncoming messages in chronological (ascending id) order per
  * conversation.
+ *
+ * Store layout. Given `userId`, every entry is namespaced by it
+ * (`u:<id>:identity`, `u:<id>:session:<ref>`, `u:<id>:pt:<message id>`), so
+ * two accounts signing in on one browser profile never share keys. An
+ * unscoped `identity` left by an older client is adopted only by the account
+ * whose published keys (GET /e2ee/keys/me) it matches. Without `userId` the
+ * unscoped layout is used, as before (tests and libcvc's interop vectors).
+ *
+ * Tabs. Every seal and open runs under a per-user Web Lock
+ * (`txwtf-e2ee:<id>`) and reads its session from the store under that lock,
+ * so two tabs never advance the same ratchet from separate copies.
  */
 
 (function (root, factory) {
@@ -55,6 +66,40 @@
     // Group messaging: one body ciphertext, with the content key wrapped to each
     // recipient through that recipient's pairwise Double Ratchet session.
     const GROUP_ALGORITHM = 'grp-dr-v1';
+    const LOCK_PREFIX = 'txwtf-e2ee';
+
+    /**
+     * Stand-in for navigator.locks where the Web Locks API is missing (node,
+     * jsdom, old browsers): an exclusive lock per name, shared by every
+     * controller in this realm. It cannot reach other tabs.
+     */
+    const localLocks = {
+        _tails: new Map(),
+        request(name, callback) {
+            const prev = this._tails.get(name) || Promise.resolve();
+            const run = prev.then(() => callback({ name, mode: 'exclusive' }));
+            const tail = run.then(
+                () => undefined,
+                () => undefined
+            );
+            this._tails.set(name, tail);
+            tail.then(() => {
+                if (this._tails.get(name) === tail) this._tails.delete(name);
+            });
+            return run;
+        },
+    };
+
+    function defaultLocks() {
+        if (
+            typeof navigator !== 'undefined' &&
+            navigator.locks &&
+            typeof navigator.locks.request === 'function'
+        ) {
+            return navigator.locks;
+        }
+        return localLocks;
+    }
 
     /**
      * Resolve the crypto library (TxwtfE2EE + stores) from an explicit
@@ -86,15 +131,25 @@
          * @param {object} opts.e2ee A ready TxwtfE2EE instance.
          * @param {object} opts.api  A TxwtfApiClient instance.
          * @param {object} opts.store A key store (get/set/delete/keys).
+         * @param {number|string} [opts.userId] the signed-in user; scopes the
+         *   store entries and the lock to that user.
+         * @param {object} [opts.locks] a Web Locks implementation
+         *   (navigator.locks by default).
          */
-        constructor({ e2ee, api, store }) {
+        constructor({ e2ee, api, store, userId, locks }) {
             if (!e2ee) throw new Error('MessagingE2EE requires a TxwtfE2EE instance');
             if (!api) throw new Error('MessagingE2EE requires an API client');
             this.e2ee = e2ee;
             this.api = api;
             this.store = store;
-            this._identity = null; // { identity, spk, opksById }
-            this._sessions = new Map(); // convId -> { state, role, envelope, peerReplied }
+            this.userId = userId != null ? userId : null;
+            this._prefix = this.userId != null ? `u:${this.userId}:` : '';
+            this._lockName =
+                this.userId != null ? `${LOCK_PREFIX}:${this.userId}` : LOCK_PREFIX;
+            this._locks = locks || defaultLocks();
+            // { identity, spk, opksById }. The keys never change once made;
+            // the OPK map is re-read from the store before one is consumed.
+            this._identity = null;
             this._identityPromise = null;
         }
 
@@ -110,6 +165,9 @@
          *   browser, in-memory otherwise).
          * @param {object} [opts.lib]    { TxwtfE2EE, TxwtfE2EEMemoryStore,
          *   TxwtfE2EEIndexedDBStore } override for tests.
+         * @param {number|string} [opts.userId] the signed-in user (see the
+         *   constructor).
+         * @param {object} [opts.locks]  Web Locks override for tests.
          */
         static async create(opts) {
             const o = opts || {};
@@ -123,7 +181,18 @@
                     store = new lib.TxwtfE2EEMemoryStore();
                 }
             }
-            return new MessagingE2EE({ e2ee, api: o.api, store });
+            return new MessagingE2EE({
+                e2ee,
+                api: o.api,
+                store,
+                userId: o.userId,
+                locks: o.locks,
+            });
+        }
+
+        /** Run `fn` holding this user's store lock (exclusive across tabs). */
+        _withLock(fn) {
+            return this._locks.request(this._lockName, () => fn());
         }
 
         // ------------------------------------------------------------------ //
@@ -148,32 +217,91 @@
         }
 
         async _ensureIdentityImpl(opkCount) {
-            const stored = await this.store.get(IDENTITY_KEY);
-            if (stored) {
-                this._identity = this._deserializeIdentity(stored);
-                return this._identity;
-            }
-            const identity = this.e2ee.generateIdentity();
-            const spk = this.e2ee.generateSignedPreKey(identity.sign.priv, 1);
-            const opks = this.e2ee.generateOneTimePreKeys(1, opkCount);
+            // Under the lock, so two tabs never both generate and publish.
+            return this._withLock(async () => {
+                let stored = await this.store.get(this._identityKey());
+                if (!stored && this.userId != null) {
+                    stored = await this._adoptUnscopedIdentity();
+                }
+                if (stored) {
+                    this._identity = this._deserializeIdentity(stored);
+                    return this._identity;
+                }
+                const identity = this.e2ee.generateIdentity();
+                const spk = this.e2ee.generateSignedPreKey(identity.sign.priv, 1);
+                const opks = this.e2ee.generateOneTimePreKeys(1, opkCount);
 
-            // Only PUBLIC key material leaves the device.
-            const payload = this.e2ee.buildPublishPayload(identity, spk, opks);
-            await this.api.publishE2EEKeys(payload);
+                // Only PUBLIC key material leaves the device.
+                const payload = this.e2ee.buildPublishPayload(identity, spk, opks);
+                await this.api.publishE2EEKeys(payload);
 
-            const mem = { identity, spk, opksById: {} };
-            for (const k of opks) {
-                mem.opksById[k.keyId] = { pub: k.pub, priv: k.priv };
+                const mem = { identity, spk, opksById: {} };
+                for (const k of opks) {
+                    mem.opksById[k.keyId] = { pub: k.pub, priv: k.priv };
+                }
+                await this.store.set(this._identityKey(), this._serializeIdentity(mem));
+                this._identity = mem;
+                return mem;
+            });
+        }
+
+        /**
+         * Move an unscoped `identity` written by an older client under this
+         * user's namespace, with the unscoped sessions and plaintexts, but
+         * only if it is the identity the server has published for this user.
+         * Anyone else's is left where it is. Called under the lock.
+         *
+         * @returns {Promise<object|null>} the adopted serialized identity.
+         */
+        async _adoptUnscopedIdentity() {
+            const legacy = await this.store.get(IDENTITY_KEY);
+            if (!legacy || typeof this.api.getMyE2EEKeys !== 'function') return null;
+            let mine;
+            try {
+                mine = await this.api.getMyE2EEKeys();
+            } catch (e) {
+                // 404: this user has published nothing, so it isn't theirs.
+                if (e && e.status === 404) return null;
+                throw e;
             }
-            await this.store.set(IDENTITY_KEY, this._serializeIdentity(mem));
-            this._identity = mem;
-            return mem;
+            if (
+                !mine ||
+                String(mine.user_id) !== String(this.userId) ||
+                mine.identity_key_ed25519 !== legacy.sign_pub ||
+                mine.identity_key_x25519 !== legacy.dh_pub
+            ) {
+                return null;
+            }
+            const keys = (await this.store.keys()).filter(
+                (k) =>
+                    typeof k === 'string' &&
+                    (k.startsWith(SESSION_PREFIX) || k.startsWith(PLAINTEXT_PREFIX))
+            );
+            for (const k of keys) {
+                if ((await this.store.get(this._prefix + k)) == null) {
+                    await this.store.set(this._prefix + k, await this.store.get(k));
+                }
+                await this.store.delete(k);
+            }
+            // The identity goes last: until it is moved, a retry finds the
+            // unscoped one and finishes the move.
+            await this.store.set(this._identityKey(), legacy);
+            await this.store.delete(IDENTITY_KEY);
+            return legacy;
+        }
+
+        /** Re-read the identity from the store (call under the lock). */
+        async _reloadIdentity() {
+            const stored = await this.store.get(this._identityKey());
+            if (!stored) throw new Error('E2EE identity missing from the key store');
+            this._identity = this._deserializeIdentity(stored);
+            return this._identity;
         }
 
         /** Whether a local identity (private keys) exists on this device. */
         async hasIdentity() {
             if (this._identity) return true;
-            return (await this.store.get(IDENTITY_KEY)) != null;
+            return (await this.store.get(this._identityKey())) != null;
         }
 
         // ------------------------------------------------------------------ //
@@ -214,30 +342,23 @@
                 throw new Error('encryptAndSend requires peer.userId');
             }
 
-            let sess = await this._loadSession(conversationId);
-            if (!sess) {
-                if (!peer.username) {
-                    throw new Error(
-                        'encryptAndSend requires peer.username to start a session'
-                    );
-                }
-                const bundle = await this.api.getPreKeyBundle(peer.username);
-                const init = this.e2ee.x3dhInitiate(this._identity.identity, bundle);
-                const state = this.e2ee.ratchetInitAlice(
-                    init.sharedKey,
-                    init.theirRatchetPub
-                );
-                const envelope = this.e2ee.b64(
-                    this.e2ee._utf8(JSON.stringify(init.initHeader))
-                );
-                sess = { state, role: 'initiator', envelope, peerReplied: false };
-                await this._saveSession(conversationId, sess);
-            }
-
             const plaintext = this._encodePayload(payload);
-            const sealed = this.e2ee.sealMessage(sess.state, plaintext);
-            // sealMessage advances the sending ratchet; persist the new state.
-            await this._saveSession(conversationId, sess);
+            const { sess, sealed } = await this._withLock(async () => {
+                let sess = await this._loadSession(conversationId);
+                if (!sess) {
+                    if (!peer.username) {
+                        throw new Error(
+                            'encryptAndSend requires peer.username to start a session'
+                        );
+                    }
+                    sess = await this._initiateSession(peer.username);
+                }
+                const sealed = this.e2ee.sealMessage(sess.state, plaintext);
+                // sealMessage advanced the sending ratchet; persist it before
+                // the lock goes, so no other tab reuses this chain position.
+                await this._saveSession(conversationId, sess);
+                return { sess, sealed };
+            });
 
             const sendOpts = {
                 ciphertext: sealed.ciphertext,
@@ -298,58 +419,100 @@
                 return null;
             }
 
-            let sess = await this._loadSession(conversationId);
-            if (!sess) {
-                if (!message.envelope) {
-                    throw new Error(
-                        'Cannot decrypt: no local session and no X3DH envelope'
-                    );
+            return this._withLock(async () => {
+                // Another tab may have opened it while we waited for the lock;
+                // its message key is spent, so take its plaintext instead.
+                if (message.id != null) {
+                    const cached = await this._getCachedPlaintext(message.id);
+                    if (cached) return cached;
                 }
-                const initHeader = JSON.parse(
-                    this.e2ee._fromUtf8(this.e2ee.unb64(message.envelope))
-                );
-                const spk = this._identity.spk;
-                let opkPriv = null;
-                if (initHeader.opk_id != null) {
-                    const opk = this._identity.opksById[initHeader.opk_id];
-                    if (opk) {
-                        opkPriv = opk.priv;
-                        // A consumed one-time prekey is single-use; drop it.
-                        delete this._identity.opksById[initHeader.opk_id];
-                        await this.store.set(
-                            IDENTITY_KEY,
-                            this._serializeIdentity(this._identity)
+                let sess = await this._loadSession(conversationId);
+                let opkId = null;
+                if (!sess) {
+                    if (!message.envelope) {
+                        throw new Error(
+                            'Cannot decrypt: no local session and no X3DH envelope'
                         );
                     }
+                    ({ sess, opkId } = await this._respondToEnvelope(message.envelope));
                 }
-                const resp = this.e2ee.x3dhRespond(
-                    this._identity.identity,
-                    spk,
-                    opkPriv,
-                    initHeader
-                );
-                const state = this.e2ee.ratchetInitBob(resp.sharedKey, {
-                    pub: spk.pub,
-                    priv: spk.priv,
-                });
-                sess = { state, role: 'responder', envelope: null, peerReplied: false };
-                await this._saveSession(conversationId, sess);
-            }
 
-            const plaintext = this.e2ee.openMessage(
-                sess.state,
-                message.ciphertext,
-                message.wrapped_key,
-                message.header
+                // Throws on a forged or corrupt message; nothing is saved then.
+                const plaintext = this.e2ee.openMessage(
+                    sess.state,
+                    message.ciphertext,
+                    message.wrapped_key,
+                    message.header
+                );
+                if (sess.role === 'initiator') sess.peerReplied = true;
+                if (opkId != null) await this._consumeOneTimePreKey(opkId);
+                // openMessage advanced the receiving ratchet; persist it.
+                await this._saveSession(conversationId, sess);
+                const payload = this._decodePayload(plaintext);
+                if (message.id != null) {
+                    await this._cachePlaintext(message.id, payload);
+                }
+                return payload;
+            });
+        }
+
+        /**
+         * Start a session as the X3DH initiator (Alice) from the peer's
+         * published bundle. Not saved: the caller saves it after sealing.
+         */
+        async _initiateSession(username) {
+            const bundle = await this.api.getPreKeyBundle(username);
+            const init = this.e2ee.x3dhInitiate(this._identity.identity, bundle);
+            const state = this.e2ee.ratchetInitAlice(
+                init.sharedKey,
+                init.theirRatchetPub
             );
-            if (sess.role === 'initiator') sess.peerReplied = true;
-            // openMessage advanced the receiving ratchet; persist it.
-            await this._saveSession(conversationId, sess);
-            const payload = this._decodePayload(plaintext);
-            if (message.id != null) {
-                await this._cachePlaintext(message.id, payload);
+            const envelope = this.e2ee.b64(
+                this.e2ee._utf8(JSON.stringify(init.initHeader))
+            );
+            return { state, role: 'initiator', envelope, peerReplied: false };
+        }
+
+        /**
+         * Build the responder (Bob) session from an initiator's X3DH envelope.
+         * Nothing is saved and no one-time prekey is dropped here: the caller
+         * does both only once the first message has opened, so a forged
+         * envelope costs nothing. Called under the lock.
+         *
+         * @returns {Promise<{sess:object, opkId:(number|string|null)}>}
+         */
+        async _respondToEnvelope(envelopeB64) {
+            const initHeader = JSON.parse(
+                this.e2ee._fromUtf8(this.e2ee.unb64(envelopeB64))
+            );
+            // Fresh from the store: another tab may have used an OPK since.
+            const mem = await this._reloadIdentity();
+            const spk = mem.spk;
+            let opkPriv = null;
+            let opkId = null;
+            if (initHeader.opk_id != null) {
+                const opk = mem.opksById[initHeader.opk_id];
+                if (opk) {
+                    opkPriv = opk.priv;
+                    opkId = initHeader.opk_id;
+                }
             }
-            return payload;
+            const resp = this.e2ee.x3dhRespond(mem.identity, spk, opkPriv, initHeader);
+            const state = this.e2ee.ratchetInitBob(resp.sharedKey, {
+                pub: spk.pub,
+                priv: spk.priv,
+            });
+            return {
+                sess: { state, role: 'responder', envelope: null, peerReplied: false },
+                opkId,
+            };
+        }
+
+        /** Drop a used one-time prekey; it is single-use. Under the lock. */
+        async _consumeOneTimePreKey(opkId) {
+            const mem = await this._reloadIdentity();
+            delete mem.opksById[opkId];
+            await this.store.set(this._identityKey(), this._serializeIdentity(mem));
         }
 
         // ------------------------------------------------------------------ //
@@ -379,59 +542,46 @@
             const plaintext = this._encodePayload(payload);
             const { body, ckB64 } = this.e2ee.encryptGroupBody(plaintext);
 
-            const recipientKeys = [];
-            for (const m of members) {
-                if (!m || m.userId == null) {
-                    throw new Error('group recipient requires userId');
-                }
-                const ref = `${conversationId}:${m.userId}`;
-                let sess = await this._loadSession(ref);
-                if (!sess) {
-                    if (!m.username) {
-                        throw new Error(
-                            'group recipient requires username to start a session'
-                        );
+            const recipientKeys = await this._withLock(async () => {
+                const out = [];
+                for (const m of members) {
+                    if (!m || m.userId == null) {
+                        throw new Error('group recipient requires userId');
                     }
-                    const bundle = await this.api.getPreKeyBundle(m.username);
-                    const init = this.e2ee.x3dhInitiate(
-                        this._identity.identity,
-                        bundle
-                    );
-                    const state = this.e2ee.ratchetInitAlice(
-                        init.sharedKey,
-                        init.theirRatchetPub
-                    );
-                    const envelope = this.e2ee.b64(
-                        this.e2ee._utf8(JSON.stringify(init.initHeader))
-                    );
-                    sess = {
-                        state,
-                        role: 'initiator',
-                        envelope,
-                        peerReplied: false,
-                    };
-                }
-                const wrap = this.e2ee.wrapGroupKey(sess.state, ckB64, body);
-                await this._saveSession(ref, sess);
+                    const ref = `${conversationId}:${m.userId}`;
+                    let sess = await this._loadSession(ref);
+                    if (!sess) {
+                        if (!m.username) {
+                            throw new Error(
+                                'group recipient requires username to start a session'
+                            );
+                        }
+                        sess = await this._initiateSession(m.username);
+                    }
+                    const wrap = this.e2ee.wrapGroupKey(sess.state, ckB64, body);
+                    await this._saveSession(ref, sess);
 
-                // The initiator carries the per-recipient X3DH envelope inside
-                // that recipient's opaque header until the peer has replied, so
-                // each member can bootstrap their own pairwise session.
-                const groupHeader = {
-                    h: wrap.header,
-                    x3dh:
-                        sess.role === 'initiator' && !sess.peerReplied
-                            ? sess.envelope
-                            : null,
-                };
-                recipientKeys.push({
-                    recipient: m.userId,
-                    wrapped_key: wrap.wrapped_key,
-                    header: this.e2ee.b64(
-                        this.e2ee._utf8(JSON.stringify(groupHeader))
-                    ),
-                });
-            }
+                    // The initiator carries the per-recipient X3DH envelope
+                    // inside that recipient's opaque header until the peer has
+                    // replied, so each member can bootstrap their own pairwise
+                    // session.
+                    const groupHeader = {
+                        h: wrap.header,
+                        x3dh:
+                            sess.role === 'initiator' && !sess.peerReplied
+                                ? sess.envelope
+                                : null,
+                    };
+                    out.push({
+                        recipient: m.userId,
+                        wrapped_key: wrap.wrapped_key,
+                        header: this.e2ee.b64(
+                            this.e2ee._utf8(JSON.stringify(groupHeader))
+                        ),
+                    });
+                }
+                return out;
+            });
 
             const sendOpts = {
                 ciphertext: body,
@@ -482,63 +632,46 @@
             const innerHeaderB64 = groupHeader.h;
             const x3dhEnvelope = groupHeader.x3dh || null;
 
-            let sess = await this._loadSession(ref);
-            if (!sess) {
-                if (!x3dhEnvelope) {
-                    throw new Error(
-                        'Cannot decrypt group message: no session and no X3DH envelope'
-                    );
+            return this._withLock(async () => {
+                if (message.id != null) {
+                    const cached = await this._getCachedPlaintext(message.id);
+                    if (cached) return cached;
                 }
-                const initHeader = JSON.parse(
-                    this.e2ee._fromUtf8(this.e2ee.unb64(x3dhEnvelope))
-                );
-                const spk = this._identity.spk;
-                let opkPriv = null;
-                if (initHeader.opk_id != null) {
-                    const opk = this._identity.opksById[initHeader.opk_id];
-                    if (opk) {
-                        opkPriv = opk.priv;
-                        delete this._identity.opksById[initHeader.opk_id];
-                        await this.store.set(
-                            IDENTITY_KEY,
-                            this._serializeIdentity(this._identity)
+                let sess = await this._loadSession(ref);
+                let opkId = null;
+                if (!sess) {
+                    if (!x3dhEnvelope) {
+                        throw new Error(
+                            'Cannot decrypt group message: no session and no X3DH envelope'
                         );
                     }
+                    ({ sess, opkId } = await this._respondToEnvelope(x3dhEnvelope));
                 }
-                const resp = this.e2ee.x3dhRespond(
-                    this._identity.identity,
-                    spk,
-                    opkPriv,
-                    initHeader
+
+                const ckB64 = this.e2ee.unwrapGroupKey(
+                    sess.state,
+                    message.ciphertext,
+                    message.wrapped_key,
+                    innerHeaderB64
                 );
-                const state = this.e2ee.ratchetInitBob(resp.sharedKey, {
-                    pub: spk.pub,
-                    priv: spk.priv,
-                });
-                sess = { state, role: 'responder', envelope: null, peerReplied: false };
-            }
+                const plaintext = this.e2ee.decryptGroupBody(message.ciphertext, ckB64);
+                if (sess.role === 'initiator') sess.peerReplied = true;
+                if (opkId != null) await this._consumeOneTimePreKey(opkId);
+                await this._saveSession(ref, sess);
 
-            const ckB64 = this.e2ee.unwrapGroupKey(
-                sess.state,
-                message.ciphertext,
-                message.wrapped_key,
-                innerHeaderB64
-            );
-            if (sess.role === 'initiator') sess.peerReplied = true;
-            await this._saveSession(ref, sess);
-
-            const plaintext = this.e2ee.decryptGroupBody(message.ciphertext, ckB64);
-            const payload = this._decodePayload(plaintext);
-            if (message.id != null) {
-                await this._cachePlaintext(message.id, payload);
-            }
-            return payload;
+                const payload = this._decodePayload(plaintext);
+                if (message.id != null) {
+                    await this._cachePlaintext(message.id, payload);
+                }
+                return payload;
+            });
         }
 
         /** Forget the local session for a conversation (e.g. on reset). */
         async resetSession(conversationId) {
-            this._sessions.delete(conversationId);
-            await this.store.delete(this._sessionKey(conversationId));
+            await this._withLock(() =>
+                this.store.delete(this._sessionKey(conversationId))
+            );
         }
 
         // ------------------------------------------------------------------ //
@@ -631,12 +764,16 @@
         // Persistence helpers                                                 //
         // ------------------------------------------------------------------ //
 
+        _identityKey() {
+            return this._prefix + IDENTITY_KEY;
+        }
+
         _sessionKey(conversationId) {
-            return SESSION_PREFIX + conversationId;
+            return this._prefix + SESSION_PREFIX + conversationId;
         }
 
         _plaintextKey(messageId) {
-            return PLAINTEXT_PREFIX + messageId;
+            return this._prefix + PLAINTEXT_PREFIX + messageId;
         }
 
         async _cachePlaintext(messageId, payload) {
@@ -655,19 +792,15 @@
             }
         }
 
+        // Sessions are always read from the store, never from a per-tab cache:
+        // under the lock that is the only copy another tab can't have moved on.
         async _loadSession(conversationId) {
-            if (this._sessions.has(conversationId)) {
-                return this._sessions.get(conversationId);
-            }
             const raw = await this.store.get(this._sessionKey(conversationId));
             if (!raw) return null;
-            const sess = this._deserializeSession(raw);
-            this._sessions.set(conversationId, sess);
-            return sess;
+            return this._deserializeSession(raw);
         }
 
         async _saveSession(conversationId, sess) {
-            this._sessions.set(conversationId, sess);
             await this.store.set(
                 this._sessionKey(conversationId),
                 this._serializeSession(sess)

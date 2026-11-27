@@ -24452,9 +24452,17 @@ const dmState = {
 let _messagingE2EE = null;
 let _messagingE2EEPromise = null;
 
-/** Lazily build (once) the E2EE messaging controller. */
+/**
+ * Lazily build the E2EE messaging controller for the signed-in user. Its keys
+ * and the cross-tab lock are scoped by user id, so signing in as someone else
+ * builds a new controller instead of reusing the last account's identity.
+ */
 async function getMessagingE2EE() {
-    if (_messagingE2EE) return _messagingE2EE;
+    const userId = state.user && state.user.id != null ? state.user.id : null;
+    if (userId == null) {
+        throw new Error('Sign in to use encrypted messaging');
+    }
+    if (_messagingE2EE && _messagingE2EE.userId === userId) return _messagingE2EE;
     if (_messagingE2EEPromise) return _messagingE2EEPromise;
     _messagingE2EEPromise = (async () => {
         if (typeof TxwtfMessagingE2EE === 'undefined') {
@@ -24465,6 +24473,7 @@ async function getMessagingE2EE() {
         _messagingE2EE = await TxwtfMessagingE2EE.create({
             sodium: window.sodium,
             api,
+            userId,
         });
         return _messagingE2EE;
     })();
@@ -24487,7 +24496,9 @@ let _mediaStorePromise = null;
 
 /** Lazily build (once) the encrypted-media controller, reusing the DM identity. */
 async function getMediaStore() {
-    if (_mediaStore) return _mediaStore;
+    // Rebuilt, with a new messaging controller, when another account signs in.
+    const userId = state.user && state.user.id != null ? state.user.id : null;
+    if (_mediaStore && _mediaStore.messaging.userId === userId) return _mediaStore;
     if (_mediaStorePromise) return _mediaStorePromise;
     _mediaStorePromise = (async () => {
         if (typeof TxwtfMediaStore === 'undefined') {

@@ -91,6 +91,12 @@ reply turn) combined with symmetric-key sending/receiving chains (a KDF chain
 per message). Each message header carries the sender's current ratchet public
 key and message counters so out-of-order / skipped messages can be handled.
 
+Decrypting is transactional: the ratchet steps run on a copy of the session,
+which replaces it only once the AEAD has opened the message, and a skipped
+message key is deleted only after it has opened its message. A forged or
+corrupted header throws and leaves the session as it was. libcvc's
+`cvc::net::E2eeStore` does the same on the same wire format.
+
 ### Group DMs (design)
 
 Group conversations use **Sender Keys**: each member maintains a sender-key
@@ -128,6 +134,36 @@ The opt-in flow is implemented as a thin controller module plus glue in the SPA:
 - Private key material is persisted client-side via a pluggable store
   (`TxwtfE2EEIndexedDBStore` in the browser, `TxwtfE2EEMemoryStore` under
   tests). This module starts the ongoing modularization of the large `app.js`.
+
+### The browser key store
+
+- **Scoped by user.** `app.js` builds the controller with the signed-in user's
+  id, and every entry in the `txwtf-e2ee` IndexedDB database is namespaced by
+  it: `u:<user id>:identity`, `u:<user id>:session:<conversation>` (groups:
+  `u:<user id>:session:<conversation>:<member id>`), `u:<user id>:pt:<message
+  id>`. Two accounts signing in on one browser profile each generate and
+  publish their own identity. Signing in as someone else builds a new
+  controller.
+- **Upgrading an older store.** Clients before this used unscoped keys
+  (`identity`, `session:*`, `pt:*`). On first use the controller compares an
+  unscoped `identity` with `GET /e2ee/keys/me`. If the user id and both
+  identity keys match, it moves the identity and the unscoped sessions and
+  plaintexts under that user's namespace without publishing again. Otherwise,
+  including a 404 (nothing published), it leaves them alone for the account
+  they belong to. A controller built without a user id keeps the unscoped
+  layout (tests, and libcvc's interop vectors).
+- **One writer across tabs.** Every seal and open (and identity creation) runs
+  under a Web Lock per user, `txwtf-e2ee:<user id>`
+  (`navigator.locks.request`), and reads its session from the store under that
+  lock. There is no per-tab session cache. Two tabs sending in one
+  conversation therefore take consecutive chain positions instead of reusing
+  one, and a message another tab has just opened is read from the plaintext
+  cache instead of being opened again. Where Web Locks is missing, a lock
+  within the page stands in, which doesn't reach other tabs.
+- **Nothing is kept from a message that didn't open.** The responder's session
+  and the use of its one-time prekey are saved only after the first message
+  has opened, so a forged X3DH envelope starts no session and spends no
+  prekey.
 
 Live updates: an encrypted send emits a **content-free** WebSocket event so
 other connected clients reload and locally decrypt, without leaking plaintext
@@ -280,6 +316,11 @@ group message is granted to every current participant. See
   the small/medium groups the product targets).
 - **Per-device identity.** There is no automatic multi-device restore in the
   browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
+- **The responder doesn't check the initiator's identity.** The identity
+  keys in an X3DH envelope aren't compared with the sender's published keys.
+  There is no lookup of another user's keys that doesn't use up one of their
+  one-time prekeys, and a message doesn't carry its sender's username.
+  docs/roadmap/MULTI_DEVICE_E2EE.md covers this for `dr-v2`.
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.
@@ -302,6 +343,14 @@ group message is granted to every current participant. See
   server-never-sees-plaintext, tamper rejection, own-message cache, and group
   fan-out (single-body/per-member key, non-member exclusion, multi-sender
   interleave, attachment payloads).
+- `frontend/__tests__/e2ee-ratchet-transactional.test.js` — a forged ratchet
+  key, a far-ahead counter and a corrupted key wrap each leave the ratchet
+  state unchanged; a skipped key survives a failed try and is spent on success.
+- `frontend/__tests__/messaging-e2ee-store.test.js` — the key store and the
+  lock: two users on one store get separate identities; an unscoped identity is
+  adopted only by its owner; two controllers on one store sending 1:1 and group
+  messages at once never fork; a forged first message or header leaves the
+  session and the one-time prekeys usable.
 - `tests/test_e2ee_federation.py` — Phase E4 two-domain harness: prekey
   discovery, encrypted-DM relay, idempotent re-delivery, address validation.
 - `frontend/__tests__/e2ee-media.test.js` + `tests/test_e2ee_media.py` — Phase
