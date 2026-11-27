@@ -101,13 +101,15 @@ jobs:
           [ -n "${BLACK_VERSION}" ] || { echo "::error::poetry.lock has no black package"; exit 1; }
           .github/scripts/retry.sh cvcpkg install "black-cp312==${BLACK_VERSION}" \
             --prefix "${CI_SCRATCH}/lint"
-          echo "${CI_SCRATCH}/lint/bin" >> "${GITHUB_PATH}"
-          PYTHONNOUSERSITE=1 "${CI_SCRATCH}/lint/bin/black" --version
+          # Through the prefix's interpreter: bin/black's shebang is
+          # `/usr/bin/env python3.12`, which finds the runner's own python.
+          echo "LINT_PYTHON=${CI_SCRATCH}/lint/bin/python3.12" >> "${GITHUB_ENV}"
+          PYTHONNOUSERSITE=1 "${CI_SCRATCH}/lint/bin/python3.12" -m black --version
 
       - name: Check formatting
         env:
           PYTHONNOUSERSITE: "1"
-        run: black --check --diff txwtf tests clients/python
+        run: '"${LINT_PYTHON}" -m black --check --diff txwtf tests clients/python'
 
       # txwtf-client is published on its own; prove it builds from its recipe
       # and imports with only its declared dependencies (httpx, websockets),
