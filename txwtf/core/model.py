@@ -3935,10 +3935,19 @@ class UserSignedPreKey(SystemObject, table=True):
 
     __tablename__ = "user_signed_prekey"
     __table_args__ = (
-        UniqueConstraint("user_id", "key_id", name="uq_user_signed_prekey_user_key"),
+        UniqueConstraint(
+            "user_id",
+            "device_id",
+            "key_id",
+            name="uq_user_signed_prekey_user_device_key",
+        ),
     )
 
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id this prekey belongs to; 1 is the legacy identity.
+    device_id: int = Field(
+        default=1, sa_column=Column(Integer(), nullable=False, server_default="1")
+    )
     key_id: int = Field(default=0)
     # Base64-encoded 32-byte X25519 public prekey.
     public_key: str = Field(sa_type=String(128), max_length=128)
@@ -3960,10 +3969,19 @@ class UserOneTimePreKey(SystemObject, table=True):
 
     __tablename__ = "user_one_time_prekey"
     __table_args__ = (
-        UniqueConstraint("user_id", "key_id", name="uq_user_one_time_prekey_user_key"),
+        UniqueConstraint(
+            "user_id",
+            "device_id",
+            "key_id",
+            name="uq_user_one_time_prekey_user_device_key",
+        ),
     )
 
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id this prekey belongs to; 1 is the legacy identity.
+    device_id: int = Field(
+        default=1, sa_column=Column(Integer(), nullable=False, server_default="1")
+    )
     key_id: int = Field(default=0)
     # Base64-encoded 32-byte X25519 public one-time prekey.
     public_key: str = Field(sa_type=String(128), max_length=128)
@@ -3973,6 +3991,52 @@ class UserOneTimePreKey(SystemObject, table=True):
     )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+
+
+class E2EEDevice(SystemObject, table=True):
+    """One device (one key store) of an account, for multi-device E2EE.
+
+    See docs/roadmap/MULTI_DEVICE_E2EE.md. Each device has its own public
+    identity keys and its own signed and one-time prekeys (rows in
+    ``user_signed_prekey`` / ``user_one_time_prekey`` with this
+    ``device_id``). ``device_id`` is assigned by the server, unique per user
+    and never reused.
+
+    Device 1 is the account's legacy identity: the ``user_identity_key`` row,
+    which the old single-device endpoints keep acting on. A v2 client that
+    holds that identity takes device 1 over by claiming it with a random
+    ``claim_id``; the first claim wins.
+    """
+
+    __tablename__ = "e2ee_device"
+    __table_args__ = (
+        UniqueConstraint("user_id", "device_id", name="uq_e2ee_device_user_device"),
+    )
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    device_id: int = Field(sa_column=Column(Integer(), nullable=False))
+    # Set by the client, shown in device lists.
+    name: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    # Base64-encoded 32-byte Ed25519 public signing key.
+    identity_key_ed25519: str = Field(sa_type=String(128), max_length=128)
+    # Base64-encoded 32-byte X25519 public DH key.
+    identity_key_x25519: str = Field(sa_type=String(128), max_length=128)
+    registration_id: int = Field(default=0)
+    # Comma-separated message formats the device speaks: dr-v1, dr-v2.
+    protocols: str = Field(default="dr-v1", sa_type=String(64), max_length=64)
+    # pending | active | inactive | revoked
+    status: str = Field(default="pending", sa_type=String(16), index=True)
+    # The legacy claim (device 1 only); never returned by the API.
+    claim_id: Optional[str] = Field(default=None, sa_type=String(128), max_length=128)
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+    last_seen_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    revoked_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
 
 

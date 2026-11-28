@@ -154,8 +154,60 @@ signature — that is the recipient client's job during X3DH, and doing it
 server-side would add no security. Rotating the identity key wipes the user's
 stale prekeys.
 
+These endpoints act on the account's **device 1** (next section): the bundle is
+device 1's, the OPK pool is device 1's, and an identity rotation wipes device
+1's prekeys only.
+
 Tables (`migration d0e1f2`): `user_identity_key`, `user_signed_prekey`,
 `user_one_time_prekey`, `user_key_backup`.
+
+## Server API — devices (multi-device, phase S1)
+
+The first server phase of `docs/roadmap/MULTI_DEVICE_E2EE.md`. Each device of
+an account (one key store: a browser profile, one handle in a libcvc store
+file) gets its own identity keys, SPK and OPKs, and a server-assigned
+`device_id` that is unique per user and never reused. The account's existing
+identity is **device 1**: the endpoints above keep acting on it unchanged, so
+today's single-device clients work as before. Nothing sends to other devices
+yet; account keys, signed device lists, `?devices=all` and `dr-v2` sends come in
+S2 and S3.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/e2ee/devices` | Register a device (status `pending`), or claim device 1 with `claim_legacy` |
+| `GET` | `/e2ee/devices` | The caller's devices, with each one's active SPK and OPKs left |
+| `POST` | `/e2ee/devices/{device_id}/keys` | Rotate that device's SPK and/or add OPKs; never touches another device |
+
+- **Registering** takes the same key fields as `POST /e2ee/keys`, plus an
+  optional `name` (64 characters) and `protocols` (only `dr-v2`; just device
+  1 speaks `dr-v1`). The new device gets the next unused id, never 1, and
+  starts `pending`. Identity keys another device of the account already uses
+  are refused (409 `E2EEIdentityMismatch`). At most 16 devices that aren't
+  revoked (409 `E2EEDeviceLimitExceeded`).
+- **Claiming device 1** (`{"claim_legacy": true, "claim_id": "<random>",
+  "identity_key_ed25519": "<device 1's>", "protocols": ["dr-v1", "dr-v2"]}`) is
+  how a store that holds the legacy identity takes it over (design section
+  8.3). The first claim records its `claim_id` and wins; the same `claim_id`
+  again is a retry and gets the same answer; any other gets **409
+  `E2EEDeviceConflict`**, and that store must register as a new device. A claim
+  with an identity key that isn't device 1's gets 409 `E2EEIdentityMismatch`;
+  an account with no legacy identity gets 404 `E2EEDeviceNotFound`. Publishing
+  a different identity through `POST /e2ee/keys` makes a new device 1 and
+  clears the claim. `claim_id` is never returned; `claimed` says whether one is
+  set.
+- **Signatures:** unlike `POST /e2ee/keys`, the device endpoints verify each
+  SPK signature against that device's identity key (400
+  `E2EEInvalidKeyMaterial`), so a buggy client fails at upload. Clients still
+  verify during X3DH.
+- A device of another account, an unknown id or a revoked device is 404
+  `E2EEDeviceNotFound`.
+
+Migration `c1a0ea` adds `e2ee_device` (one row per device: keys,
+`registration_id`, `protocols`, `status` of `pending`/`active`/`inactive`/
+`revoked`, `claim_id`, `created_at`/`last_seen_at`/`revoked_at`), copies every
+`user_identity_key` row in as device 1 (`active`, `dr-v1`), and adds
+`device_id` (default 1) to `user_signed_prekey` and `user_one_time_prekey`,
+whose unique keys become `(user_id, device_id, key_id)`.
 
 ## Server API — encrypted DM store & transport (Phase E2)
 
@@ -280,6 +332,9 @@ group message is granted to every current participant. See
   the small/medium groups the product targets).
 - **Per-device identity.** There is no automatic multi-device restore in the
   browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
+  The server can register several devices per account (phase S1 above), but
+  messages are still sealed for device 1 only until phases S2-S3 and W1 of
+  `docs/roadmap/MULTI_DEVICE_E2EE.md`.
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.
@@ -290,6 +345,12 @@ group message is granted to every current participant. See
   fetch with OPK consumption, empty-pool bundles, top-up idempotency,
   malformed-key rejection, identity-rotation prekey wipe, auth enforcement,
   backup put/get/delete lifecycle.
+- `tests/test_e2ee_devices.py` — multi-device phase S1: migration `c1a0ea` on
+  SQLite (every identity becomes device 1 with its prekeys, per-device unique
+  keys, rerun and downgrade), registration and listing, per-device SPK/OPK
+  rotation leaving other devices alone (the legacy identity-rotation wipe
+  included), the device-1 claim (first wins, second 409), the device cap, and
+  auth.
 - `tests/test_e2ee_dm.py` — Phase E2 send + list, `recipient_keys` coverage,
   non-participant rejection, paid-content gating, legacy plaintext hiding at
   cutover, `is_encrypted` exposure on the conversation list, and group
