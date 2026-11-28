@@ -23,6 +23,7 @@ Run CI-style with file-backed SQLite:
 import base64
 import os
 import unittest
+from unittest import mock
 
 from asgi_lifespan import LifespanManager
 import httpx
@@ -186,6 +187,55 @@ class TestE2EEClient(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(meta["encryption_nonce"], nonce_b64)
             finally:
                 await alice.close()
+
+
+class TestFetchEncryptedFileBytesOrigin(unittest.IsolatedAsyncioTestCase):
+    """The session token goes only to the API server's own origin.
+
+    On the S3 backend a file's ``url`` is a presigned link on the storage host.
+    The presigned query string is its own authorization: S3 refuses a request
+    that also carries an Authorization header, and the token must not leak to
+    another host.
+    """
+
+    async def test_token_is_sent_to_the_api_and_never_to_storage(self):
+        seen = []
+
+        def handler(request):
+            seen.append((str(request.url), request.headers.get("authorization")))
+            return httpx.Response(200, content=b"ciphertext")
+
+        transport = httpx.MockTransport(handler)
+        client = TxwtfClient("https://api.example", token="tok")
+        await client.client.aclose()
+        client.client = httpx.AsyncClient(
+            base_url="https://api.example", transport=transport
+        )
+        real_async_client = httpx.AsyncClient
+        try:
+            with mock.patch.object(
+                httpx,
+                "AsyncClient",
+                lambda **kw: real_async_client(transport=transport, **kw),
+            ):
+                for url in (
+                    "/uploads/2026/a.enc",
+                    "https://api.example/uploads/2026/b.enc",
+                    "https://s3.example/bucket/c.enc?X-Amz-Signature=sig",
+                ):
+                    got = await client.social.fetch_encrypted_file_bytes(url)
+                    self.assertEqual(got, b"ciphertext")
+        finally:
+            await client.client.aclose()
+
+        self.assertEqual(
+            seen,
+            [
+                ("https://api.example/uploads/2026/a.enc", "Bearer tok"),
+                ("https://api.example/uploads/2026/b.enc", "Bearer tok"),
+                ("https://s3.example/bucket/c.enc?X-Amz-Signature=sig", None),
+            ],
+        )
 
 
 if __name__ == "__main__":

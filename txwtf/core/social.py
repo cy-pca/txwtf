@@ -3122,7 +3122,13 @@ async def cancel_promotion(
     from sqlalchemy import update
 
     if promotion is not None:
-        promotion.expires_at = now
+        # End it at the start of the current second, not at `now` itself.
+        # MySQL keeps DATETIME to whole seconds and rounds the fraction, so
+        # `now` at hh:mm:27.6 is stored as hh:mm:28, and _get_active_promotion
+        # (expires_at > now) would still find the cancelled promotion for up
+        # to half a second. The truncated value is never later than `now` on
+        # any backend.
+        promotion.expires_at = now.replace(microsecond=0)
         session.add(promotion)
 
     stmt = (

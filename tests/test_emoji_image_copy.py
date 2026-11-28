@@ -246,8 +246,16 @@ class TestEmojiImageCopyAPI(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_test_database()
         self._storage = tempfile.mkdtemp(prefix="txwtf-emoji-copies-")
-        self._old_storage = os.environ.get("TXWTF_STORAGE_PATH")
-        os.environ["TXWTF_STORAGE_PATH"] = self._storage
+        # These tests read and remove the copies on disk, so they pin the
+        # filesystem backend even in the lane that runs the suite on S3.
+        self._env = patch.dict(
+            os.environ,
+            {
+                "TXWTF_STORAGE_BACKEND": "filesystem",
+                "TXWTF_STORAGE_PATH": self._storage,
+            },
+        )
+        self._env.start()
         self.remote = FakeRemote()
         self._patch = patch.object(emoji_images, "safe_get", self.remote)
         self._patch.start()
@@ -257,10 +265,7 @@ class TestEmojiImageCopyAPI(unittest.IsolatedAsyncioTestCase):
         self._patch.stop()
         if getattr(self._app, "_engine", None) is not None:
             await self._app._engine.dispose()
-        if self._old_storage is None:
-            os.environ.pop("TXWTF_STORAGE_PATH", None)
-        else:
-            os.environ["TXWTF_STORAGE_PATH"] = self._old_storage
+        self._env.stop()
         shutil.rmtree(self._storage, ignore_errors=True)
 
     async def _login(self, manager):
@@ -717,7 +722,11 @@ class TestCopyEmojiImagesCLI(unittest.TestCase):
         self.addCleanup(self._dir.cleanup)
         self.db_path = os.path.join(self._dir.name, "emoji.db")
         self.storage = os.path.join(self._dir.name, "uploads")
-        env = patch.dict(os.environ, {"TXWTF_STORAGE_PATH": self.storage})
+        # The test reads the copy on disk, so it pins the filesystem backend.
+        env = patch.dict(
+            os.environ,
+            {"TXWTF_STORAGE_BACKEND": "filesystem", "TXWTF_STORAGE_PATH": self.storage},
+        )
         env.start()
         self.addCleanup(env.stop)
         self.remote = FakeRemote()

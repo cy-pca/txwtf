@@ -39,7 +39,6 @@ from txwtf.core.model import (
     EmailAddress,
     EmailAddressType,
     MailboxStatus,
-    StorageBackendType,
     UserFile,
 )
 from txwtf.core.storage import get_storage_backend
@@ -440,9 +439,10 @@ class TestSaveAttachmentToFiles(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row.user_id, user.id)
                 self.assertEqual(row.file_size, len(payload))
                 self.assertEqual(row.description, "from-mail-test")
-                self.assertEqual(row.storage_backend, StorageBackendType.FILESYSTEM)
-
+                # Whichever backend is configured: filesystem in the unit
+                # lane, S3 in the SeaweedFS lane.
                 storage = get_storage_backend()
+                self.assertEqual(row.storage_backend, storage.backend_type)
                 roundtripped = await storage.retrieve(row.storage_key)
                 self.assertEqual(roundtripped, payload)
 
