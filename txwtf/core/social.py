@@ -2595,6 +2595,7 @@ async def tip_post(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -2649,7 +2650,7 @@ async def tip_post(
 
     # Compute platform fee
     fee_percent = await get_platform_fee_percent(session, "tip")
-    fee_amount = (amount * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(amount, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > amount:
@@ -2803,6 +2804,7 @@ async def unlock_post(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -2857,7 +2859,7 @@ async def unlock_post(
 
     # Compute platform fee
     fee_percent = await get_platform_fee_percent(session, "unlock")
-    fee_amount = (price * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(price, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > price:
@@ -6264,6 +6266,7 @@ async def unlock_dm(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -6317,7 +6320,7 @@ async def unlock_dm(
         raise DMUnlockInsufficientBalanceError(message_id)
 
     fee_percent = await get_platform_fee_percent(session, "dm_unlock")
-    fee_amount = (price * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(price, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > price:
