@@ -434,7 +434,10 @@
                             'Cannot decrypt: no local session and no X3DH envelope'
                         );
                     }
-                    ({ sess, opkId } = await this._respondToEnvelope(message.envelope));
+                    ({ sess, opkId } = await this._respondToEnvelope(
+                        message.envelope,
+                        message.sender_id
+                    ));
                 }
 
                 // Throws on a forged or corrupt message; nothing is saved then.
@@ -479,12 +482,16 @@
          * does both only once the first message has opened, so a forged
          * envelope costs nothing. Called under the lock.
          *
+         * @param {string} envelopeB64 the X3DH envelope
+         * @param {number} senderId the message's sender, whose published
+         *   identity the envelope's must be
          * @returns {Promise<{sess:object, opkId:(number|string|null)}>}
          */
-        async _respondToEnvelope(envelopeB64) {
+        async _respondToEnvelope(envelopeB64, senderId) {
             const initHeader = JSON.parse(
                 this.e2ee._fromUtf8(this.e2ee.unb64(envelopeB64))
             );
+            await this._checkInitiator(initHeader, senderId);
             // Fresh from the store: another tab may have used an OPK since.
             const mem = await this._reloadIdentity();
             const spk = mem.spk;
@@ -506,6 +513,37 @@
                 sess: { state, role: 'responder', envelope: null, peerReplied: false },
                 opkId,
             };
+        }
+
+        /**
+         * Refuse an X3DH envelope whose identity keys aren't the sender's
+         * published ones (GET /e2ee/keys/identity/{id}, which consumes no
+         * prekey). Without it anyone could start a session that the
+         * recipient takes to be from the user the message names. Runs when
+         * the API client has `getE2EEIdentityKeys` (api.js does; the test
+         * stand-ins and libcvc's vector generator don't).
+         */
+        async _checkInitiator(initHeader, senderId) {
+            if (typeof this.api.getE2EEIdentityKeys !== 'function') return;
+            if (senderId == null) {
+                throw new Error(
+                    'Cannot check the X3DH initiator: the message has no sender'
+                );
+            }
+            // A 404 (the sender has published nothing) throws, as it should.
+            const keys = await this.api.getE2EEIdentityKeys(senderId);
+            if (
+                !keys ||
+                String(keys.user_id) !== String(senderId) ||
+                keys.identity_key_ed25519 !== initHeader.identity_key_ed25519 ||
+                keys.identity_key_x25519 !== initHeader.identity_key_x25519
+            ) {
+                const err = new Error(
+                    "X3DH: the initiator's identity isn't the sender's published one"
+                );
+                err.code = 'E2EEInitiatorMismatch';
+                throw err;
+            }
         }
 
         /** Drop a used one-time prekey; it is single-use. Under the lock. */
@@ -645,7 +683,10 @@
                             'Cannot decrypt group message: no session and no X3DH envelope'
                         );
                     }
-                    ({ sess, opkId } = await this._respondToEnvelope(x3dhEnvelope));
+                    ({ sess, opkId } = await this._respondToEnvelope(
+                        x3dhEnvelope,
+                        senderId
+                    ));
                 }
 
                 const ckB64 = this.e2ee.unwrapGroupKey(

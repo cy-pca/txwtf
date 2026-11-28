@@ -164,6 +164,19 @@ The opt-in flow is implemented as a thin controller module plus glue in the SPA:
   and the use of its one-time prekey are saved only after the first message
   has opened, so a forged X3DH envelope starts no session and spends no
   prekey.
+- **The initiator is checked.** Before answering an X3DH envelope (1:1 or in a
+  group header), the controller fetches the sender's identity keys by the
+  message's `sender_id` (`GET /e2ee/keys/identity/{user_id}`, which returns no
+  prekeys and consumes none) and refuses the envelope, with
+  `code: 'E2EEInitiatorMismatch'`, unless both identity keys match. Someone
+  else can no longer start a session that the recipient takes to be from the
+  user the message names. A sender who has published nothing (404) is refused
+  too. The check trusts the server's key directory, as the initiator's check of
+  the responder's bundle does; comparing fingerprints out of band is what
+  covers a dishonest server. A message from before the sender replaced their
+  identity, with no session yet on the recipient's side, is refused as well.
+  The check runs when the API client provides `getE2EEIdentityKeys`, as
+  `api.js` does.
 
 Live updates: an encrypted send emits a **content-free** WebSocket event so
 other connected clients reload and locally decrypt, without leaking plaintext
@@ -178,6 +191,7 @@ Zero-knowledge key directory. All endpoints require the caller's JWT.
 | `POST` | `/e2ee/keys` | Publish / rotate identity + signed prekey + OPK pool |
 | `POST` | `/e2ee/keys/one-time` | Replenish the one-time prekey pool |
 | `GET` | `/e2ee/keys/me` | The caller's own published public keys |
+| `GET` | `/e2ee/keys/identity/{user_id}` | A user's identity keys only, by id (no prekeys; consumes nothing) |
 | `GET` | `/e2ee/keys/{username}` | Fetch a user's X3DH bundle (consumes one OPK) |
 | `PUT` | `/e2ee/backup` | Store the passphrase-wrapped private-key backup |
 | `GET` | `/e2ee/backup` | Retrieve the wrapped backup |
@@ -316,11 +330,6 @@ group message is granted to every current participant. See
   the small/medium groups the product targets).
 - **Per-device identity.** There is no automatic multi-device restore in the
   browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
-- **The responder doesn't check the initiator's identity.** The identity
-  keys in an X3DH envelope aren't compared with the sender's published keys.
-  There is no lookup of another user's keys that doesn't use up one of their
-  one-time prekeys, and a message doesn't carry its sender's username.
-  docs/roadmap/MULTI_DEVICE_E2EE.md covers this for `dr-v2`.
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.
@@ -328,7 +337,8 @@ group message is granted to every current participant. See
 ## Testing
 
 - `tests/test_e2ee_keys.py` — Phase E1 key directory: publish/rotate, bundle
-  fetch with OPK consumption, empty-pool bundles, top-up idempotency,
+  fetch with OPK consumption, empty-pool bundles, the identity lookup by id
+  (no prekeys, nothing consumed, 404s, auth), top-up idempotency,
   malformed-key rejection, identity-rotation prekey wipe, auth enforcement,
   backup put/get/delete lifecycle.
 - `tests/test_e2ee_dm.py` — Phase E2 send + list, `recipient_keys` coverage,
@@ -350,7 +360,9 @@ group message is granted to every current participant. See
   lock: two users on one store get separate identities; an unscoped identity is
   adopted only by its owner; two controllers on one store sending 1:1 and group
   messages at once never fork; a forged first message or header leaves the
-  session and the one-time prekeys usable.
+  session and the one-time prekeys usable; a 1:1 or group session started by
+  someone posing as the sender, or by a sender with no published keys, is
+  refused, and the check spends none of the sender's prekeys.
 - `tests/test_e2ee_federation.py` — Phase E4 two-domain harness: prekey
   discovery, encrypted-DM relay, idempotent re-delivery, address validation.
 - `frontend/__tests__/e2ee-media.test.js` + `tests/test_e2ee_media.py` — Phase

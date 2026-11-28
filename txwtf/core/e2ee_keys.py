@@ -371,6 +371,31 @@ async def get_prekey_bundle(
     }
 
 
+async def get_identity_keys(
+    session: AsyncSession, user: Union[int, str]
+) -> Dict[str, Any]:
+    """Return only a user's published identity keys.
+
+    No prekeys, and nothing is consumed: a client uses this to check that the
+    identity in an X3DH envelope is the sender's published one before it
+    answers, without spending one of the sender's one-time prekeys.
+    """
+    row = await _resolve_user(session, user)
+    identity = await get_identity(session, row.id)
+    if identity is None:
+        raise E2EEError(
+            ErrorCode.E2EEKeysNotFound,
+            "User has not published encryption keys.",
+        )
+    return {
+        "user_id": row.id,
+        "username": row.username,
+        "registration_id": identity.registration_id,
+        "identity_key_ed25519": identity.identity_key_ed25519,
+        "identity_key_x25519": identity.identity_key_x25519,
+    }
+
+
 async def get_public_keys(
     session: AsyncSession, user: Union[int, str]
 ) -> Dict[str, Any]:

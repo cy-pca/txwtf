@@ -7,7 +7,9 @@
  *     unscoped identity from an older client goes only to the account whose
  *     published keys it matches;
  *   - two controllers on one store (two tabs) never fork a ratchet;
- *   - a forged message leaves the session (and the one-time prekeys) usable.
+ *   - a forged message leaves the session (and the one-time prekeys) usable;
+ *   - a new session is answered only if the envelope's identity is the
+ *     sender's published one (GET /e2ee/keys/identity/{id}).
  *
  * Runs against the real libsodium sumo build and an in-memory stand-in for
  * the E2EE endpoints.
@@ -20,7 +22,7 @@ const { TxwtfMessagingE2EE } = require('../../txwtf/static/js/messaging-e2ee');
 jest.setTimeout(30000);
 
 const lib = { TxwtfE2EE, TxwtfE2EEMemoryStore };
-const USERS = { alice: 1, bob: 2, carol: 3 };
+const USERS = { alice: 1, bob: 2, carol: 3, mallory: 4 };
 
 /** The E2EE endpoints, in memory (shapes as in messaging-e2ee.test.js). */
 class FakeServer {
@@ -28,6 +30,7 @@ class FakeServer {
         this.keys = {}; // userId -> published bundle + OPK pool
         this.messages = [];
         this.publishes = 0;
+        this.identityLookups = 0;
     }
 
     publish(userId, username, p) {
@@ -52,6 +55,24 @@ class FakeServer {
         }
         const { opks, ...pub } = k;
         return { ...pub, one_time_prekey: null };
+    }
+
+    /** GET /e2ee/keys/identity/{id}: identity keys only, nothing consumed. */
+    identity(userId) {
+        this.identityLookups += 1;
+        const k = this.keys[userId];
+        if (!k) {
+            const err = new Error('User has not published encryption keys.');
+            err.status = 404;
+            throw err;
+        }
+        return {
+            user_id: k.user_id,
+            username: k.username,
+            registration_id: k.registration_id,
+            identity_key_ed25519: k.identity_key_ed25519,
+            identity_key_x25519: k.identity_key_x25519,
+        };
     }
 
     bundle(username) {
@@ -106,6 +127,9 @@ function makeApi(server, username) {
         },
         async getPreKeyBundle(name) {
             return server.bundle(name);
+        },
+        async getE2EEIdentityKeys(id) {
+            return server.identity(id);
         },
         async sendEncryptedMessage(convId, opts) {
             return server.send(convId, userId, opts);
@@ -432,6 +456,95 @@ describe('forged messages', () => {
         expect((await bob.decryptIncoming(10, two)).text).toEqual('two');
         await bob.encryptAndSend(10, peer('alice'), 'three');
         expect(await drain(alice, server, 10, 'alice')).toEqual(['three']);
+    });
+});
+
+describe('the X3DH initiator is checked', () => {
+    let server;
+
+    beforeAll(async () => {
+        await sodium.ready;
+    });
+
+    beforeEach(() => {
+        server = new FakeServer();
+    });
+
+    const opksLeft = (userId) => server.keys[userId].opks.filter((o) => !o.consumed).length;
+
+    /** Mallory starts a session with bob, but the message names alice. */
+    async function impersonation(convId, group) {
+        const mallory = await controller(server, 'mallory', new TxwtfE2EEMemoryStore());
+        if (group) {
+            await mallory.encryptAndSendGroup(convId, [peer('bob')], 'it is me, alice');
+        } else {
+            await mallory.encryptAndSend(convId, peer('bob'), 'it is me, alice');
+        }
+        const m = server.messages[server.messages.length - 1];
+        m.senderId = USERS.alice;
+        return server.inbox(convId, USERS.bob).find((x) => x.id === m.id);
+    }
+
+    test('a genuine first message opens, and the check spends no prekey', async () => {
+        const bob = await controller(server, 'bob', new TxwtfE2EEMemoryStore());
+        await bob.ensureIdentity(4);
+        const alice = await controller(server, 'alice', new TxwtfE2EEMemoryStore());
+        await alice.ensureIdentity(4);
+        await alice.encryptAndSend(10, peer('bob'), 'hello');
+        const aliceOpks = opksLeft(USERS.alice);
+        const lookups = server.identityLookups;
+        expect(await drain(bob, server, 10, 'bob')).toEqual(['hello']);
+        expect(server.identityLookups).toBe(lookups + 1);
+        expect(opksLeft(USERS.alice)).toBe(aliceOpks);
+        // Only a new session is checked.
+        await alice.encryptAndSend(10, peer('bob'), 'again');
+        await drain(bob, server, 10, 'bob');
+        expect(server.identityLookups).toBe(lookups + 1);
+    });
+
+    test('a 1:1 session from someone else posing as the sender is refused', async () => {
+        const bobStore = new TxwtfE2EEMemoryStore();
+        const bob = await controller(server, 'bob', bobStore);
+        await bob.ensureIdentity(4);
+        const alice = await controller(server, 'alice', new TxwtfE2EEMemoryStore());
+        await alice.ensureIdentity(4);
+
+        const forged = await impersonation(10, false);
+        const opksBefore = Object.keys((await bobStore.get('u:2:identity')).opks);
+        await expect(bob.decryptIncoming(10, forged)).rejects.toMatchObject({
+            code: 'E2EEInitiatorMismatch',
+        });
+        expect(await bob.hasSession(10)).toBe(false);
+        expect(Object.keys((await bobStore.get('u:2:identity')).opks)).toEqual(opksBefore);
+
+        // Alice's own session in the same conversation still starts.
+        await alice.encryptAndSend(10, peer('bob'), 'the real alice');
+        const real = server.inbox(10, USERS.bob).slice(-1)[0];
+        expect((await bob.decryptIncoming(10, real)).text).toEqual('the real alice');
+    });
+
+    test('a group session from someone else posing as the sender is refused', async () => {
+        const bob = await controller(server, 'bob', new TxwtfE2EEMemoryStore());
+        await bob.ensureIdentity(4);
+        const alice = await controller(server, 'alice', new TxwtfE2EEMemoryStore());
+        await alice.ensureIdentity(4);
+        const forged = await impersonation(20, true);
+        await expect(bob.decryptIncoming(20, forged)).rejects.toMatchObject({
+            code: 'E2EEInitiatorMismatch',
+        });
+        expect(await bob.hasSession('20:1')).toBe(false);
+        await alice.encryptAndSendGroup(20, [peer('bob')], 'group, really alice');
+        const real = server.inbox(20, USERS.bob).slice(-1)[0];
+        expect((await bob.decryptIncoming(20, real)).text).toEqual('group, really alice');
+    });
+
+    test('a sender with no published keys is refused', async () => {
+        const bob = await controller(server, 'bob', new TxwtfE2EEMemoryStore());
+        await bob.ensureIdentity(4);
+        const forged = await impersonation(10, false);
+        forged.sender_id = 99;
+        await expect(bob.decryptIncoming(10, forged)).rejects.toMatchObject({ status: 404 });
+        expect(await bob.hasSession(10)).toBe(false);
     });
 });
 

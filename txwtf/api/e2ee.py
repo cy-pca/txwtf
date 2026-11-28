@@ -7,6 +7,8 @@ client-side X3DH + Double Ratchet implementation relies on:
                                      one-time prekey pool.
 - ``POST   /e2ee/keys/one-time``   — replenish the one-time prekey pool.
 - ``GET    /e2ee/keys/me``         — the caller's own published public keys.
+- ``GET    /e2ee/keys/identity/{user_id}`` — a user's identity keys only
+                                     (no prekeys; consumes nothing).
 - ``GET    /e2ee/keys/{username}`` — fetch another user's X3DH prekey bundle
                                      (consumes one one-time prekey).
 - ``GET/PUT/DELETE /e2ee/backup``  — the passphrase-wrapped PRIVATE key backup
@@ -144,6 +146,18 @@ def get_e2ee_router(
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=user_id) as session:
                 return await e2ee_keys.get_public_keys(session, user_id)
+
+    @router.get("/e2ee/keys/identity/{target_user_id}")
+    async def identity_keys(
+        target_user_id: int,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Return a user's published identity keys by user id (no prekeys,
+        no OPK consumption), for checking an X3DH initiator's identity."""
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_keys.get_identity_keys(session, target_user_id)
 
     @router.get("/e2ee/keys/{username}")
     async def prekey_bundle(
