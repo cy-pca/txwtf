@@ -1243,7 +1243,12 @@ class EmailVerification(SystemObject, table=True):
     attempts: int = Field(default=0)
     max_attempts: int = Field(default=5)
     verified: bool = Field(default=False)
-    verified_at: Optional[datetime] = Field(default=None)
+    # timezone=True as migration h7i8j9k0l2 creates it. Without it,
+    # create_all made a naive column that PostgreSQL refused aware
+    # datetimes for (login 2FA, password reset).
+    verified_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     ip_address: Optional[str] = Field(sa_type=String(64), default=None)
 
 
@@ -1785,6 +1790,31 @@ class Emoji(SystemObject, table=True):
     unicode: Optional[str] = Field(
         default=None, sa_type=String(16), max_length=16
     )  # Unicode emoji
+
+    # This instance's own copy of an image emoji (txwtf/core/emoji_images.py).
+    # ``source_url`` is where the image came from: a Slack export's
+    # emoji.slack-edge.com URL, or the URL its owner gave. Its bytes are
+    # copied once into the storage backend under ``image_storage_key`` and
+    # served by GET /social/emojis/{id}/image, which ``url`` then names.
+    source_url: Optional[str] = Field(
+        default=None, sa_type=String(1024), max_length=1024
+    )
+    image_storage_key: Optional[str] = Field(
+        default=None, sa_type=String(1024), max_length=1024
+    )
+    image_mime_type: Optional[str] = Field(
+        default=None, sa_type=String(32), max_length=32
+    )
+    image_sha256: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    # The last attempt to copy ``source_url`` and, when it failed, why. A
+    # failure holds off another attempt from an image request for a while.
+    image_fetch_attempted_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    image_fetch_error: Optional[str] = Field(
+        default=None, sa_type=String(256), max_length=256
+    )
     description: Optional[str] = Field(
         default=None, sa_type=String(256), max_length=256
     )
@@ -3910,10 +3940,19 @@ class UserSignedPreKey(SystemObject, table=True):
 
     __tablename__ = "user_signed_prekey"
     __table_args__ = (
-        UniqueConstraint("user_id", "key_id", name="uq_user_signed_prekey_user_key"),
+        UniqueConstraint(
+            "user_id",
+            "device_id",
+            "key_id",
+            name="uq_user_signed_prekey_user_device_key",
+        ),
     )
 
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id this prekey belongs to; 1 is the legacy identity.
+    device_id: int = Field(
+        default=1, sa_column=Column(Integer(), nullable=False, server_default="1")
+    )
     key_id: int = Field(default=0)
     # Base64-encoded 32-byte X25519 public prekey.
     public_key: str = Field(sa_type=String(128), max_length=128)
@@ -3935,10 +3974,19 @@ class UserOneTimePreKey(SystemObject, table=True):
 
     __tablename__ = "user_one_time_prekey"
     __table_args__ = (
-        UniqueConstraint("user_id", "key_id", name="uq_user_one_time_prekey_user_key"),
+        UniqueConstraint(
+            "user_id",
+            "device_id",
+            "key_id",
+            name="uq_user_one_time_prekey_user_device_key",
+        ),
     )
 
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id this prekey belongs to; 1 is the legacy identity.
+    device_id: int = Field(
+        default=1, sa_column=Column(Integer(), nullable=False, server_default="1")
+    )
     key_id: int = Field(default=0)
     # Base64-encoded 32-byte X25519 public one-time prekey.
     public_key: str = Field(sa_type=String(128), max_length=128)
@@ -3948,6 +3996,52 @@ class UserOneTimePreKey(SystemObject, table=True):
     )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+
+
+class E2EEDevice(SystemObject, table=True):
+    """One device (one key store) of an account, for multi-device E2EE.
+
+    See docs/roadmap/MULTI_DEVICE_E2EE.md. Each device has its own public
+    identity keys and its own signed and one-time prekeys (rows in
+    ``user_signed_prekey`` / ``user_one_time_prekey`` with this
+    ``device_id``). ``device_id`` is assigned by the server, unique per user
+    and never reused.
+
+    Device 1 is the account's legacy identity: the ``user_identity_key`` row,
+    which the old single-device endpoints keep acting on. A v2 client that
+    holds that identity takes device 1 over by claiming it with a random
+    ``claim_id``; the first claim wins.
+    """
+
+    __tablename__ = "e2ee_device"
+    __table_args__ = (
+        UniqueConstraint("user_id", "device_id", name="uq_e2ee_device_user_device"),
+    )
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    device_id: int = Field(sa_column=Column(Integer(), nullable=False))
+    # Set by the client, shown in device lists.
+    name: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    # Base64-encoded 32-byte Ed25519 public signing key.
+    identity_key_ed25519: str = Field(sa_type=String(128), max_length=128)
+    # Base64-encoded 32-byte X25519 public DH key.
+    identity_key_x25519: str = Field(sa_type=String(128), max_length=128)
+    registration_id: int = Field(default=0)
+    # Comma-separated message formats the device speaks: dr-v1, dr-v2.
+    protocols: str = Field(default="dr-v1", sa_type=String(64), max_length=64)
+    # pending | active | inactive | revoked
+    status: str = Field(default="pending", sa_type=String(16), index=True)
+    # The legacy claim (device 1 only); never returned by the API.
+    claim_id: Optional[str] = Field(default=None, sa_type=String(128), max_length=128)
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+    last_seen_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    revoked_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
 
 

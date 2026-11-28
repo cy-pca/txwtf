@@ -304,6 +304,11 @@ ErrorCode = IntEnum(
         # account. One code for all three, so the response does not say
         # whether the account exists (appended to preserve values).
         "InvalidCredentials",
+        # Multi-device E2EE (appended to preserve values). See
+        # docs/roadmap/MULTI_DEVICE_E2EE.md.
+        "E2EEDeviceNotFound",
+        "E2EEDeviceConflict",
+        "E2EEDeviceLimitExceeded",
     ],
 )
 

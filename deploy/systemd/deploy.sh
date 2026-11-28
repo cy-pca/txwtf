@@ -1,24 +1,33 @@
 #!/bin/bash
 # deploy.sh — deploy a txwtf-cp312 release as the txwtf-backend systemd unit.
 #
-# Streamed over ssh by the deploy workflow (`ssh host 'bash -s -- <version>
-# <label>' < deploy/systemd/deploy.sh`), so the host keeps no source checkout:
-# the backend, its interpreter and every dependency come from the cvcpkg bundle.
+# Runs on the host as the deploy account, from the live release's
+# share/txwtf/deploy/ (an operator's deploy job runs
+# /opt/txwtf/current/share/txwtf/deploy/deploy.sh <version>, for example over
+# SSH behind a forced command), so the host keeps no source checkout: the
+# backend, its interpreter and every dependency come from the cvcpkg bundle.
 #   1. Installs cy-pca/txwtf-cp312==<version> into a fresh prefix under
 #      $PREFIX_ROOT/releases/.
 #   2. Imports txwtf with the bundle's interpreter, so a missing native
-#      dependency fails before anything changes.
-#   3. Runs the release's alembic migrations (share/txwtf/alembic.ini) against
-#      the live database, as the compose deploy does before its restart.
+#      dependency fails before anything changes. Then hands over to the new
+#      release's own deploy.sh, so a change to this script takes effect in the
+#      release that ships it rather than one deploy later.
+#   3. Dumps the database (backup.sh, label pre-deploy, newest 5 kept in
+#      $STATE_DIR/backups), then runs the release's alembic migrations
+#      (share/txwtf/alembic.ini) against the live database, as the compose
+#      deploy does before its restart. A failed dump stops the deploy.
 #   4. Renders the unit from the release's share/txwtf/deploy/, points
 #      $PREFIX_ROOT/current at the release, restarts txwtf-backend and waits for
 #      /health. On failure it points `current` back and restarts the old release.
-#      (Migrations are not rolled back; they are written to be additive.)
+#      (Migrations are not rolled back; they are written to be additive. The
+#      step 3 dump is the way back from one that is not.)
 #
 # Host prerequisites: deploy/systemd/README.md (state directory, txwtf.env,
-# install-services.sh, cvcpkg CLI, atxcf reader token, sudoers).
+# install-services.sh, cvcpkg CLI, sudoers).
 #
 # Usage: deploy.sh <version> [<label>]
+#   TXWTF_DEPLOY_SKIP_BACKUP=1   migrate without the step 3 dump (only when a
+#                                fresh dump exists elsewhere, e.g. a cutover)
 set -euo pipefail
 
 VERSION="${1:?Usage: deploy.sh <version> [<label>]}"
@@ -55,32 +64,59 @@ if [[ -L "$CURRENT" ]]; then
 fi
 log "Previous release: ${PREV_TARGET:-none}"
 
-# --- 1. Install ---
-NEW="$RELEASES/$VERSION-${LABEL:0:12}-$(date +%Y%m%d%H%M%S)"
-log "Installing $COMPONENT==$VERSION into $NEW"
-# cy-pca reads anonymously; a token file, if present, is still passed (for a
-# server that asks for one).
-token=""
-[[ -r "$TOKEN_FILE" ]] && token="$(cat "$TOKEN_FILE")"
-if ! CVCPKG_TOKEN="$token" "$CVCPKG" install "$COMPONENT==$VERSION" \
-        --org cy-pca --prefix "$NEW" 2>&1 | tail -15 | tee -a "$DEPLOY_LOG"; then
-    rm -rf "$NEW"
-    die "cvcpkg install failed; nothing changed"
-fi
 # The unit templates come from the release itself; TXWTF_DEPLOY_TEMPLATES
 # overrides that (the CI rehearsal, and the first deploy of a release built
 # before share/txwtf/deploy existed).
 templates_of() { echo "${TXWTF_DEPLOY_TEMPLATES:-$1/share/txwtf/deploy}"; }
+# This script's own path, absolute (in_env runs commands from /); empty when
+# it was read from stdin.
+SELF=""
+[[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]] && SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+if [[ -n "${TXWTF_DEPLOY_REEXEC:-}" ]]; then
+    # Steps 1 and 2 ran in the deploy.sh that handed over (below).
+    NEW="$TXWTF_DEPLOY_REEXEC"
+    [[ "$NEW" == "$RELEASES"/* && -d "$NEW" && "$NEW" != "$(readlink -f "$CURRENT")" ]] \
+        || die "TXWTF_DEPLOY_REEXEC is not a new release under $RELEASES: $NEW"
+    log "continuing in $NEW's deploy.sh"
+else
+    # --- 1. Install ---
+    NEW="$RELEASES/$VERSION-${LABEL:0:12}-$(date +%Y%m%d%H%M%S)"
+    log "Installing $COMPONENT==$VERSION into $NEW"
+    # cy-pca reads anonymously; a token file, if present, is still passed (for
+    # a server that asks for one).
+    token=""
+    [[ -r "$TOKEN_FILE" ]] && token="$(cat "$TOKEN_FILE")"
+    if ! CVCPKG_TOKEN="$token" "$CVCPKG" install "$COMPONENT==$VERSION" \
+            --org cy-pca --prefix "$NEW" 2>&1 | tail -15 | tee -a "$DEPLOY_LOG"; then
+        rm -rf "$NEW"
+        die "cvcpkg install failed; nothing changed"
+    fi
+fi
 TEMPLATE="$(templates_of "$NEW")/txwtf-backend.service.in"
 [[ -f "$TEMPLATE" ]] || { rm -rf "$NEW"; die "$NEW ships no share/txwtf/deploy (needs a release built with deploy/systemd)"; }
 RUN_PATH="$NEW/bin:/usr/local/bin:/usr/bin:/bin"
 
-# --- 2. Import check, the way the unit runs it ---
-if ! (cd / && env -i PATH="$RUN_PATH" "$NEW/bin/python3.12" -I -c \
-        'import txwtf, txwtf.api, txwtf.__main__; print("txwtf from", txwtf.__file__)' \
-        2>&1 | tail -5 | tee -a "$DEPLOY_LOG"); then
-    rm -rf "$NEW"
-    die "import check failed; nothing changed"
+if [[ -z "${TXWTF_DEPLOY_REEXEC:-}" ]]; then
+    # --- 2. Import check, the way the unit runs it ---
+    if ! (cd / && env -i PATH="$RUN_PATH" "$NEW/bin/python3.12" -I -c \
+            'import txwtf, txwtf.api, txwtf.__main__; print("txwtf from", txwtf.__file__)' \
+            2>&1 | tail -5 | tee -a "$DEPLOY_LOG"); then
+        rm -rf "$NEW"
+        die "import check failed; nothing changed"
+    fi
+
+    # The rest is the new release's business: hand over to its deploy.sh when
+    # it has one that knows how to continue and it differs from this one. Not
+    # when TXWTF_DEPLOY_TEMPLATES is set: that run tests these scripts (the CI
+    # rehearsal) against whatever release it installs.
+    target_sh="$NEW/share/txwtf/deploy/deploy.sh"
+    if [[ -z "${TXWTF_DEPLOY_TEMPLATES:-}" && -f "$target_sh" ]] \
+            && grep -q 'TXWTF_DEPLOY_REEXEC' "$target_sh" \
+            && ! { [[ -n "$SELF" && -f "$SELF" ]] && cmp -s "$SELF" "$target_sh"; }; then
+        log "handing over to $target_sh"
+        exec env TXWTF_DEPLOY_REEXEC="$NEW" bash "$target_sh" "$VERSION" "$LABEL"
+    fi
 fi
 
 # --- 3. Migrations ---
@@ -127,6 +163,30 @@ asyncio.run(main())
 PY
 )" || fail_migrations
 log "database: $DB_STATE"
+
+# The dump before migrating (an empty database has nothing to keep). backup.sh
+# comes from the release's templates, or from beside this script when the
+# release is older than backup.sh.
+backup_script() {
+    local c
+    for c in "$(templates_of "$NEW")/backup.sh" "${SELF:+$(dirname "$SELF")/backup.sh}"; do
+        [[ -n "$c" && -f "$c" ]] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+if [[ "$DB_STATE" != empty ]]; then
+    if [[ "${TXWTF_DEPLOY_SKIP_BACKUP:-}" == 1 ]]; then
+        log "WARNING: TXWTF_DEPLOY_SKIP_BACKUP=1: migrating without a pre-deploy dump"
+    else
+        BACKUP_SH="$(backup_script)" || { rm -rf "$NEW"; die "no backup.sh to dump the database with; nothing changed"; }
+        if ! in_env env TXWTF_STATE_DIR="$STATE_DIR" TXWTF_SERVICES_ROOT="$PREFIX_ROOT/services" \
+                TXWTF_BACKUP_KEEP=5 bash "$BACKUP_SH" pre-deploy 2>&1 | tail -5 | tee -a "$DEPLOY_LOG"; then
+            rm -rf "$NEW"
+            die "pre-deploy dump failed; nothing changed"
+        fi
+    fi
+fi
+
 case "$DB_STATE" in
     empty)
         # init-db also writes the default avatar into TXWTF_STORAGE_PATH, which

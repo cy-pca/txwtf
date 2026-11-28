@@ -80,6 +80,7 @@ from txwtf.core.events import (
     get_event_bus,
 )
 from txwtf.core.codes import ErrorCode, PermissionCode, SystemLogEventCode
+from txwtf.core import emoji_images
 from txwtf.core.errors import SocialError
 from txwtf.core.upload_access import upload_url_for
 
@@ -3121,7 +3122,13 @@ async def cancel_promotion(
     from sqlalchemy import update
 
     if promotion is not None:
-        promotion.expires_at = now
+        # End it at the start of the current second, not at `now` itself.
+        # MySQL keeps DATETIME to whole seconds and rounds the fraction, so
+        # `now` at hh:mm:27.6 is stored as hh:mm:28, and _get_active_promotion
+        # (expires_at > now) would still find the cancelled promotion for up
+        # to half a second. The truncated value is never later than `now` on
+        # any backend.
+        promotion.expires_at = now.replace(microsecond=0)
         session.add(promotion)
 
     stmt = (
@@ -4881,10 +4888,13 @@ async def create_custom_emoji(
     if existing is not None:
         raise ValueError(f"An emoji named ':{name}:' already exists.")
 
+    # The image is copied into this instance's storage on its first request
+    # (emoji_images.load_emoji_image) or by ``txwtf copy-emoji-images``.
     emoji = Emoji(
         name=name,
         shortcode=name,
         url=image_url or None,
+        source_url=image_url or None,
         unicode=unicode_char or None,
         description=(description.strip() if description else None),
         added_by_user_id=user_id,
@@ -4998,11 +5008,12 @@ async def update_custom_emoji(
 
     if image_url is not None:
         image_url = image_url.strip()
-        if image_url and not (
-            image_url.startswith("http://") or image_url.startswith("https://")
-        ):
-            raise ValueError("Emoji image URL must be an http(s) URL.")
-        emoji.url = image_url or None
+        if not emoji_images.is_unchanged_image_url(emoji, image_url):
+            if image_url and not (
+                image_url.startswith("http://") or image_url.startswith("https://")
+            ):
+                raise ValueError("Emoji image URL must be an http(s) URL.")
+            emoji_images.set_image_source(emoji, image_url or None)
 
     if unicode_char is not None:
         emoji.unicode = unicode_char or None
@@ -5264,10 +5275,12 @@ async def admin_update_emoji(
     if emoji is None:
         return None
 
-    if image_url is not None:
+    if image_url is not None and not emoji_images.is_unchanged_image_url(
+        emoji, image_url
+    ):
         if not image_url.startswith(("http://", "https://")):
             raise ValueError("image_url must be http or https")
-        emoji.url = image_url
+        emoji_images.set_image_source(emoji, image_url)
 
     if unicode_char is not None:
         emoji.unicode = unicode_char
@@ -5557,8 +5570,15 @@ async def import_slack_emojis(
     ``emoji_map`` is Slack's ``{name: value}`` mapping where ``value`` is either
     an image URL (``https://emoji.slack-edge.com/...``) or an ``alias:other``
     reference to another emoji. Image emojis are created as custom emojis owned
-    by ``user_id``; aliases are created pointing at the same image as their
-    target when that target is known. Existing names are skipped.
+    by ``user_id``; aliases get the same image as their target when that target
+    is known. Existing names are skipped.
+
+    Each image is downloaded and stored in this instance's storage
+    (:mod:`txwtf.core.emoji_images`), so the emoji is served from here, never
+    from Slack. An emoji whose image can't be downloaded or stored is not
+    created and is reported in ``errors``. At most
+    :data:`~txwtf.core.emoji_images.MAX_IMPORT_IMAGES` emojis are created per
+    call; importing the same export again carries on with the rest.
 
     Returns ``{"created": [...], "skipped": [...], "errors": [...]}``.
     """
@@ -5577,7 +5597,7 @@ async def import_slack_emojis(
             return None
         _seen.add(name)
         value = emoji_map.get(name)
-        if not value:
+        if not value or not isinstance(value, str):
             return None
         if value.startswith("alias:"):
             return resolve_url(value.split(":", 1)[1], _seen)
@@ -5585,6 +5605,9 @@ async def import_slack_emojis(
             return value
         return None
 
+    # (name, source URL) for every emoji to create, in the export's order.
+    wanted: List[Tuple[str, str]] = []
+    wanted_names: Set[str] = set()
     for raw_name, value in emoji_map.items():
         name = _normalize_emoji_name(raw_name)
         if not name or not EMOJI_NAME_PATTERN.match(name):
@@ -5594,25 +5617,70 @@ async def import_slack_emojis(
         if not image_url:
             errors.append({"name": name, "error": "no image url"})
             continue
+        if name in wanted_names:
+            # Two export names that normalize to one (``Foo`` and ``foo``).
+            skipped.append(name)
+            continue
         existing = await get_emoji_by_name(session, name)
         if existing is not None:
             skipped.append(name)
             continue
-        session.add(
-            Emoji(
-                name=name,
-                shortcode=name,
-                url=image_url,
-                description="Imported from Slack",
-                added_by_user_id=user_id,
-                enabled=True,
-                custom=True,
-                owner_user_id=user_id,
+        if len(wanted) >= emoji_images.MAX_IMPORT_IMAGES:
+            errors.append(
+                {
+                    "name": name,
+                    "error": "import limit reached; import the file again "
+                    "for the rest",
+                }
             )
+            continue
+        wanted.append((name, image_url))
+        wanted_names.add(name)
+
+    fetched = await emoji_images.fetch_emoji_images(url for _, url in wanted)
+    # Aliases share their target's URL: store each image once.
+    stored_by_url: Dict[str, Any] = {}
+    new_emojis: List[Emoji] = []
+    now = datetime.now(timezone.utc)
+    for name, image_url in wanted:
+        image = fetched[image_url]
+        if isinstance(image, emoji_images.EmojiImageError):
+            errors.append({"name": name, "error": str(image)})
+            continue
+        if image_url not in stored_by_url:
+            try:
+                stored_by_url[image_url] = await emoji_images.store_emoji_image(
+                    image, name, user_id
+                )
+            except emoji_images.EmojiImageError as exc:
+                stored_by_url[image_url] = exc
+        stored = stored_by_url[image_url]
+        if isinstance(stored, emoji_images.EmojiImageError):
+            errors.append({"name": name, "error": str(stored)})
+            continue
+        emoji = Emoji(
+            name=name,
+            shortcode=name,
+            source_url=image_url,
+            image_storage_key=stored.storage_key,
+            image_mime_type=image.mime_type,
+            image_sha256=stored.checksum,
+            image_fetch_attempted_at=now,
+            description="Imported from Slack",
+            added_by_user_id=user_id,
+            enabled=True,
+            custom=True,
+            owner_user_id=user_id,
         )
+        session.add(emoji)
+        new_emojis.append(emoji)
         created.append(name)
 
-    if created:
+    if new_emojis:
+        # ``url`` names this instance's copy, which needs the row's id.
+        await session.flush()
+        for emoji in new_emojis:
+            emoji.url = emoji_images.emoji_image_path(emoji.id)
         await session.commit()
     return {"created": created, "skipped": skipped, "errors": errors}
 

@@ -8,8 +8,14 @@ increments it on every wrong code and burns the code once it reaches
 Guarded like the other column additions: fresh deployments get their schema
 from SQLModel metadata (``txwtf init-db``), so the column may already exist.
 
-Revision ID: m6n7o8
-Revises: l5m6n7
+This was ``m6n7o8`` on l5m6n7 until the emoji port. The old repository's
+``m6n7o8`` (emoji_local_image_copy) already ran on tx.wtf, so that id and the
+merge ``n7o8p9`` keep their old meaning, and this migration follows the merge.
+Its ids leave the old repository's letter sequence so a later migration there
+can't take them.
+
+Revision ID: c1a0e7
+Revises: n7o8p9
 Create Date: 2026-11-16
 """
 
@@ -19,8 +25,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "m6n7o8"
-down_revision: Union[str, None] = "l5m6n7"
+revision: str = "c1a0e7"
+down_revision: Union[str, None] = "n7o8p9"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

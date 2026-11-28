@@ -34,7 +34,7 @@ from fastapi import (
     Header,
     Request,
 )
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -43,6 +43,7 @@ from txwtf.core.model import PostVisibility
 from txwtf.core.model import PostGoneReason
 from txwtf.core import social
 from txwtf.core import links
+from txwtf.core import emoji_images
 from txwtf.core.storage import get_storage_backend, StoredFile
 from txwtf.core.codes import PermissionCode
 
@@ -654,6 +655,43 @@ def _read_resumable_meta(meta_path: Path, user_id: int) -> Dict[str, Any]:
         # Do not leak existence of other users' sessions.
         raise HTTPException(404, "Upload session not found")
     return meta
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    """Whether an ``If-None-Match`` header names ``etag`` (RFC 9110 13.1.2).
+
+    Comparison is weak: a ``W/`` prefix is ignored, and ``*`` matches any.
+    """
+    if not if_none_match:
+        return False
+    for candidate in if_none_match.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == etag:
+            return True
+    return False
+
+
+async def _emoji_image_or_502(loading):
+    """Await an emoji image load, turning a failed copy into a 502.
+
+    ``no-store`` keeps the failure out of caches, and ``Retry-After`` says
+    when a new attempt will be made.
+    """
+    try:
+        return await loading
+    except emoji_images.EmojiImageError as exc:
+        headers = {"Cache-Control": "no-store"}
+        if exc.retry_after:
+            headers["Retry-After"] = str(exc.retry_after)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Emoji image unavailable: {exc}",
+            headers=headers,
+        )
 
 
 def _content_url_for(file_id: int) -> str:
@@ -7385,6 +7423,9 @@ def create_social_router(
             "name": emoji.name,
             "shortcode": emoji.shortcode,
             "url": emoji.url,
+            # Where an image emoji's picture was copied from (``url`` names
+            # this instance's copy once it has one).
+            "source_url": emoji.source_url,
             "unicode": emoji.unicode,
             "description": emoji.description,
             "custom": emoji.custom,
@@ -7590,22 +7631,65 @@ def create_social_router(
 
                 return _emoji_to_dict(emoji)
 
+    # Copies an emoji's image on its first request; one per app, so concurrent
+    # requests for the same emoji share a download (see EmojiImageCopies).
+    emoji_copies = emoji_images.EmojiImageCopies(engine)
+
     @router.get(
         "/emojis/{emoji_id}/image",
         summary="Serve a custom emoji image",
     )
-    async def get_emoji_image(emoji_id: int):
+    async def get_emoji_image(emoji_id: int, request: Request):
         """Serve the image for an image-backed emoji.
 
         Public (no auth) so rendered post HTML can reference it directly. For
         unicode (standard) emojis there is no image, so a 404 is returned.
+
+        The bytes are this instance's own copy (txwtf/core/emoji_images.py),
+        so the response carries this instance's CORS headers and a browser
+        client on another origin can read its pixels. An emoji whose image is
+        still only off-site is copied on this request; it is never answered
+        with a redirect off-site. A copy that fails is a 502 with Retry-After.
         """
+        headers = {
+            # The URL is stable but the owner may change the image, so
+            # browsers revalidate (cheaply, by ETag) after a day.
+            "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if_none_match = request.headers.get("if-none-match")
         async with map_txwtf_errors():
             async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 emoji = await social.get_emoji_by_id(session, emoji_id)
-                if emoji is None or not emoji.url or not emoji.enabled:
+                if emoji is None or not emoji.enabled:
                     raise HTTPException(status_code=404, detail="Emoji image not found")
-                return RedirectResponse(url=emoji.url, status_code=302)
+                if emoji.image_storage_key and emoji.image_sha256:
+                    etag = f'"{emoji.image_sha256}"'
+                    if _etag_matches(if_none_match, etag):
+                        return Response(
+                            status_code=304, headers={**headers, "ETag": etag}
+                        )
+                has_copy = bool(emoji.image_storage_key)
+                if has_copy:
+                    image = await _emoji_image_or_502(
+                        emoji_images.load_emoji_image(session, emoji)
+                    )
+                elif emoji_images.remote_source(emoji) is None:
+                    raise HTTPException(status_code=404, detail="Emoji image not found")
+            if not has_copy:
+                # Outside this request's session: the download may be slow.
+                image = await _emoji_image_or_502(emoji_copies.load(emoji_id))
+
+        if image is None:
+            raise HTTPException(status_code=404, detail="Emoji image not found")
+        if _etag_matches(if_none_match, image.etag):
+            return Response(status_code=304, headers={**headers, "ETag": image.etag})
+        return Response(
+            content=image.data,
+            media_type=image.mime_type,
+            headers={**headers, "ETag": image.etag},
+        )
 
     @router.post(
         "/emojis/import/slack",

@@ -106,7 +106,8 @@ by default.
 
 Storage is a plain `traffic_series` table (series, label set, tier, bucket start, count, sum, min,
 max), indexed on series, tier and bucket start. It works on SQLite, MySQL and PostgreSQL, and needs
-nothing new in the deploy. See [Decisions](#decisions) for a time-series extension.
+nothing new in the deploy. The databases come from cvcpkg (section 9). See
+[Decisions](#decisions) for a time-series extension.
 
 ### 4. Admin API
 
@@ -186,6 +187,34 @@ A public interface for general figures. Owner decision, 2026-11-15.
 - sublevels makes its live user count public (D14). If it uses the same field names, a page can
   show the TX.WTF instance and the hubs on one host together.
 
+### 9. Databases from cvcpkg from the start
+
+Owner direction, 2026-11-15: lean on cvcpkg's database packages from the start. This follows the
+2026-10-19 decision to run prod under systemd from a cvcpkg prefix, with no Docker. The unit
+templates and `deploy/systemd/install-services.sh` from atx-crypto-club/txwtf#300 already install
+cvcpkg's PostgreSQL and Valkey, and the systemd-rehearsal workflow runs them on a clean host.
+
+Packages on cvcpkg.org, checked 2026-11-15 (linux x86_64 and arm64):
+
+| Role | Package | Version |
+|---|---|---|
+| PostgreSQL | `postgresql-server`, `postgresql-client` | 18.4+cvc.3 |
+| Valkey (counters, HyperLogLogs, the cross-node merge) | `valkey` | 9.1.2+cvc.1 |
+| SQLite (single-node instances, unit tests) | `sqlite` | 3.49.1+cvc.6 |
+| MySQL dialect | `mariadb-server` | 11.4.13+cvc.1 |
+
+- Traffic analytics is built and tested against these versions, not the Docker images. TA2's
+  rollup and retention tests run on cvcpkg's PostgreSQL 18.4 and Valkey, in the systemd rehearsal
+  or a lane like it.
+- CI's integration lanes still start their databases from Docker images (`mysql:8.0` and the
+  Valkey image in `ci.yaml`, and PostgreSQL through compose). Moving them to the cvcpkg packages
+  belongs to the hermetic-deploy work. The traffic lanes start on cvcpkg either way.
+- Prod still runs `postgres:16-alpine` until the cutover. Going from 16 to 18.4 needs a dump and
+  restore (or `pg_upgrade`) in a downtime window, already an open item in the txwtf workstream.
+  Nothing here depends on 18-only features, so TA1 can ship before the cutover.
+- With the deploy on cvcpkg, the Docker images' TimescaleDB question goes away, and TimescaleDB
+  becomes one more recipe ([Decisions](#decisions)).
+
 ## Privacy
 
 Addresses and locations are personal data. Before this ships:
@@ -208,7 +237,7 @@ Addresses and locations are personal data. Before this ships:
    batched writes, refusal reasons, WebSocket and federation counters, GeoIP reload.
 2. **TA2, series and rollups.** In-memory counters, the 10 s flush, cross-node merge, the
    `traffic_series` table, the rollup job, the three retention types, and `request_logs` cut to
-   30 days.
+   30 days. Tested on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2 (section 9).
 3. **TA3, admin API** and SDK methods, with tests on SQLite and PostgreSQL.
 4. **TA4, SPA Traffic tab** with Playwright coverage.
 5. **TA5, nicotina admin document**, after nicotina's admin screens exist
@@ -228,17 +257,22 @@ The owner's answers of 2026-11-15:
 - **Series names: not settled yet.** The table in section 2 is a proposal. Where the shared list
   lives (here, sublevels' roadmap, or a small shared spec both cite) is open too.
 - **Storage: a plain table.** A PostgreSQL time-series extension (TimescaleDB) is welcome if it
-  doesn't make the deploy much more complex. As of this writing it would:
-  - `docker-compose.production.yml` runs `postgres:16-alpine`; Timescale's pg16 image could replace
-    it, which is a small change.
-  - `docker-compose.cluster.yml` runs `bitnamilegacy/postgresql:16` with replication, and that image
-    has no TimescaleDB.
-  - The hermetic cvcpkg deployments planned next would need a TimescaleDB package.
-  - The features that would help most here (continuous aggregates, compression) are under the
-    Timescale License, not Apache 2.0. That matters after the project's move to permissively
-    licensed infrastructure (Valkey, SeaweedFS).
+  doesn't make the deploy much more complex. With the databases from cvcpkg (section 9), it is a
+  `timescaledb` recipe in cy-pca/cvcpkg, built against `postgresql-server` 18.4 with its
+  `pg_config` and installed into the same prefix (`lib/postgresql/`,
+  `share/postgresql/extension/`). That needs:
+  - `postgresql-server` to ship its server headers. The 18.4+cvc.3 package keeps `pg_config` and
+    `lib/postgresql/`, but its file list leaves out `include/postgresql/server/`, which extensions
+    compile against. That means a new revision, or a `-dev` split.
+  - A TimescaleDB release that supports PostgreSQL 18 (not checked).
+  - `shared_preload_libraries = 'timescaledb'` in the `postgresql.conf` written by
+    `install-services.sh`.
+  - A license choice. An Apache-only build (`-DAPACHE_ONLY=ON`) gives hypertables and
+    `time_bucket`. Continuous aggregates and compression, which would help most here, are under
+    the Timescale License. That matters after the project's move to permissively licensed
+    infrastructure (Valkey, SeaweedFS).
 
-  So the table is the only requirement, and the code keeps the extension optional: revisit it if
+  So the table is the only requirement, and the code keeps the extension optional. Revisit it if
   `traffic_series` grows too large for plain indexes.
 - **Raw request log retention: in the retention policy**, 30 days once rollups exist, with the tier
   defaults in section 3.

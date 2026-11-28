@@ -39,6 +39,12 @@ env:
   # install. Everything except "postgres": psycopg2 has no Linux wheel and the
   # runners have no libpq-dev; the Docker test images install --all-extras.
   TEST_EXTRAS: "s3 geo sim tui mail perf kafka sftp"
+  # When PyPI cuts a download short (ChunkedEncodingError, IncompleteRead),
+  # Poetry resumes it with a Range request up to this many times instead of
+  # failing `poetry install`; its default is 0 (requests.max-retries). The
+  # install commands also run under .github/scripts/retry.sh, which reruns
+  # the whole command when it still fails.
+  POETRY_REQUESTS_MAX_RETRIES: "3"
 
 jobs:
   # =============================================================================
@@ -88,8 +94,8 @@ jobs:
           [ -n "${BLACK_VERSION}" ] || { echo "::error::poetry.lock has no black package"; exit 1; }
           python3 -m venv .venv-lint
           source .venv-lint/bin/activate
-          pip install --upgrade pip
-          pip install "black==${BLACK_VERSION}"
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install "black==${BLACK_VERSION}"
           black --version
 
       - name: Check formatting
@@ -102,7 +108,7 @@ jobs:
       - name: txwtf-client installs standalone
         run: |
           python3 -m venv .venv-client
-          .venv-client/bin/pip install --quiet ./clients/python
+          .github/scripts/retry.sh .venv-client/bin/pip install --quiet ./clients/python
           .venv-client/bin/python -c "import txwtf_client; txwtf_client.TxwtfClient('http://localhost'); print('txwtf-client', txwtf_client.__version__, 'ws:', txwtf_client.HAS_WEBSOCKETS)"
           .venv-client/bin/pip list --format=freeze
 
@@ -173,9 +179,11 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install --upgrade pip
-          pip install poetry
-          poetry install --with dev --extras "$TEST_EXTRAS"
+          # retry.sh reruns an install that a cut-short PyPI download failed;
+          # `poetry install` is idempotent against the same .venv.
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
 
       - name: Run unit tests (no external dependencies)
         env:
@@ -274,8 +282,8 @@ jobs:
         if: always()
         # Tolerate a full Actions storage quota: a blocked coverage upload must
         # not fail the (required) Unit Tests job and wedge every merge. The
-        # image-artifact churn that fills the quota is handled by the reduced
-        # retention + the cleanup-test-image job in this same workflow.
+        # test image no longer travels as an artifact (see
+        # .github/scripts/ensure-test-image.sh), so this is the only upload.
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -303,28 +311,26 @@ jobs:
           sudo rm -rf /tmp/txwtf-uploads 2>/dev/null || rm -rf /tmp/txwtf-uploads || true
 
   # =============================================================================
-  # Build test image ONCE per run, share it with every image-consuming lane.
+  # Build the test image early, on whichever host picks this job up.
   # =============================================================================
   build-image:
     name: Build test image
     timeout-minutes: 90
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
     # integration-postgres / integration-seaweedfs-s3 / frontend-tests all run the
-    # IDENTICAL Dockerfile.test-suite image. They used to EACH `docker compose
-    # build` it against the one shared Docker daemon on a self-hosted host; two
-    # builds unpacking the same base layer into the containerd content store at
-    # the same instant died with
-    #   failed to open writer: ref moby/1/... locked ... unavailable
-    # and a cancelled build orphaned a lease the next build then hit. The
-    # per-host flock meant to serialise this had escape hatches (build "anyway"
-    # on a 30-min wait timeout; "unserialised" if the lock dir was missing) so
-    # it still collided under load. Building the image exactly once here and
-    # handing it to the lanes as a docker-save artifact removes every concurrent
-    # build. The image excludes the app tree (compose bind-mounts .:/app at
-    # runtime) so it is a stable deps/browser environment, not a per-commit
-    # artifact. Runs on every event (frontend-tests, which is not master-gated,
-    # consumes it) and is intentionally NOT gated on unit-tests so the frontend
-    # lane is not queued behind the multi-hour backend suite.
+    # identical Dockerfile.test-suite image, and each calls
+    # .github/scripts/ensure-test-image.sh before starting containers. A lane on
+    # this job's host finds the image this job built; a lane on another host
+    # builds it there once (serialised per host, see the script). On
+    # GitHub-hosted runners every job is a fresh VM, so each lane builds its own.
+    # The image used to reach the lanes as a ~1 GB docker-save artifact, which
+    # counts against Actions storage while the repository is private, and on
+    # the project's runners cost ~8 min here and ~5 min in each lane.
+    # The image excludes the app tree (compose bind-mounts .:/app at runtime), so
+    # it is a stable deps/browser environment, not a per-commit artifact. Runs on
+    # every event (frontend-tests, which is not master-gated, needs it) and is
+    # intentionally NOT gated on unit-tests so the frontend lane is not queued
+    # behind the multi-hour backend suite.
     env:
       TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
     steps:
@@ -344,10 +350,10 @@ jobs:
 
       - name: Prune docker cache (self-hosted runner disk hygiene)
         run: |
-          # This is now the ONLY heavy build in the run and lands on a host
-          # whose docker storage can be a size-bounded tmpfs; reclaim old garbage
-          # first so a cold build does not ENOSPC. Mirrors the consumer lanes;
-          # does not touch buildx/volumes an active lane may be using.
+          # The build lands on a host whose docker storage can be a
+          # size-bounded tmpfs; reclaim old garbage first so a cold build does
+          # not ENOSPC. Mirrors the consumer lanes; does not touch
+          # buildx/volumes an active lane may be using.
           docker container prune -f --filter "until=2h" 2>/dev/null || true
           docker image prune -af --filter "until=24h" 2>/dev/null || true
 
@@ -355,91 +361,17 @@ jobs:
         run: |
           # Generated by run-tests.sh, never committed. Regeneration is
           # idempotent. The generated backend/test-runner services carry an
-          # explicit `image: ${TXWTF_TEST_IMAGE:-...}` tag so the build below,
-          # the docker-save, and each lane's docker-load all name one image.
+          # explicit `image: ${TXWTF_TEST_IMAGE:-...}` tag so the build below
+          # and every lane name one image.
           ./scripts/run-tests.sh --generate-only
 
-      - name: Build test image (the only docker build in the run)
+      - name: Build test image
         timeout-minutes: 75
         run: |
-          # Serialise against a build from a DIFFERENT run sharing this host (a
-          # concurrent PR): they still race shared base layers in the containerd
-          # content store even though the final tags differ. This is now the
-          # ONLY docker build in the run, so contention is rare -- BUT it must
-          # actually serialise: when the lock dir was missing the job fell back
-          # to "unserialised", a concurrent build then starved I/O (a 14-minute
-          # apt step) and the whole thing blew past the step timeout.
-          #
-          # So ENSURE the lock dir exists (root:docker 2775 so both runner users
-          # can share it) even on a runner where the tmpfiles.d unit has not run,
-          # and make the lock file group-readable so the second user's O_RDONLY
-          # flock works under any umask. Best-effort: needs sudo; the
-          # unserialised branch remains only as a last resort.
-          sudo install -d -m 2775 -g docker /run/lock/txwtf 2>/dev/null \
-            || mkdir -p /run/lock/txwtf 2>/dev/null || true
-          LOCK=/run/lock/txwtf/image-build.lock
-          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
-          chmod g+rw "$LOCK" 2>/dev/null || true
-          if [ -r "$LOCK" ]; then
-            # Wait up to 20m for another run's build to finish, then fail clean
-            # (never build unserialised on timeout). 20m wait + a cold build fit
-            # inside the 75-minute step.
-            exec 9<"$LOCK"
-            flock -w 1200 9 || { echo "::error::could not acquire $LOCK within 20m"; exit 1; }
-          else
-            echo "::notice::shared build lock $LOCK unavailable; building unserialised"
-          fi
-          # backend and test-runner share one image tag, so a single build
-          # produces the image every service and lane uses.
-          #
-          # The lock only serialises txwtf's own builds; other repos' runners
-          # share this Docker daemon. When one of them exports the same base
-          # layer at the same moment, containerd fails ours with "failed to
-          # open writer: ref moby/... locked ... unavailable" (#282's run
-          # 40184796702). That race is transient, so retry it; any other
-          # failure is real.
-          set -o pipefail
-          for attempt in 1 2 3; do
-            if docker compose -f docker-compose.test-suite.yml build backend 2>&1 \
-                 | tee "$CI_SCRATCH/build.log"; then
-              break
-            fi
-            if [ "$attempt" = 3 ] || ! grep -q 'failed to open writer: ref .* locked' "$CI_SCRATCH/build.log"; then
-              exit 1
-            fi
-            echo "::warning::containerd content-store race (attempt $attempt); retrying"
-            sleep 20
-          done
-
-      - name: Export image to a shareable artifact
-        run: |
-          # Stage under CI_SCRATCH (per-user, per-job, on the ramdisk, removed
-          # in Cleanup) -- NOT a fixed /tmp path: two runner services on one
-          # host run as different users (tfx, github-runner) and share /tmp, so
-          # a fixed path collides cross-user (EACCES) and lets concurrent lanes
-          # clobber each other's tar; and / is not for CI (it filled up).
-          # gzip -1 keeps the multi-GB save small on the tmpfs and over the
-          # wire; docker load reads the gzip transparently.
-          mkdir -p "$CI_SCRATCH/txwtf-img"
-          docker save "$TXWTF_TEST_IMAGE" | gzip -1 > "$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
-          ls -lh "$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
-
-      - name: Upload test image
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-suite-image-${{ github.run_id }}
-          path: ${{ env.CI_SCRATCH }}/txwtf-img/test-suite-image.tar.gz
-          # Backstop only: the cleanup-test-image job deletes this artifact as
-          # soon as the consumer lanes finish, so it normally lives just for the
-          # duration of the run. retention-days caps it at 1 day if that cleanup
-          # job never runs (e.g. the whole run is cancelled mid-flight).
-          retention-days: 1
-          # overwrite so "Re-run all jobs" (same run_id, so same artifact name)
-          # replaces the prior attempt's artifact instead of failing this
-          # required job with a 409 name conflict.
-          overwrite: true
-          # Already gzip-compressed above; skip the redundant zip pass.
-          compression-level: 0
+          # Serialised per host and retried on the containerd content-store
+          # race; the lanes call the same script, so a lane on this host finds
+          # the image and a lane on another host builds its own once.
+          .github/scripts/ensure-test-image.sh
 
       - name: Cleanup
         if: always()
@@ -479,7 +411,7 @@ jobs:
       # project (compose targets containers by project label) isolates them.
       COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
       # Must match the build-image job's tag so the generated compose resolves
-      # backend/test-runner to the image we docker-load below (no rebuild).
+      # backend/test-runner to the image ensure-test-image.sh provides.
       TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
     steps:
       - name: Prune docker cache (self-hosted runner disk hygiene)
@@ -531,30 +463,14 @@ jobs:
           # || true` hid failures. Regeneration is idempotent.
           ./scripts/run-tests.sh --generate-only
 
-      - name: Download prebuilt test image
-        uses: actions/download-artifact@v4
-        with:
-          name: test-suite-image-${{ github.run_id }}
-          path: ${{ env.CI_SCRATCH }}/txwtf-img
-
-      - name: Load prebuilt test image
+      - name: Make sure the test image is on this host
+        timeout-minutes: 75
         run: |
-          # The build-image job built and docker-saved the identical image once.
-          # Load it so the compose `up`/`run` below find backend/test-runner
-          # present and never build (no `--build` is passed anywhere) -- which is
-          # what removes the concurrent-build content-store races. Serialise the
-          # load on the same host lock as the build: concurrent lanes on one
-          # shared daemon ingest the SAME layer blobs into the containerd content
-          # store at once, which can surface the very "ref ... locked" error a
-          # concurrent build would. CI_SCRATCH is per-job so lanes never
-          # clobber each other's tar. Compose resolves `image:` to TXWTF_TEST_IMAGE.
-          IMG="$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
-          LOCK=/run/lock/txwtf/image-build.lock
-          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
-          if [ -r "$LOCK" ]; then exec 9<"$LOCK"; flock -w 600 9 || echo "::notice::load lock wait timed out; loading anyway"; fi
-          docker load -i "$IMG"
-          docker image inspect "$TXWTF_TEST_IMAGE" >/dev/null
-          rm -f "$IMG"
+          # Already here when build-image ran on this host; otherwise built here
+          # once, serialised per host (.github/scripts/ensure-test-image.sh).
+          # Compose resolves `image:` to TXWTF_TEST_IMAGE, and nothing below
+          # passes --build.
+          .github/scripts/ensure-test-image.sh
 
       - name: Start services
         run: |
@@ -675,9 +591,11 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install --upgrade pip
-          pip install poetry
-          poetry install --with dev --extras "$TEST_EXTRAS"
+          # retry.sh reruns an install that a cut-short PyPI download failed;
+          # `poetry install` is idempotent against the same .venv.
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
 
       - name: Start Redis for registry tests
         run: |
@@ -771,11 +689,13 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install --upgrade pip
-          pip install poetry
-          poetry install --with dev --extras "$TEST_EXTRAS"
+          # retry.sh reruns an install that a cut-short PyPI download failed;
+          # `poetry install` is idempotent against the same .venv.
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
           # Ensure MySQL driver is installed
-          pip install aiomysql cryptography
+          .github/scripts/retry.sh pip install aiomysql cryptography
 
       - name: Start MySQL container
         run: |
@@ -875,7 +795,7 @@ jobs:
       # xdist workers, each with its own database (see integration-postgres).
       PYTEST_WORKERS: "4"
       # The seaweedfs overlay only ADDS services and overrides test-runner env;
-      # the backend/test-runner image is the same one build-image produced.
+      # the backend/test-runner image is the same one the other lanes use.
       TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
     steps:
       - name: Prune docker cache (self-hosted runner disk hygiene)
@@ -916,23 +836,14 @@ jobs:
           # || true` hid failures. Regeneration is idempotent.
           ./scripts/run-tests.sh --generate-only
 
-      - name: Download prebuilt test image
-        uses: actions/download-artifact@v4
-        with:
-          name: test-suite-image-${{ github.run_id }}
-          path: ${{ env.CI_SCRATCH }}/txwtf-img
-
-      - name: Load prebuilt test image
+      - name: Make sure the test image is on this host
+        timeout-minutes: 75
         run: |
-          # Same image as every other lane (the seaweedfs overlay does not
-          # rebuild it). Serialised load from CI_SCRATCH -- see integration-postgres.
-          IMG="$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
-          LOCK=/run/lock/txwtf/image-build.lock
-          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
-          if [ -r "$LOCK" ]; then exec 9<"$LOCK"; flock -w 600 9 || echo "::notice::load lock wait timed out; loading anyway"; fi
-          docker load -i "$IMG"
-          docker image inspect "$TXWTF_TEST_IMAGE" >/dev/null
-          rm -f "$IMG"
+          # Already here when build-image ran on this host; otherwise built here
+          # once, serialised per host (.github/scripts/ensure-test-image.sh).
+          # Compose resolves `image:` to TXWTF_TEST_IMAGE, and nothing below
+          # passes --build.
+          .github/scripts/ensure-test-image.sh
 
       - name: Start the backing services and SeaweedFS
         run: |
@@ -1063,7 +974,7 @@ jobs:
       # Unique compose project per lane (see integration-postgres for rationale).
       COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
       # Match the build-image job's tag so the generated compose resolves
-      # backend/test-runner to the image we docker-load below (no rebuild).
+      # backend/test-runner to the image ensure-test-image.sh provides.
       TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
     steps:
       - name: Prune docker cache (self-hosted runner disk hygiene)
@@ -1115,35 +1026,28 @@ jobs:
           # Regeneration is idempotent, so just run it and let it fail loudly.
           ./scripts/run-tests.sh --generate-only
 
-      - name: Download prebuilt test image
+      - name: Make sure the test image is on this host
         if: steps.check_frontend.outputs.has_tests == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: test-suite-image-${{ github.run_id }}
-          path: ${{ env.CI_SCRATCH }}/txwtf-img
-
-      - name: Load prebuilt test image
-        if: steps.check_frontend.outputs.has_tests == 'true'
+        timeout-minutes: 75
         run: |
-          # The build-image job built and docker-saved the identical image once.
-          # Load it so the compose `up`/`run` below find backend/test-runner
-          # present and never build (no `--build` is passed anywhere) -- which is
-          # what removes the concurrent-build content-store races that killed
-          # this lane in ~4 minutes. Serialised load from CI_SCRATCH on the same
-          # host lock as the build -- see integration-postgres for the rationale.
-          IMG="$CI_SCRATCH/txwtf-img/test-suite-image.tar.gz"
-          LOCK=/run/lock/txwtf/image-build.lock
-          [ -e "$LOCK" ] || ( : > "$LOCK" ) 2>/dev/null || true
-          if [ -r "$LOCK" ]; then exec 9<"$LOCK"; flock -w 600 9 || echo "::notice::load lock wait timed out; loading anyway"; fi
-          docker load -i "$IMG"
-          docker image inspect "$TXWTF_TEST_IMAGE" >/dev/null
-          rm -f "$IMG"
+          # Already here when build-image ran on this host; otherwise built here
+          # once, serialised per host (.github/scripts/ensure-test-image.sh).
+          # Compose resolves `image:` to TXWTF_TEST_IMAGE, and nothing below
+          # passes --build.
+          .github/scripts/ensure-test-image.sh
 
       - name: Start backend services
         if: steps.check_frontend.outputs.has_tests == 'true'
         timeout-minutes: 10
         run: |
-          docker compose -f docker-compose.test-suite.yml up -d
+          # Only the backend (compose starts what it depends on). A bare
+          # `up -d` also started test-runner, whose default command is
+          # `pytest tests/`: the whole Python suite ran against this
+          # PostgreSQL alongside the backend, and its schema setup raced the
+          # backend's create_all (#11's run 45137947698: the backend exited
+          # with a duplicate CREATE TYPE wallettype). The Playwright step runs
+          # test-runner itself, with `run --rm`.
+          docker compose -f docker-compose.test-suite.yml up -d backend
           sleep 20
 
       - name: Wait for backend
@@ -1373,41 +1277,3 @@ jobs:
           fi
 
           echo "::notice::All required jobs passed"
-
-  # =============================================================================
-  # Cleanup - delete this run's 1.2 GB test-suite-image artifact once the lanes
-  # that consume it have finished. The image only needs to exist to hand the
-  # built container from build-image to the integration/frontend lanes DURING
-  # the run; retaining it afterwards is what filled the org's Actions storage
-  # quota (~13 GB of accumulated per-run images). Deleting it here keeps
-  # steady-state image storage at ~0.
-  #
-  # Trade-off: a delayed "Re-run failed jobs" of a consumer lane can no longer
-  # download the image (it is gone) -- use "Re-run all jobs", which rebuilds it.
-  # =============================================================================
-  cleanup-test-image:
-    name: Delete test image artifact
-    needs: [integration-postgres, integration-seaweedfs-s3, frontend-tests]
-    if: always()
-    timeout-minutes: 10
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
-    permissions:
-      actions: write
-    steps:
-      - name: Delete this run's test-suite-image artifact
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const name = `test-suite-image-${context.runId}`;
-            const arts = await github.paginate(
-              github.rest.actions.listWorkflowRunArtifacts,
-              { owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId, per_page: 100 }
-            );
-            const mine = arts.filter(a => a.name === name);
-            if (mine.length === 0) { core.info(`No ${name} artifact to delete.`); return; }
-            for (const a of mine) {
-              await github.rest.actions.deleteArtifact({
-                owner: context.repo.owner, repo: context.repo.repo, artifact_id: a.id,
-              });
-              core.info(`Deleted artifact ${a.name} (id ${a.id}, ${a.size_in_bytes} bytes).`);
-            }
