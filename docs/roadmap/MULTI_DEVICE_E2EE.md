@@ -1,11 +1,12 @@
 # Multi-device end-to-end encrypted DMs
 
-> **Status: design, not started.** The goal is encrypted DMs that can be read and written from
+> **Status: design agreed, not started.** The owner accepted every recommendation (D1-D11) on
+> 2026-11-28. W0 is in progress in cy-pca/txwtf#19. The goal is encrypted DMs that can be read and written from
 > every client that supports them, all at once: the tx.wtf web app, nicotina, the sublevels app
 > (which mounts nicotina's `dm` component), the browser builds of those, and a phone beside a
 > desktop. Today one device per account can read new messages. The nicotina components design
 > found this limit (cy-pca/nicotina#46, `docs/COMPONENTS.md` section 4.1, decision CD-8); this
-> note is the protocol change it asks txwtf for. The questions for the owner are in
+> note is the protocol change it asks txwtf for. The owner's answers are in
 > [Decisions](#decisions).
 >
 > **Related:** [ENCRYPTED_MESSAGING.md](../ENCRYPTED_MESSAGING.md) (the scheme as built),
@@ -536,9 +537,10 @@ with the v2 verbs and on one without.
 
 ## Decisions
 
-The owner's calls. Each has a recommendation; nothing is built until these are answered.
+**Answered 2026-11-28: the owner took every recommendation below as it stands.** The rest of the
+note already assumes these answers.
 
-| # | Question | Recommendation |
+| # | Question | Decided (as recommended) |
 |---|---|---|
 | D1 | Per-device identity keys signed by an account key (this note), or Signal's older model: one identity shared by every device, with per-device prekeys and sessions? | **Per-device keys and an account key.** Revoking a device then means something without changing the account's identity, and the AK can later be kept off some devices without a protocol change. Today's identity becomes the AK, so the safety number doesn't change |
 | D2 | Which devices hold the account key? | **Every active device, and the backup.** Any device can approve a new one. The cost: revoking a device that held it means rotating the AK (5.4). The stricter choice is AK only in the backup and on devices the user marks, so adding a device needs the passphrase or one of those |
