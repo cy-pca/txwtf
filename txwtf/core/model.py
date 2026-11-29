@@ -4045,6 +4045,63 @@ class E2EEDevice(SystemObject, table=True):
     )
 
 
+class UserAccountKey(SystemObject, table=True):
+    """An account's key and its signed device list (multi-device E2EE).
+
+    See docs/roadmap/MULTI_DEVICE_E2EE.md. ``account_key_ed25519`` (AK) signs
+    the device list; ``account_box_x25519`` (ABK) is the account's
+    non-ratcheted sealing key. For an account that had a legacy identity they
+    start out as device 1's identity keys, so its fingerprint and media grants
+    carry over. Only public keys are stored.
+
+    ``device_list`` is the signed statement exactly as the client sent it (a
+    JSON string), so clients can check ``device_list_signature`` over the same
+    bytes. ``rotations`` is a JSON list of signed account-key rotations.
+    """
+
+    __tablename__ = "user_account_key"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_user_account_key_user"),)
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    # Base64-encoded 32-byte Ed25519 public key (AK).
+    account_key_ed25519: str = Field(sa_type=String(128), max_length=128)
+    # Base64-encoded 32-byte X25519 public key (ABK).
+    account_box_x25519: str = Field(sa_type=String(128), max_length=128)
+    device_list: str = Field(sa_type=Text())
+    # Base64-encoded Ed25519 signature by the AK over the list.
+    device_list_signature: str = Field(sa_type=String(256), max_length=256)
+    device_list_version: int = Field(default=0)
+    rotations: str = Field(default="[]", sa_type=Text())
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+    updated_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class E2EEDeviceMessage(SystemObject, table=True):
+    """An opaque blob left for one of an account's own devices.
+
+    Used to link a device (the AK and ABK, boxed to the new device's identity
+    key). Deleted once fetched, or after a day.
+    """
+
+    __tablename__ = "e2ee_device_message"
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id it is for.
+    device_id: int = Field(sa_column=Column(Integer(), nullable=False))
+    # The device that left it, when the sender named one.
+    sender_device_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer(), nullable=True)
+    )
+    body: str = Field(sa_type=Text())
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now(), index=True)
+    )
+
+
 class UserKeyBackup(SystemObject, table=True):
     """Passphrase-wrapped backup of a user's PRIVATE key bundle.
 
