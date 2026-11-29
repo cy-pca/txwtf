@@ -475,9 +475,12 @@ group message is granted to every current participant. See
   the small/medium groups the product targets).
 - **Per-device identity.** There is no automatic multi-device restore in the
   browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
-  The server registers several devices per account and keeps their signed list
-  (phases S1-S2 above), but messages are still sealed for device 1 only until
-  phases S3 and W1 of `docs/roadmap/MULTI_DEVICE_E2EE.md`.
+  One identity per account means one device can read new messages: a second
+  identity wipes the first's prekeys, and two copies restored from one backup
+  fork the ratchet. The server registers several devices per account and keeps
+  their signed list (phases S1-S2 above), but messages are still sealed for
+  device 1 only until phases S3 and W1 of
+  [roadmap/MULTI_DEVICE_E2EE.md](roadmap/MULTI_DEVICE_E2EE.md).
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.

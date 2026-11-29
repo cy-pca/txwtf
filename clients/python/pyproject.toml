@@ -1,7 +1,7 @@
 [project]
 name = "txwtf-client"
 # Released in step with txwtf (tests/test_version_consistency.py checks this).
-version = "0.5.0"
+version = "0.6.0"
 description = "Async Python client for the txwtf API"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
