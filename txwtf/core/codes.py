@@ -309,6 +309,12 @@ ErrorCode = IntEnum(
         "E2EEDeviceNotFound",
         "E2EEDeviceConflict",
         "E2EEDeviceLimitExceeded",
+        # Multi-device E2EE phase S2: account keys, signed device lists and
+        # device messages (appended to preserve values).
+        "E2EEAccountNotFound",
+        "E2EEDeviceListInvalid",
+        "E2EEDeviceListStale",
+        "E2EEDeviceMessageLimitExceeded",
     ],
 )
 

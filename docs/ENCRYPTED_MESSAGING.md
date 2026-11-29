@@ -218,9 +218,9 @@ an account (one key store: a browser profile, one handle in a libcvc store
 file) gets its own identity keys, SPK and OPKs, and a server-assigned
 `device_id` that is unique per user and never reused. The account's existing
 identity is **device 1**: the endpoints above keep acting on it unchanged, so
-today's single-device clients work as before. Nothing sends to other devices
-yet; account keys, signed device lists, `?devices=all` and `dr-v2` sends come in
-S2 and S3.
+today's single-device clients work as before. Account keys, signed device lists
+and `?devices=all` are S2 (next section); `dr-v2` sends to other devices come in
+S3.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -258,6 +258,99 @@ Migration `c1a0ea` adds `e2ee_device` (one row per device: keys,
 `user_identity_key` row in as device 1 (`active`, `dr-v1`), and adds
 `device_id` (default 1) to `user_signed_prekey` and `user_one_time_prekey`,
 whose unique keys become `(user_id, device_id, key_id)`.
+
+## Server API — account keys and signed device lists (multi-device, phase S2)
+
+The account key (**AK**, Ed25519) signs the account's list of devices; the
+account box key (**ABK**, X25519) is the account's non-ratcheted sealing key.
+For an account with a legacy identity they are device 1's identity keys, so the
+safety number and media grants don't change. A device is `active` (served to
+peers) only once a signed list names it. Messages are still sealed for device 1
+only until S3.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `PUT` | `/e2ee/account` | Set the AK, ABK and a signed device list: the first upload, an AK rotation, or a reset |
+| `PUT` | `/e2ee/account/devices` | Upload a newer list signed by the current AK |
+| `GET` | `/e2ee/account` | The caller's AK, ABK, list (as sent), signature, version and rotations |
+| `GET` | `/e2ee/account/{username}` | The same for any user; consumes nothing |
+| `GET` | `/e2ee/keys/{username}?devices=all` | Every active device's bundle plus the account (null if it has none); one OPK per device; `&device_ids=2,5` limits it |
+| `DELETE` | `/e2ee/devices/{device_id}` | Revoke a device without the AK |
+| `POST` | `/e2ee/devices/{device_id}/messages` | Leave an opaque blob (`body`, optional `from_device_id`) for one of the caller's own devices |
+| `GET` | `/e2ee/devices/{device_id}/messages` | Fetch the blobs waiting for that device, which deletes them |
+
+**The device list** is a JSON statement, uploaded as a string:
+
+```json
+{"v": 1, "user_id": 7, "version": 3, "account_box_x25519": "<b64>",
+ "devices": [{"device_id": 1, "identity_key_ed25519": "<b64>",
+              "identity_key_x25519": "<b64>"}],
+ "revoked": [4]}
+```
+
+- `device_list_signature` is Ed25519 by the AK over the ASCII prefix
+  `txwtf-e2ee-device-list-v1:` followed by the statement's UTF-8 bytes exactly
+  as uploaded. The server stores and serves that string unchanged, so clients
+  verify the same bytes and need no canonical JSON. The prefix keeps an AK
+  signature (the AK starts out as device 1's identity key, which also signs its
+  SPKs) from passing for anything else.
+- The list signs the ABK too (`account_box_x25519`), so a server can't swap the
+  key media grants are sealed to.
+- `version` must be higher than the stored list's.
+- Each listed device must be a registered device of the account, not revoked,
+  with the keys it registered.
+- `revoked` is cumulative: it must name every device that is revoked once the
+  list applies. That means devices already revoked (signed or not) and devices
+  taken off since the last list. A pending device on neither stays pending.
+- Listed devices become `active`; devices in `revoked` become `revoked`.
+
+**The first upload**: if the account has a device 1, the AK and ABK must be its
+`identity_key_ed25519` and `identity_key_x25519` (409 `E2EEIdentityMismatch`
+otherwise). An account without a legacy identity picks its own.
+
+**Later uploads** to `PUT /e2ee/account` with the same AK are list updates
+that may also change the ABK, since the new list signs it.
+`PUT /e2ee/account/devices` keeps the ABK as it is.
+
+**Rotating the AK** (a revoked device held it) needs `rotation`:
+`{"statement": "<JSON>", "old_signature", "new_signature"}`, where the
+statement is
+`{"v": 1, "user_id", "from": "<old AK>", "to": "<new AK>", "account_box_x25519":
+"<new ABK>", "device_list_version": <the new list's version>}`. Both keys sign
+`txwtf-e2ee-account-key-rotation-v1:` followed by its bytes. Rotations are kept
+in order and served with the account.
+
+**`reset: true`** (every device and the backup lost) accepts any new AK. The
+list may name only pending devices. Every other device must be in `revoked`,
+and is revoked. Earlier rotations are dropped. The version still has to go up.
+
+**Revoking** a device, by a signed list or `DELETE /e2ee/devices/{id}`:
+
+- deletes its signed and one-time prekeys and its waiting device messages;
+- leaves it out of `?devices=all`;
+- refuses its key uploads. Its id is never given to another device.
+
+When the revoked device is device 1, the legacy endpoints stop for the account:
+`GET /e2ee/keys/{username}`, `/e2ee/keys/me` and `/e2ee/keys/identity/{id}`
+answer 404, and `POST /e2ee/keys`, `/e2ee/keys/one-time` and the legacy claim are
+refused. Undelivered message key rows aren't per device until S3, so they stay.
+
+**A new legacy identity** (`POST /e2ee/keys` with a different identity, from an
+old client that lost its store) on an account with a list puts device 1 back to
+`pending`: v1 peers still reach it through the old bundle, and v2 peers do again
+once a list names its new keys.
+
+**Device messages** are for linking (design section 5.2): blobs of at most 64
+KiB, at most 32 waiting per device, deleted when fetched or after 24 hours. The
+target and `from_device_id` must be live devices of the caller. Device ids are
+per account, so another account's id is 404.
+
+New error codes: `E2EEAccountNotFound` (404), `E2EEDeviceListInvalid` (400),
+`E2EEDeviceListStale` (409), `E2EEDeviceMessageLimitExceeded` (409).
+
+Migration `c1a0eb` adds `user_account_key` (one row per user: AK, ABK, the list
+string, its signature and version, rotations as JSON) and
+`e2ee_device_message`.
 
 ## Server API — encrypted DM store & transport (Phase E2)
 
@@ -384,9 +477,9 @@ group message is granted to every current participant. See
   browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
   One identity per account means one device can read new messages: a second
   identity wipes the first's prekeys, and two copies restored from one backup
-  fork the ratchet. The server can register several devices per account
-  (phase S1 above), but messages are still sealed for device 1 only until
-  phases S2-S3 and W1 of
+  fork the ratchet. The server registers several devices per account and keeps
+  their signed list (phases S1-S2 above), but messages are still sealed for
+  device 1 only until phases S3 and W1 of
   [roadmap/MULTI_DEVICE_E2EE.md](roadmap/MULTI_DEVICE_E2EE.md).
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
@@ -405,6 +498,14 @@ group message is granted to every current participant. See
   rotation leaving other devices alone (the legacy identity-rotation wipe
   included), the device-1 claim (first wins, second 409), the device cap, and
   auth.
+- `tests/test_e2ee_account.py` — multi-device phase S2: migration `c1a0eb`;
+  the first AK and ABK must be device 1's unless `reset`; bad signature, wrong
+  AK, wrong account, mismatched keys and stale versions refused; signed and
+  unsigned revocation (prekeys gone, `revoked` cumulative, device 1 ending the
+  legacy endpoints); AK rotation with both signatures; reset; a legacy identity
+  rotation putting device 1 back to pending; `?devices=all` with one OPK per
+  device and `device_ids`; device messages (fetch once, size and count caps,
+  expiry); auth.
 - `tests/test_e2ee_dm.py` — Phase E2 send + list, `recipient_keys` coverage,
   non-participant rejection, paid-content gating, legacy plaintext hiding at
   cutover, `is_encrypted` exposure on the conversation list, and group

@@ -50,6 +50,7 @@ from txwtf.core.errors import E2EEError
 from txwtf.core.model import (
     E2EEDevice,
     User,
+    UserAccountKey,
     UserIdentityKey,
     UserKeyBackup,
     UserOneTimePreKey,
@@ -294,6 +295,26 @@ async def _add_one_time_prekeys(
     return added
 
 
+async def _has_account(session: AsyncSession, user_id: int) -> bool:
+    return (
+        await session.exec(
+            select(UserAccountKey.id).where(UserAccountKey.user_id == user_id)
+        )
+    ).first() is not None
+
+
+async def _legacy_device_revoked(session: AsyncSession, user_id: int) -> bool:
+    device = await get_device(session, user_id, LEGACY_DEVICE_ID)
+    return device is not None and device.status == "revoked"
+
+
+def _legacy_revoked_error() -> E2EEError:
+    return E2EEError(
+        ErrorCode.E2EEDeviceNotFound,
+        "Device 1 (this account's legacy identity) has been revoked.",
+    )
+
+
 async def _sync_legacy_device(
     session: AsyncSession, identity: UserIdentityKey, *, identity_rotated: bool
 ) -> E2EEDevice:
@@ -316,6 +337,10 @@ async def _sync_legacy_device(
         if identity_rotated:
             # A new identity is a new device 1; an old claim was on the old one.
             device.claim_id = None
+            # Its new keys aren't on the account's signed device list (S2), so
+            # it waits, like any new device, until a list names them.
+            if await _has_account(session, identity.user_id):
+                device.status = "pending"
     device.last_seen_at = _now()
     session.add(device)
     return device
@@ -354,6 +379,8 @@ async def publish_identity(
     )
     _validate_registration_id(registration_id)
     spk_key_id, spk_public, spk_sig = _validate_signed_prekey(signed_prekey)
+    if await _legacy_device_revoked(session, user_id):
+        raise _legacy_revoked_error()
 
     existing = await get_identity(session, user_id)
     identity_rotated = (
@@ -411,6 +438,8 @@ async def add_one_time_prekeys(
     Duplicate ``key_id`` values (already present for this user) are skipped so
     the operation is idempotent on retry.
     """
+    if prekeys and await _legacy_device_revoked(session, user_id):
+        raise _legacy_revoked_error()
     added = await _add_one_time_prekeys(session, user_id, LEGACY_DEVICE_ID, prekeys)
     if do_commit:
         await session.commit()
@@ -452,7 +481,7 @@ async def get_prekey_bundle(
     """
     row = await _resolve_user(session, user)
     identity = await get_identity(session, row.id)
-    if identity is None:
+    if identity is None or await _legacy_device_revoked(session, row.id):
         raise E2EEError(
             ErrorCode.E2EEKeysNotFound,
             "User has not published encryption keys.",
@@ -521,7 +550,7 @@ async def get_identity_keys(
     """
     row = await _resolve_user(session, user)
     identity = await get_identity(session, row.id)
-    if identity is None:
+    if identity is None or await _legacy_device_revoked(session, row.id):
         raise E2EEError(
             ErrorCode.E2EEKeysNotFound,
             "User has not published encryption keys.",

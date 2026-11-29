@@ -18,6 +18,14 @@ client-side X3DH + Double Ratchet implementation relies on:
 - ``GET    /e2ee/devices``         — the caller's devices.
 - ``POST   /e2ee/devices/{id}/keys`` — rotate one device's signed prekey or add
                                      to its one-time prekeys.
+- ``DELETE /e2ee/devices/{id}``    — revoke a device without the account key.
+- ``POST/GET /e2ee/devices/{id}/messages`` — opaque blobs for one of the
+                                     caller's own devices (linking).
+- ``PUT    /e2ee/account``         — set the account key, box key and a signed
+                                     device list (first time, rotation, reset).
+- ``PUT    /e2ee/account/devices`` — upload a newer signed device list.
+- ``GET    /e2ee/account[/{username}]`` — an account's key and signed list.
+- ``GET    /e2ee/keys/{username}?devices=all`` — every active device's bundle.
 
 The single-device ``/e2ee/keys`` endpoints act on device 1 (see
 docs/roadmap/MULTI_DEVICE_E2EE.md).
@@ -70,6 +78,10 @@ _ERROR_STATUS = {
     ErrorCode.E2EEDeviceNotFound: 404,
     ErrorCode.E2EEDeviceConflict: 409,
     ErrorCode.E2EEDeviceLimitExceeded: 409,
+    ErrorCode.E2EEAccountNotFound: 404,
+    ErrorCode.E2EEDeviceListInvalid: 400,
+    ErrorCode.E2EEDeviceListStale: 409,
+    ErrorCode.E2EEDeviceMessageLimitExceeded: 409,
 }
 
 
@@ -174,12 +186,32 @@ def get_e2ee_router(
     @router.get("/e2ee/keys/{username}")
     async def prekey_bundle(
         username: str,
+        devices: str = Query(None, description="'all' for every device's bundle"),
+        device_ids: str = Query(None, description="with devices=all: e.g. 2,5"),
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
-        """Fetch a user's X3DH prekey bundle, consuming one one-time prekey."""
+        """Fetch a user's X3DH prekey bundle, consuming one one-time prekey.
+
+        Without ``devices`` it is device 1's bundle, as before. With
+        ``devices=all`` it is every active device's bundle (one OPK consumed
+        per device) plus the account key and signed device list;
+        ``device_ids`` limits it to those devices.
+        """
+        from txwtf.core import e2ee_account
+
         user_id = token_payload["user_id"]
+        if devices is not None and devices != "all":
+            raise HTTPException(status_code=400, detail="devices must be 'all'")
+        if devices is None and device_ids is not None:
+            raise HTTPException(status_code=400, detail="device_ids needs devices=all")
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=user_id) as session:
+                if devices == "all":
+                    return await e2ee_account.get_device_bundles(
+                        session,
+                        username,
+                        device_ids=e2ee_account.parse_device_ids(device_ids),
+                    )
                 return await e2ee_keys.get_prekey_bundle(session, username)
 
     @router.put("/e2ee/backup")
@@ -348,6 +380,153 @@ def get_e2ee_router(
                     signed_prekey=body.get("signed_prekey"),
                     one_time_prekeys=prekeys,
                 )
+
+    @router.delete("/e2ee/devices/{device_id}")
+    async def revoke_device(
+        device_id: int,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Revoke one of the caller's devices without the account key.
+
+        The server stops serving and accepting keys for it at once. A signed
+        device list without it (``PUT /e2ee/account/devices``, with it in
+        ``revoked``) should follow.
+        """
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                device = await e2ee_account.revoke_device_unsigned(
+                    session, user_id, device_id
+                )
+                return await e2ee_keys.serialize_device(session, device)
+
+    @router.post("/e2ee/devices/{device_id}/messages")
+    async def leave_device_message(
+        device_id: int,
+        body: dict,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Leave an opaque blob for one of the caller's own devices.
+
+        Body: ``{"body": "<opaque, e.g. a crypto_box>", "from_device_id": 1}``
+        (``from_device_id`` optional). Kept until fetched, or a day.
+        """
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_account.leave_device_message(
+                    session,
+                    user_id,
+                    device_id,
+                    body=body.get("body"),
+                    from_device_id=body.get("from_device_id"),
+                )
+
+    @router.get("/e2ee/devices/{device_id}/messages")
+    async def take_device_messages(
+        device_id: int,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Fetch, and delete, the blobs waiting for one of the caller's devices."""
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return {
+                    "messages": await e2ee_account.take_device_messages(
+                        session, user_id, device_id
+                    )
+                }
+
+    @router.put("/e2ee/account")
+    async def put_account(
+        body: dict,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Set the caller's account key (AK), box key (ABK) and device list.
+
+        Body::
+
+            {
+              "account_key_ed25519": "<b64>", "account_box_x25519": "<b64>",
+              "device_list": "<the signed JSON statement, as a string>",
+              "device_list_signature": "<b64 Ed25519 by the AK>",
+              "reset": false,                  # optional (section 8.3)
+              "rotation": {"statement": "...", # only when the AK changes
+                           "old_signature": "<b64>", "new_signature": "<b64>"}
+            }
+
+        The first time, the AK and ABK must be device 1's identity keys
+        (if the account has one), unless ``reset``.
+        """
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_account.put_account(
+                    session,
+                    user_id,
+                    account_key_ed25519=body.get("account_key_ed25519"),
+                    account_box_x25519=body.get("account_box_x25519"),
+                    device_list=body.get("device_list"),
+                    device_list_signature=body.get("device_list_signature"),
+                    reset=body.get("reset") is True,
+                    rotation=body.get("rotation"),
+                )
+
+    @router.put("/e2ee/account/devices")
+    async def put_device_list(
+        body: dict,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Upload a newer device list signed by the caller's account key.
+
+        Body: ``{"device_list": "<JSON string>", "device_list_signature":
+        "<b64>"}``. Devices on it become active; devices in its ``revoked``
+        become revoked.
+        """
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_account.put_device_list(
+                    session,
+                    user_id,
+                    device_list=body.get("device_list"),
+                    device_list_signature=body.get("device_list_signature"),
+                )
+
+    @router.get("/e2ee/account")
+    async def my_account(
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """The caller's account key, box key, signed device list and rotations."""
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_account.get_account(session, user_id)
+
+    @router.get("/e2ee/account/{username}")
+    async def user_account(
+        username: str,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """A user's account key and signed device list, consuming nothing."""
+        from txwtf.core import e2ee_account
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_account.get_account(session, username)
 
     # ------------------------------------------------------------------ #
     # Encrypted direct messages (Phase E2).                              #
