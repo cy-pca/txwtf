@@ -81,6 +81,20 @@ class _E2EEMediaHTTPTest(unittest.IsolatedAsyncioTestCase):
     def _auth(token):
         return {"Authorization": f"Bearer {token}"}
 
+    @staticmethod
+    async def _get_stored(ac, url):
+        """GET a file's bytes from the URL the API returned for it.
+
+        On the filesystem backend that is an app path, served through
+        ``ac``. On the S3 backend it is a presigned URL on the storage
+        host, which the in-process client can't reach, so fetch it over
+        the network, without the session token.
+        """
+        if url.startswith(("http://", "https://")):
+            async with AsyncClient() as storage:
+                return await storage.get(url)
+        return await ac.get(url)
+
 
 class TestE2EEMedia(_E2EEMediaHTTPTest):
     async def test_encrypted_upload_roundtrips_and_bytes_are_unchanged(self):
@@ -128,7 +142,7 @@ class TestE2EEMedia(_E2EEMediaHTTPTest):
 
                 # The stored bytes are the exact ciphertext — the server never
                 # decrypted, transcoded, or otherwise touched them.
-                r = await ac.get(url)
+                r = await self._get_stored(ac, url)
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.content, ciphertext)
 
@@ -153,7 +167,7 @@ class TestE2EEMedia(_E2EEMediaHTTPTest):
                 self.assertFalse(data["downsampled"])
                 self.assertEqual(data["file_size"], len(ciphertext))
 
-                r = await ac.get(data["url"])
+                r = await self._get_stored(ac, data["url"])
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.content, ciphertext)
 

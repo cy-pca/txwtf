@@ -4,6 +4,7 @@ from typing import Optional, List
 from decouple import config
 
 from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine
 
 from sqlmodel import create_engine, SQLModel, Session
@@ -14,6 +15,18 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 # ``get_session(engine, user_id=SYSTEM_USER_ID)``; nothing in the package
 # relies on get_session's default (tests/test_session_principal.py).
 SYSTEM_USER_ID = 0
+
+
+def db_backend(db) -> str:
+    """The backend a database URL or engine names: ``"sqlite"``,
+    ``"postgresql"``, ``"mysql"``, ``"mariadb"``...
+
+    Read from the URL's scheme, never by searching the whole URL: a SQLite
+    file path or a database name can contain "mysql" or "postgresql". CI's
+    per-job scratch directory for the MySQL lane does, and searching the URL
+    once sent ``SET FOREIGN_KEY_CHECKS`` to SQLite.
+    """
+    return make_url(getattr(db, "url", db)).get_backend_name()
 
 
 def is_missing_schema(exc: BaseException) -> bool:
@@ -62,8 +75,9 @@ def get_engine(
 
     # For SQLite, use NullPool to avoid connection issues with in-memory databases
     # and StaticPool for shared memory databases
+    backend = db_backend(db_url)
     pool_kwargs = {}
-    if "sqlite" in db_url:
+    if backend == "sqlite":
         if ":memory:" in db_url or "mode=memory" in db_url or "file::memory:" in db_url:
             # For in-memory databases, use StaticPool to keep a single connection alive
             from sqlalchemy.pool import StaticPool
@@ -97,7 +111,7 @@ def get_engine(
     )
 
     # Add SQLite optimizations if using SQLite
-    if "sqlite" in db_url:
+    if backend == "sqlite":
         event.listen(engine.sync_engine, "connect", _set_sqlite_pragma)
 
     return engine
@@ -114,9 +128,9 @@ async def reset_db(engine: AsyncEngine) -> None:
     Note: This only drops tables/schema, it does not recreate them.
     Call init_db() after this to recreate tables.
     """
-    db_url = str(engine.url)
+    backend = db_backend(engine)
     async with engine.begin() as conn:
-        if "postgresql" in db_url:
+        if backend == "postgresql":
             # Terminate other connections to avoid deadlocks
             await conn.execute(text("""
                 SELECT pg_terminate_backend(pid)
@@ -128,7 +142,7 @@ async def reset_db(engine: AsyncEngine) -> None:
             await conn.execute(text("DROP SCHEMA public CASCADE"))
             await conn.execute(text("CREATE SCHEMA public"))
             await conn.execute(text("GRANT ALL ON SCHEMA public TO public"))
-        elif "mysql" in db_url or "mariadb" in db_url:
+        elif backend in ("mysql", "mariadb"):
             # MySQL enforces FK constraints and cannot sort tables for DROP
             # when an unresolvable FK cycle exists (e.g. user <-> objectmetadata).
             # SQLModel.metadata.drop_all() raises CircularDependencyError before
@@ -156,18 +170,19 @@ async def ensure_system_user(engine: AsyncEngine) -> None:
     logger = logging.getLogger(__name__)
 
     db_url = str(engine.url)
+    backend = db_backend(engine)
     logger.info(f"ensure_system_user: Creating system user for {db_url[:50]}...")
 
     # Use a single connection for both check and insert to avoid transaction issues
     async with engine.begin() as conn:
-        if "sqlite" in db_url:
+        if backend == "sqlite":
             # For SQLite, use INSERT OR IGNORE
             result = await conn.execute(text("""
                     INSERT OR IGNORE INTO "user" (id, username, email, password, name, enabled, is_admin, email_verified, is_monetized, read_level)
                     VALUES (0, '__system__', 'system@localhost', '', 'System', 1, 1, 1, 0, -3)
                 """))
             logger.info(f"ensure_system_user: SQLite INSERT result: {result.rowcount}")
-        elif "mysql" in db_url or "mariadb" in db_url:
+        elif backend in ("mysql", "mariadb"):
             # MySQL/MariaDB quote identifiers with backticks (no ON CONFLICT;
             # use INSERT IGNORE for idempotency on duplicate-key).
             #
@@ -199,7 +214,7 @@ async def ensure_system_user(engine: AsyncEngine) -> None:
             )
 
         # Verify the user was created
-        is_mysql = "mysql" in db_url or "mariadb" in db_url
+        is_mysql = backend in ("mysql", "mariadb")
         user_tbl = "`user`" if is_mysql else '"user"'
         verify_result = await conn.execute(
             text(f"SELECT id, username FROM {user_tbl} WHERE id = 0")

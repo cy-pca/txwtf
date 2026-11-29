@@ -192,6 +192,49 @@ class TestPublishAndFetch(_E2EEHTTPTest):
                 r = await ac.get(f"/e2ee/keys/{bob_name}")
                 self.assertEqual(r.status_code, 404, r.text)
 
+    async def test_identity_lookup_by_id_consumes_nothing(self):
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            alice, alice_token, alice_name = await self._register_and_login(manager)
+            bob, bob_token, _ = await self._register_and_login(manager)
+
+            payload = make_key_material(num_one_time=2)
+            async with get_client(manager.app, self._auth(alice_token)) as ac:
+                r = await ac.post("/e2ee/keys", json=payload)
+                self.assertEqual(r.status_code, 200, r.text)
+
+            async with get_client(manager.app, self._auth(bob_token)) as ac:
+                for _ in range(3):
+                    r = await ac.get(f"/e2ee/keys/identity/{alice['id']}")
+                    self.assertEqual(r.status_code, 200, r.text)
+                keys = r.json()
+                self.assertEqual(keys["user_id"], alice["id"])
+                self.assertEqual(keys["username"], alice_name)
+                self.assertEqual(keys["registration_id"], 4242)
+                self.assertEqual(
+                    keys["identity_key_ed25519"], payload["identity_key_ed25519"]
+                )
+                self.assertEqual(
+                    keys["identity_key_x25519"], payload["identity_key_x25519"]
+                )
+                # Identity keys only: no prekeys leave with it.
+                self.assertNotIn("signed_prekey", keys)
+                self.assertNotIn("one_time_prekey", keys)
+
+                # Bob has published nothing; an unknown id is a 404 too.
+                r = await ac.get(f"/e2ee/keys/identity/{bob['id']}")
+                self.assertEqual(r.status_code, 404, r.text)
+                r = await ac.get("/e2ee/keys/identity/999999")
+                self.assertEqual(r.status_code, 404, r.text)
+
+            # Three lookups later, alice's pool is untouched.
+            async with get_client(manager.app, self._auth(alice_token)) as ac:
+                r = await ac.get("/e2ee/keys/me")
+                self.assertEqual(r.json()["available_one_time_prekeys"], 2)
+
+            async with get_client(manager.app) as ac:
+                r = await ac.get(f"/e2ee/keys/identity/{alice['id']}")
+                self.assertIn(r.status_code, (401, 403))
+
     async def test_top_up_one_time_prekeys_is_idempotent(self):
         async with LifespanManager(self._app, startup_timeout=30) as manager:
             _, token, _ = await self._register_and_login(manager)

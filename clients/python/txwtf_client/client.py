@@ -3399,11 +3399,27 @@ class SocialAPI:
         ``url`` returned by :meth:`upload_encrypted_file`). The caller is
         responsible for decrypting the returned ciphertext with the file key
         recovered from the E2EE message body.
+
+        A path, or a URL on the API server's own origin, is fetched with the
+        session token. Any other URL, such as the presigned object-storage
+        link a server on the S3 backend returns, is fetched without it: the
+        presigned URL carries its own authorization, S3 refuses a request
+        with two, and the session token must not go to another host.
         """
-        headers = {}
-        if self.client.token:
-            headers["Authorization"] = f"Bearer {self.client.token}"
-        response = await self.client.client.get(url, headers=headers)
+        target = httpx.URL(url)
+        api = self.client.client.base_url
+        if target.is_absolute_url and (
+            target.scheme,
+            target.host,
+            target.port,
+        ) != (api.scheme, api.host, api.port):
+            async with httpx.AsyncClient(timeout=self.client.client.timeout) as storage:
+                response = await storage.get(url)
+        else:
+            headers = {}
+            if self.client.token:
+                headers["Authorization"] = f"Bearer {self.client.token}"
+            response = await self.client.client.get(url, headers=headers)
         response.raise_for_status()
         return response.content
 
@@ -5789,6 +5805,14 @@ class E2EEAPI:
     async def get_prekey_bundle(self, username: str) -> Dict[str, Any]:
         """Fetch a local user's X3DH prekey bundle (consumes one one-time prekey)."""
         return await self.client.request("GET", f"/e2ee/keys/{username}")
+
+    async def get_identity_keys(self, user_id: int) -> Dict[str, Any]:
+        """Return a local user's published identity keys by user id.
+
+        No prekeys and no OPK consumption: for checking that an X3DH
+        initiator's identity is the sender's published one.
+        """
+        return await self.client.request("GET", f"/e2ee/keys/identity/{int(user_id)}")
 
     # -- Passphrase-wrapped private-key backup ----------------------------
 

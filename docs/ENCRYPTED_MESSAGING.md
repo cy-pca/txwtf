@@ -91,6 +91,12 @@ reply turn) combined with symmetric-key sending/receiving chains (a KDF chain
 per message). Each message header carries the sender's current ratchet public
 key and message counters so out-of-order / skipped messages can be handled.
 
+Decrypting is transactional: the ratchet steps run on a copy of the session,
+which replaces it only once the AEAD has opened the message, and a skipped
+message key is deleted only after it has opened its message. A forged or
+corrupted header throws and leaves the session as it was. libcvc's
+`cvc::net::E2eeStore` does the same on the same wire format.
+
 ### Group DMs (design)
 
 Group conversations use **Sender Keys**: each member maintains a sender-key
@@ -129,6 +135,49 @@ The opt-in flow is implemented as a thin controller module plus glue in the SPA:
   (`TxwtfE2EEIndexedDBStore` in the browser, `TxwtfE2EEMemoryStore` under
   tests). This module starts the ongoing modularization of the large `app.js`.
 
+### The browser key store
+
+- **Scoped by user.** `app.js` builds the controller with the signed-in user's
+  id, and every entry in the `txwtf-e2ee` IndexedDB database is namespaced by
+  it: `u:<user id>:identity`, `u:<user id>:session:<conversation>` (groups:
+  `u:<user id>:session:<conversation>:<member id>`), `u:<user id>:pt:<message
+  id>`. Two accounts signing in on one browser profile each generate and
+  publish their own identity. Signing in as someone else builds a new
+  controller.
+- **Upgrading an older store.** Clients before this used unscoped keys
+  (`identity`, `session:*`, `pt:*`). On first use the controller compares an
+  unscoped `identity` with `GET /e2ee/keys/me`. If the user id and both
+  identity keys match, it moves the identity and the unscoped sessions and
+  plaintexts under that user's namespace without publishing again. Otherwise,
+  including a 404 (nothing published), it leaves them alone for the account
+  they belong to. A controller built without a user id keeps the unscoped
+  layout (tests, and libcvc's interop vectors).
+- **One writer across tabs.** Every seal and open (and identity creation) runs
+  under a Web Lock per user, `txwtf-e2ee:<user id>`
+  (`navigator.locks.request`), and reads its session from the store under that
+  lock. There is no per-tab session cache. Two tabs sending in one
+  conversation therefore take consecutive chain positions instead of reusing
+  one, and a message another tab has just opened is read from the plaintext
+  cache instead of being opened again. Where Web Locks is missing, a lock
+  within the page stands in, which doesn't reach other tabs.
+- **Nothing is kept from a message that didn't open.** The responder's session
+  and the use of its one-time prekey are saved only after the first message
+  has opened, so a forged X3DH envelope starts no session and spends no
+  prekey.
+- **The initiator is checked.** Before answering an X3DH envelope (1:1 or in a
+  group header), the controller fetches the sender's identity keys by the
+  message's `sender_id` (`GET /e2ee/keys/identity/{user_id}`, which returns no
+  prekeys and consumes none) and refuses the envelope, with
+  `code: 'E2EEInitiatorMismatch'`, unless both identity keys match. Someone
+  else can no longer start a session that the recipient takes to be from the
+  user the message names. A sender who has published nothing (404) is refused
+  too. The check trusts the server's key directory, as the initiator's check of
+  the responder's bundle does; comparing fingerprints out of band is what
+  covers a dishonest server. A message from before the sender replaced their
+  identity, with no session yet on the recipient's side, is refused as well.
+  The check runs when the API client provides `getE2EEIdentityKeys`, as
+  `api.js` does.
+
 Live updates: an encrypted send emits a **content-free** WebSocket event so
 other connected clients reload and locally decrypt, without leaking plaintext
 through the pub/sub bus.
@@ -142,6 +191,7 @@ Zero-knowledge key directory. All endpoints require the caller's JWT.
 | `POST` | `/e2ee/keys` | Publish / rotate identity + signed prekey + OPK pool |
 | `POST` | `/e2ee/keys/one-time` | Replenish the one-time prekey pool |
 | `GET` | `/e2ee/keys/me` | The caller's own published public keys |
+| `GET` | `/e2ee/keys/identity/{user_id}` | A user's identity keys only, by id (no prekeys; consumes nothing) |
 | `GET` | `/e2ee/keys/{username}` | Fetch a user's X3DH bundle (consumes one OPK) |
 | `PUT` | `/e2ee/backup` | Store the passphrase-wrapped private-key backup |
 | `GET` | `/e2ee/backup` | Retrieve the wrapped backup |
@@ -154,8 +204,60 @@ signature — that is the recipient client's job during X3DH, and doing it
 server-side would add no security. Rotating the identity key wipes the user's
 stale prekeys.
 
+These endpoints act on the account's **device 1** (next section): the bundle is
+device 1's, the OPK pool is device 1's, and an identity rotation wipes device
+1's prekeys only.
+
 Tables (`migration d0e1f2`): `user_identity_key`, `user_signed_prekey`,
 `user_one_time_prekey`, `user_key_backup`.
+
+## Server API — devices (multi-device, phase S1)
+
+The first server phase of `docs/roadmap/MULTI_DEVICE_E2EE.md`. Each device of
+an account (one key store: a browser profile, one handle in a libcvc store
+file) gets its own identity keys, SPK and OPKs, and a server-assigned
+`device_id` that is unique per user and never reused. The account's existing
+identity is **device 1**: the endpoints above keep acting on it unchanged, so
+today's single-device clients work as before. Nothing sends to other devices
+yet; account keys, signed device lists, `?devices=all` and `dr-v2` sends come in
+S2 and S3.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/e2ee/devices` | Register a device (status `pending`), or claim device 1 with `claim_legacy` |
+| `GET` | `/e2ee/devices` | The caller's devices, with each one's active SPK and OPKs left |
+| `POST` | `/e2ee/devices/{device_id}/keys` | Rotate that device's SPK and/or add OPKs; never touches another device |
+
+- **Registering** takes the same key fields as `POST /e2ee/keys`, plus an
+  optional `name` (64 characters) and `protocols` (only `dr-v2`; just device
+  1 speaks `dr-v1`). The new device gets the next unused id, never 1, and
+  starts `pending`. Identity keys another device of the account already uses
+  are refused (409 `E2EEIdentityMismatch`). At most 16 devices that aren't
+  revoked (409 `E2EEDeviceLimitExceeded`).
+- **Claiming device 1** (`{"claim_legacy": true, "claim_id": "<random>",
+  "identity_key_ed25519": "<device 1's>", "protocols": ["dr-v1", "dr-v2"]}`) is
+  how a store that holds the legacy identity takes it over (design section
+  8.3). The first claim records its `claim_id` and wins; the same `claim_id`
+  again is a retry and gets the same answer; any other gets **409
+  `E2EEDeviceConflict`**, and that store must register as a new device. A claim
+  with an identity key that isn't device 1's gets 409 `E2EEIdentityMismatch`;
+  an account with no legacy identity gets 404 `E2EEDeviceNotFound`. Publishing
+  a different identity through `POST /e2ee/keys` makes a new device 1 and
+  clears the claim. `claim_id` is never returned; `claimed` says whether one is
+  set.
+- **Signatures:** unlike `POST /e2ee/keys`, the device endpoints verify each
+  SPK signature against that device's identity key (400
+  `E2EEInvalidKeyMaterial`), so a buggy client fails at upload. Clients still
+  verify during X3DH.
+- A device of another account, an unknown id or a revoked device is 404
+  `E2EEDeviceNotFound`.
+
+Migration `c1a0ea` adds `e2ee_device` (one row per device: keys,
+`registration_id`, `protocols`, `status` of `pending`/`active`/`inactive`/
+`revoked`, `claim_id`, `created_at`/`last_seen_at`/`revoked_at`), copies every
+`user_identity_key` row in as device 1 (`active`, `dr-v1`), and adds
+`device_id` (default 1) to `user_signed_prekey` and `user_one_time_prekey`,
+whose unique keys become `(user_id, device_id, key_id)`.
 
 ## Server API — encrypted DM store & transport (Phase E2)
 
@@ -280,6 +382,9 @@ group message is granted to every current participant. See
   the small/medium groups the product targets).
 - **Per-device identity.** There is no automatic multi-device restore in the
   browser UI yet; recovery relies on the Argon2id passphrase-wrapped backup.
+  The server can register several devices per account (phase S1 above), but
+  messages are still sealed for device 1 only until phases S2-S3 and W1 of
+  `docs/roadmap/MULTI_DEVICE_E2EE.md`.
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.
@@ -287,9 +392,16 @@ group message is granted to every current participant. See
 ## Testing
 
 - `tests/test_e2ee_keys.py` — Phase E1 key directory: publish/rotate, bundle
-  fetch with OPK consumption, empty-pool bundles, top-up idempotency,
+  fetch with OPK consumption, empty-pool bundles, the identity lookup by id
+  (no prekeys, nothing consumed, 404s, auth), top-up idempotency,
   malformed-key rejection, identity-rotation prekey wipe, auth enforcement,
   backup put/get/delete lifecycle.
+- `tests/test_e2ee_devices.py` — multi-device phase S1: migration `c1a0ea` on
+  SQLite (every identity becomes device 1 with its prekeys, per-device unique
+  keys, rerun and downgrade), registration and listing, per-device SPK/OPK
+  rotation leaving other devices alone (the legacy identity-rotation wipe
+  included), the device-1 claim (first wins, second 409), the device cap, and
+  auth.
 - `tests/test_e2ee_dm.py` — Phase E2 send + list, `recipient_keys` coverage,
   non-participant rejection, paid-content gating, legacy plaintext hiding at
   cutover, `is_encrypted` exposure on the conversation list, and group
@@ -302,6 +414,16 @@ group message is granted to every current participant. See
   server-never-sees-plaintext, tamper rejection, own-message cache, and group
   fan-out (single-body/per-member key, non-member exclusion, multi-sender
   interleave, attachment payloads).
+- `frontend/__tests__/e2ee-ratchet-transactional.test.js` — a forged ratchet
+  key, a far-ahead counter and a corrupted key wrap each leave the ratchet
+  state unchanged; a skipped key survives a failed try and is spent on success.
+- `frontend/__tests__/messaging-e2ee-store.test.js` — the key store and the
+  lock: two users on one store get separate identities; an unscoped identity is
+  adopted only by its owner; two controllers on one store sending 1:1 and group
+  messages at once never fork; a forged first message or header leaves the
+  session and the one-time prekeys usable; a 1:1 or group session started by
+  someone posing as the sender, or by a sender with no published keys, is
+  refused, and the check spends none of the sender's prekeys.
 - `tests/test_e2ee_federation.py` — Phase E4 two-domain harness: prekey
   discovery, encrypted-DM relay, idempotent re-delivery, address validation.
 - `frontend/__tests__/e2ee-media.test.js` + `tests/test_e2ee_media.py` — Phase

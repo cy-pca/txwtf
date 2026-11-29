@@ -1040,7 +1040,14 @@ jobs:
         if: steps.check_frontend.outputs.has_tests == 'true'
         timeout-minutes: 10
         run: |
-          docker compose -f docker-compose.test-suite.yml up -d
+          # Only the backend (compose starts what it depends on). A bare
+          # `up -d` also started test-runner, whose default command is
+          # `pytest tests/`: the whole Python suite ran against this
+          # PostgreSQL alongside the backend, and its schema setup raced the
+          # backend's create_all (#11's run 45137947698: the backend exited
+          # with a duplicate CREATE TYPE wallettype). The Playwright step runs
+          # test-runner itself, with `run --rm`.
+          docker compose -f docker-compose.test-suite.yml up -d backend
           sleep 20
 
       - name: Wait for backend
