@@ -2,7 +2,7 @@
 name = "txwtf"
 # Released in step with txwtf-client (clients/python): tests/test_version_consistency.py
 # keeps this, txwtf/version.py, package.json and the client's version equal.
-version = "0.5.0"
+version = "0.6.0"
 description = "atx crypto club web application"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
@@ -51,7 +51,7 @@ dependencies = [
     # The API client (txwtf.client re-exports it). A plain versioned requirement,
     # so wheels and sdists built from this project carry no local path; Poetry
     # installs it from clients/python instead (see [tool.poetry.dependencies]).
-    "txwtf-client[ws]>=0.5.0,<0.6",
+    "txwtf-client[ws]>=0.6.0,<0.7",
     "uvicorn>=0.33.0",
     "websockets>=13.1",  # uvicorn's WebSocket protocol, and the client's ws support
     "werkzeug>=3.0.6",
