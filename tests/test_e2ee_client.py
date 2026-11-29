@@ -118,6 +118,13 @@ class TestE2EEClient(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn("signed_prekey", bundle)
 
+                # Alice looks up Bob's identity by id — consumes nothing.
+                ident = await alice.e2ee.get_identity_keys(bundle["user_id"])
+                self.assertEqual(
+                    ident["identity_key_x25519"], mat["identity_key_x25519"]
+                )
+                self.assertNotIn("signed_prekey", ident)
+
                 # Replenish + confirm the pool grew and one was consumed.
                 added = await bob.e2ee.add_one_time_prekeys(
                     [{"key_id": 3, "public_key": _b64(32)}]

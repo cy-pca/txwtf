@@ -91,6 +91,12 @@ reply turn) combined with symmetric-key sending/receiving chains (a KDF chain
 per message). Each message header carries the sender's current ratchet public
 key and message counters so out-of-order / skipped messages can be handled.
 
+Decrypting is transactional: the ratchet steps run on a copy of the session,
+which replaces it only once the AEAD has opened the message, and a skipped
+message key is deleted only after it has opened its message. A forged or
+corrupted header throws and leaves the session as it was. libcvc's
+`cvc::net::E2eeStore` does the same on the same wire format.
+
 ### Group DMs (design)
 
 Group conversations use **Sender Keys**: each member maintains a sender-key
@@ -129,6 +135,49 @@ The opt-in flow is implemented as a thin controller module plus glue in the SPA:
   (`TxwtfE2EEIndexedDBStore` in the browser, `TxwtfE2EEMemoryStore` under
   tests). This module starts the ongoing modularization of the large `app.js`.
 
+### The browser key store
+
+- **Scoped by user.** `app.js` builds the controller with the signed-in user's
+  id, and every entry in the `txwtf-e2ee` IndexedDB database is namespaced by
+  it: `u:<user id>:identity`, `u:<user id>:session:<conversation>` (groups:
+  `u:<user id>:session:<conversation>:<member id>`), `u:<user id>:pt:<message
+  id>`. Two accounts signing in on one browser profile each generate and
+  publish their own identity. Signing in as someone else builds a new
+  controller.
+- **Upgrading an older store.** Clients before this used unscoped keys
+  (`identity`, `session:*`, `pt:*`). On first use the controller compares an
+  unscoped `identity` with `GET /e2ee/keys/me`. If the user id and both
+  identity keys match, it moves the identity and the unscoped sessions and
+  plaintexts under that user's namespace without publishing again. Otherwise,
+  including a 404 (nothing published), it leaves them alone for the account
+  they belong to. A controller built without a user id keeps the unscoped
+  layout (tests, and libcvc's interop vectors).
+- **One writer across tabs.** Every seal and open (and identity creation) runs
+  under a Web Lock per user, `txwtf-e2ee:<user id>`
+  (`navigator.locks.request`), and reads its session from the store under that
+  lock. There is no per-tab session cache. Two tabs sending in one
+  conversation therefore take consecutive chain positions instead of reusing
+  one, and a message another tab has just opened is read from the plaintext
+  cache instead of being opened again. Where Web Locks is missing, a lock
+  within the page stands in, which doesn't reach other tabs.
+- **Nothing is kept from a message that didn't open.** The responder's session
+  and the use of its one-time prekey are saved only after the first message
+  has opened, so a forged X3DH envelope starts no session and spends no
+  prekey.
+- **The initiator is checked.** Before answering an X3DH envelope (1:1 or in a
+  group header), the controller fetches the sender's identity keys by the
+  message's `sender_id` (`GET /e2ee/keys/identity/{user_id}`, which returns no
+  prekeys and consumes none) and refuses the envelope, with
+  `code: 'E2EEInitiatorMismatch'`, unless both identity keys match. Someone
+  else can no longer start a session that the recipient takes to be from the
+  user the message names. A sender who has published nothing (404) is refused
+  too. The check trusts the server's key directory, as the initiator's check of
+  the responder's bundle does; comparing fingerprints out of band is what
+  covers a dishonest server. A message from before the sender replaced their
+  identity, with no session yet on the recipient's side, is refused as well.
+  The check runs when the API client provides `getE2EEIdentityKeys`, as
+  `api.js` does.
+
 Live updates: an encrypted send emits a **content-free** WebSocket event so
 other connected clients reload and locally decrypt, without leaking plaintext
 through the pub/sub bus.
@@ -142,6 +191,7 @@ Zero-knowledge key directory. All endpoints require the caller's JWT.
 | `POST` | `/e2ee/keys` | Publish / rotate identity + signed prekey + OPK pool |
 | `POST` | `/e2ee/keys/one-time` | Replenish the one-time prekey pool |
 | `GET` | `/e2ee/keys/me` | The caller's own published public keys |
+| `GET` | `/e2ee/keys/identity/{user_id}` | A user's identity keys only, by id (no prekeys; consumes nothing) |
 | `GET` | `/e2ee/keys/{username}` | Fetch a user's X3DH bundle (consumes one OPK) |
 | `PUT` | `/e2ee/backup` | Store the passphrase-wrapped private-key backup |
 | `GET` | `/e2ee/backup` | Retrieve the wrapped backup |
@@ -342,7 +392,8 @@ group message is granted to every current participant. See
 ## Testing
 
 - `tests/test_e2ee_keys.py` — Phase E1 key directory: publish/rotate, bundle
-  fetch with OPK consumption, empty-pool bundles, top-up idempotency,
+  fetch with OPK consumption, empty-pool bundles, the identity lookup by id
+  (no prekeys, nothing consumed, 404s, auth), top-up idempotency,
   malformed-key rejection, identity-rotation prekey wipe, auth enforcement,
   backup put/get/delete lifecycle.
 - `tests/test_e2ee_devices.py` — multi-device phase S1: migration `c1a0ea` on
@@ -363,6 +414,16 @@ group message is granted to every current participant. See
   server-never-sees-plaintext, tamper rejection, own-message cache, and group
   fan-out (single-body/per-member key, non-member exclusion, multi-sender
   interleave, attachment payloads).
+- `frontend/__tests__/e2ee-ratchet-transactional.test.js` — a forged ratchet
+  key, a far-ahead counter and a corrupted key wrap each leave the ratchet
+  state unchanged; a skipped key survives a failed try and is spent on success.
+- `frontend/__tests__/messaging-e2ee-store.test.js` — the key store and the
+  lock: two users on one store get separate identities; an unscoped identity is
+  adopted only by its owner; two controllers on one store sending 1:1 and group
+  messages at once never fork; a forged first message or header leaves the
+  session and the one-time prekeys usable; a 1:1 or group session started by
+  someone posing as the sender, or by a sender with no published keys, is
+  refused, and the check spends none of the sender's prekeys.
 - `tests/test_e2ee_federation.py` — Phase E4 two-domain harness: prekey
   discovery, encrypted-DM relay, idempotent re-delivery, address validation.
 - `frontend/__tests__/e2ee-media.test.js` + `tests/test_e2ee_media.py` — Phase

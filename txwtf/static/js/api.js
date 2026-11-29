@@ -2059,6 +2059,18 @@ class TxwtfAPI {
     }
 
     /**
+     * Get a user's published identity keys by user id. Returns no prekeys and
+     * consumes none; used to check an X3DH initiator's identity.
+     * @param {number} userId - Target user id
+     */
+    async getE2EEIdentityKeys(userId) {
+        return this.request(
+            'GET',
+            `/e2ee/keys/identity/${encodeURIComponent(String(userId))}`
+        );
+    }
+
+    /**
      * Store the passphrase-encrypted private key backup blob server-side.
      * @param {object} backup - { ciphertext, salt, nonce, kdf, ... }
      */

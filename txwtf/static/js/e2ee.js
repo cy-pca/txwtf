@@ -393,28 +393,59 @@
             state.RK = rk;
         }
 
-        /** Decrypt a message, performing a DH-ratchet step when needed. */
+        /**
+         * Shallow copy of a ratchet state. Key fields are only ever replaced,
+         * never written in place, so sharing the byte arrays is safe; the
+         * skipped-key map is copied (in insertion order) because it is.
+         */
+        _copyState(state) {
+            return {
+                DHs: state.DHs,
+                DHr: state.DHr,
+                RK: state.RK,
+                CKs: state.CKs,
+                CKr: state.CKr,
+                Ns: state.Ns,
+                Nr: state.Nr,
+                PN: state.PN,
+                skipped: Object.assign({}, state.skipped),
+            };
+        }
+
+        /**
+         * Decrypt a message, performing a DH-ratchet step when needed.
+         *
+         * Transactional: the ratchet steps run on a copy of `state`, which is
+         * written back only once the AEAD has opened, and a skipped key is
+         * spent only when it opened its message. A forged or corrupted header
+         * therefore throws and leaves the session exactly as it was.
+         */
         ratchetDecrypt(state, header, ciphertextB64, associatedData) {
             // Skipped-key path (out-of-order / previously-skipped message).
             const skipId = header.dh + ':' + header.n;
             if (Object.prototype.hasOwnProperty.call(state.skipped, skipId)) {
-                const mk = state.skipped[skipId];
+                const pt = this._tryDecrypt(
+                    state.skipped[skipId], header, ciphertextB64, associatedData
+                );
                 delete state.skipped[skipId];
-                return this._tryDecrypt(mk, header, ciphertextB64, associatedData);
+                return pt;
             }
 
-            const headerDh = this.unb64(header.dh);
+            this.unb64(header.dh); // reject a malformed header up front
+            const work = this._copyState(state);
             const isNewRatchet =
-                state.DHr === null || this.b64(state.DHr) !== header.dh;
+                work.DHr === null || this.b64(work.DHr) !== header.dh;
             if (isNewRatchet) {
-                this._skipMessageKeys(state, header.pn);
-                this._dhRatchet(state, header);
+                this._skipMessageKeys(work, header.pn);
+                this._dhRatchet(work, header);
             }
-            this._skipMessageKeys(state, header.n);
-            const [ckr, mk] = this._kdfCK(state.CKr);
-            state.CKr = ckr;
-            state.Nr += 1;
-            return this._tryDecrypt(mk, header, ciphertextB64, associatedData);
+            this._skipMessageKeys(work, header.n);
+            const [ckr, mk] = this._kdfCK(work.CKr);
+            work.CKr = ckr;
+            work.Nr += 1;
+            const pt = this._tryDecrypt(mk, header, ciphertextB64, associatedData);
+            Object.assign(state, work);
+            return pt;
         }
 
         // ----------------------------------------------------------------- //

@@ -5806,6 +5806,14 @@ class E2EEAPI:
         """Fetch a local user's X3DH prekey bundle (consumes one one-time prekey)."""
         return await self.client.request("GET", f"/e2ee/keys/{username}")
 
+    async def get_identity_keys(self, user_id: int) -> Dict[str, Any]:
+        """Return a local user's published identity keys by user id.
+
+        No prekeys and no OPK consumption: for checking that an X3DH
+        initiator's identity is the sender's published one.
+        """
+        return await self.client.request("GET", f"/e2ee/keys/identity/{int(user_id)}")
+
     # -- Passphrase-wrapped private-key backup ----------------------------
 
     async def put_backup(
