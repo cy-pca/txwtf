@@ -256,10 +256,16 @@ def _isolate_decimal_context():
     ``decimal.InvalidOperation`` (observed breaking the federation-value
     suite). Snapshot and restore the context around every test so precision
     changes stay local to the test that made them.
+
+    The test also gets its own copy to change. ``contextvars.copy_context()``
+    is shallow, so a context captured earlier (an ``IsolatedAsyncioTestCase``
+    takes one when it is collected) holds the same ``decimal.Context`` object,
+    and changing that object in place would reach it too.
     """
     import decimal
 
     saved = decimal.getcontext().copy()
+    decimal.setcontext(saved.copy())
     yield
     decimal.setcontext(saved)
 

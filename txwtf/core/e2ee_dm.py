@@ -520,6 +520,7 @@ async def unlock_encrypted_message(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -567,7 +568,7 @@ async def unlock_encrypted_message(
         raise SocialError(ErrorCode.InvalidInput, "Insufficient scrip balance")
 
     fee_percent = await get_platform_fee_percent(session, "dm_unlock")
-    fee_amount = (price * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(price, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > price:

@@ -409,6 +409,17 @@ async def get_platform_fee_percent(session: AsyncSession, kind: str) -> Decimal:
     return pct
 
 
+def platform_fee_amount(amount: Decimal, fee_percent: Decimal) -> Decimal:
+    """The platform's cut of ``amount`` at ``fee_percent``, to the 4-decimal scrip step.
+
+    Computed at a fixed precision, as the other scrip conversions here are: under a
+    lower ambient ``decimal`` precision the quantize would raise InvalidOperation.
+    """
+    with localcontext() as ctx:
+        ctx.prec = 28
+        return (Decimal(amount) * Decimal(fee_percent)).quantize(Decimal("0.0001"))
+
+
 async def update_monetization_settings(session: AsyncSession, updates: dict) -> dict:
     """Validate and persist monetization/fee settings. Unknown keys are
     ignored. Raises ValueError on out-of-range values. Returns the full
