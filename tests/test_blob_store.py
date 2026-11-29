@@ -7,6 +7,7 @@ See docs/BLOB_STORE.md and txwtf.core.blob_store.
 import json
 import unittest
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
@@ -233,8 +234,15 @@ class TestBlobStoreAPI(unittest.IsolatedAsyncioTestCase):
                 info2 = r.json()
                 self.assertEqual(info2["id"], fid)
                 self.assertEqual(info2["file_size"], len(b"version-two"))
-                # Filesystem backend overwrites the same key -> stable url.
-                self.assertEqual(info2["url"], url1)
+                # The update overwrites the same storage key, so the url names
+                # the same object. Compare it without the query string: on the
+                # S3 backend it is a presigned link signed afresh for each
+                # response, so its Expires (and signature) move with the clock.
+                # The filesystem backend's url has no query and compares whole.
+                self.assertEqual(
+                    urlsplit(info2["url"])._replace(query="").geturl(),
+                    urlsplit(url1)._replace(query="").geturl(),
+                )
                 self.assertIsNotNone(info2["updated_at"])
 
                 # Bytes reflect the update.

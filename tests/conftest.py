@@ -185,7 +185,16 @@ def pytest_sessionstart(session):
     if db_url in _WORKER_DB_BASES:
         _create_worker_database(db_url, _WORKER_DB_BASES[db_url])
 
-    if "postgresql" in db_url:
+    # The URL's scheme names the backend, as txwtf.core.db.db_backend reads
+    # it. Read it with SQLAlchemy directly rather than through that helper:
+    # this hook runs before pytest-cov's own pytest_sessionstart, which is
+    # where it starts measuring in an xdist worker, so importing any txwtf
+    # module here hides the whole package's import-time lines from coverage
+    # (model.py measured 1% and the unit lane missed its fail_under).
+    from sqlalchemy.engine import make_url
+
+    backend = make_url(db_url).get_backend_name()
+    if backend == "postgresql":
         from txwtf.core.db import get_engine, reset_db, ensure_system_user, init_db
 
         async def _reset():
@@ -198,7 +207,7 @@ def pytest_sessionstart(session):
         # Run the async function synchronously
         asyncio.run(_reset())
 
-    elif "sqlite" in db_url and "memory" not in db_url:
+    elif backend == "sqlite" and "memory" not in db_url:
         # For file-based SQLite, remove old database files to start fresh
         # Extract the file path from the URL (e.g., sqlite+aiosqlite:///./test.db)
         if ":///" in db_url:
@@ -584,9 +593,14 @@ def _install_lifespan_timeout_floor() -> None:
     either -- it was derived for an untraced lane. Any future move needs fresh
     samples taken under the tracer that lane actually runs.
 
-    Only startup is floored. shutdown_timeout is left untouched: on the raising
-    path (a test body raising) asgi_lifespan never calls shutdown() at all, and
-    where it does, shutdown measures ~0.02s -- there is nothing to floor.
+    Shutdown is floored too, at TXWTF_LIFESPAN_SHUTDOWN_TIMEOUT (default 60s,
+    what the tests that set it already pass). On the raising path (a test body
+    raising) asgi_lifespan never calls shutdown() at all, and where it does,
+    shutdown usually measures ~0.02s. But on a loaded runner it once took over
+    asgi_lifespan's 5s default: cy-pca/txwtf#11's Unit Tests (run 45137947698,
+    3h24m instead of ~2.5h) failed
+    test_admin_oidc_api::test_deleting_an_unknown_client_reports_not_deleted
+    with a TimeoutError raised from LifespanManager.shutdown().
     """
     import inspect
     import logging
@@ -611,9 +625,12 @@ def _install_lifespan_timeout_floor() -> None:
 
     def __init__(self, app, startup_timeout=5, shutdown_timeout=5):
         floor = float(os.environ.get("TXWTF_LIFESPAN_STARTUP_TIMEOUT", "90"))
+        shutdown_floor = float(os.environ.get("TXWTF_LIFESPAN_SHUTDOWN_TIMEOUT", "60"))
         # None means "no timeout"; leave it. Otherwise raise sub-floor values.
         if startup_timeout is not None:
             startup_timeout = max(startup_timeout, floor)
+        if shutdown_timeout is not None:
+            shutdown_timeout = max(shutdown_timeout, shutdown_floor)
         orig_init(
             self,
             app,

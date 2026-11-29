@@ -7,10 +7,20 @@ client-side X3DH + Double Ratchet implementation relies on:
                                      one-time prekey pool.
 - ``POST   /e2ee/keys/one-time``   — replenish the one-time prekey pool.
 - ``GET    /e2ee/keys/me``         — the caller's own published public keys.
+- ``GET    /e2ee/keys/identity/{user_id}`` — a user's identity keys only
+                                     (no prekeys; consumes nothing).
 - ``GET    /e2ee/keys/{username}`` — fetch another user's X3DH prekey bundle
                                      (consumes one one-time prekey).
 - ``GET/PUT/DELETE /e2ee/backup``  — the passphrase-wrapped PRIVATE key backup
                                      blob (opaque to the server).
+- ``POST   /e2ee/devices``         — register a device (or claim device 1, the
+                                     legacy identity).
+- ``GET    /e2ee/devices``         — the caller's devices.
+- ``POST   /e2ee/devices/{id}/keys`` — rotate one device's signed prekey or add
+                                     to its one-time prekeys.
+
+The single-device ``/e2ee/keys`` endpoints act on device 1 (see
+docs/roadmap/MULTI_DEVICE_E2EE.md).
 
 The server only ever stores public keys and an opaque, passphrase-wrapped
 backup it holds no key for. It never sees a plaintext private key or a message.
@@ -56,6 +66,10 @@ _ERROR_STATUS = {
     ErrorCode.FederationPeerSuspended: 403,
     ErrorCode.FederationInvalidEnvelope: 400,
     ErrorCode.FederationUntrustedPeer: 403,
+    # Multi-device E2EE.
+    ErrorCode.E2EEDeviceNotFound: 404,
+    ErrorCode.E2EEDeviceConflict: 409,
+    ErrorCode.E2EEDeviceLimitExceeded: 409,
 }
 
 
@@ -145,6 +159,18 @@ def get_e2ee_router(
             async with get_session(engine, user_id=user_id) as session:
                 return await e2ee_keys.get_public_keys(session, user_id)
 
+    @router.get("/e2ee/keys/identity/{target_user_id}")
+    async def identity_keys(
+        target_user_id: int,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Return a user's published identity keys by user id (no prekeys,
+        no OPK consumption), for checking an X3DH initiator's identity."""
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_keys.get_identity_keys(session, target_user_id)
+
     @router.get("/e2ee/keys/{username}")
     async def prekey_bundle(
         username: str,
@@ -209,6 +235,119 @@ def get_e2ee_router(
             async with get_session(engine, user_id=user_id) as session:
                 deleted = await e2ee_keys.delete_key_backup(session, user_id)
                 return {"deleted": deleted}
+
+    # ------------------------------------------------------------------ #
+    # Devices (multi-device E2EE, phase S1).                             #
+    # ------------------------------------------------------------------ #
+
+    @router.post("/e2ee/devices")
+    async def register_device(
+        body: dict,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Register a device of the caller's account, or claim device 1.
+
+        A new device::
+
+            {
+              "identity_key_ed25519": "<b64>", "identity_key_x25519": "<b64>",
+              "registration_id": 12345,
+              "signed_prekey": {"key_id": 1, "public_key": "<b64>",
+                                "signature": "<b64>"},
+              "one_time_prekeys": [{"key_id": 1, "public_key": "<b64>"}, ...],
+              "name": "Firefox on laptop",    # optional
+              "protocols": ["dr-v2"]           # optional
+            }
+
+        gets a new ``device_id`` and status ``pending``. A store holding the
+        legacy identity claims device 1 instead::
+
+            {"claim_legacy": true, "claim_id": "<random, kept by the store>",
+             "identity_key_ed25519": "<device 1's>", "name": "...",
+             "protocols": ["dr-v1", "dr-v2"]}
+
+        The first claim wins; a repeat with the same ``claim_id`` returns the
+        same answer, and another ``claim_id`` gets 409 ``E2EEDeviceConflict``.
+        """
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                if body.get("claim_legacy"):
+                    device = await e2ee_keys.claim_legacy_device(
+                        session,
+                        user_id,
+                        claim_id=body.get("claim_id"),
+                        identity_key_ed25519=str(
+                            body.get("identity_key_ed25519") or ""
+                        ),
+                        name=body.get("name"),
+                        protocols=body.get("protocols"),
+                    )
+                else:
+                    signed_prekey = body.get("signed_prekey")
+                    if not isinstance(signed_prekey, dict):
+                        raise HTTPException(
+                            status_code=400, detail="signed_prekey object is required"
+                        )
+                    prekeys = body.get("one_time_prekeys") or []
+                    if not isinstance(prekeys, list):
+                        raise HTTPException(
+                            status_code=400, detail="one_time_prekeys must be a list"
+                        )
+                    registration_id = body.get("registration_id")
+                    device = await e2ee_keys.register_device(
+                        session,
+                        user_id,
+                        identity_key_ed25519=str(
+                            body.get("identity_key_ed25519") or ""
+                        ),
+                        identity_key_x25519=str(body.get("identity_key_x25519") or ""),
+                        registration_id=(
+                            registration_id if registration_id is not None else 0
+                        ),
+                        signed_prekey=signed_prekey,
+                        one_time_prekeys=prekeys,
+                        name=body.get("name"),
+                        protocols=body.get("protocols"),
+                    )
+                return await e2ee_keys.serialize_device(session, device)
+
+    @router.get("/e2ee/devices")
+    async def list_devices(
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """The caller's devices, pending ones included, oldest first."""
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return {"devices": await e2ee_keys.list_devices(session, user_id)}
+
+    @router.post("/e2ee/devices/{device_id}/keys")
+    async def publish_device_keys(
+        device_id: int,
+        body: dict,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Rotate one of the caller's devices' SPK, or add to its OPKs.
+
+        Body: ``{"signed_prekey": {...}, "one_time_prekeys": [...]}``, either or
+        both. Never touches another device's prekeys.
+        """
+        user_id = token_payload["user_id"]
+        prekeys = body.get("one_time_prekeys") or []
+        if not isinstance(prekeys, list):
+            raise HTTPException(
+                status_code=400, detail="one_time_prekeys must be a list"
+            )
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_keys.publish_device_keys(
+                    session,
+                    user_id,
+                    device_id,
+                    signed_prekey=body.get("signed_prekey"),
+                    one_time_prekeys=prekeys,
+                )
 
     # ------------------------------------------------------------------ #
     # Encrypted direct messages (Phase E2).                              #

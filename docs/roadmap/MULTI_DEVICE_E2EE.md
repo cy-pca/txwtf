@@ -1,7 +1,8 @@
 # Multi-device end-to-end encrypted DMs
 
-> **Status: design agreed, not started.** The owner accepted every recommendation (D1-D11) on
-> 2026-11-28. W0 is in progress in cy-pca/txwtf#19. The goal is encrypted DMs that can be read and written from
+> **Status: design agreed, in progress.** The owner accepted every recommendation (D1-D11) on
+> 2026-11-28. W0 (cy-pca/txwtf#19) and S1 (cy-pca/txwtf#20) are merged, so the browser-store
+> problems listed in section 1 are fixed; S2 is next. The goal is encrypted DMs that can be read and written from
 > every client that supports them, all at once: the tx.wtf web app, nicotina, the sublevels app
 > (which mounts nicotina's `dm` component), the browser builds of those, and a phone beside a
 > desktop. Today one device per account can read new messages. The nicotina components design
