@@ -552,7 +552,7 @@ def _disable_forced_asyncio_debug_mode():
 
 
 def _install_lifespan_timeout_floor() -> None:
-    """Floor every test's LifespanManager startup_timeout on a shared CI runner.
+    """Floor every test's LifespanManager timeouts on a shared CI runner.
 
     Hundreds of tests build a full app under
     ``LifespanManager(app, startup_timeout=30)``. Lifespan startup is
@@ -590,9 +590,14 @@ def _install_lifespan_timeout_floor() -> None:
     either -- it was derived for an untraced lane. Any future move needs fresh
     samples taken under the tracer that lane actually runs.
 
-    Only startup is floored. shutdown_timeout is left untouched: on the raising
-    path (a test body raising) asgi_lifespan never calls shutdown() at all, and
-    where it does, shutdown measures ~0.02s -- there is nothing to floor.
+    Shutdown is floored too, at 60s (TXWTF_LIFESPAN_SHUTDOWN_TIMEOUT). It
+    usually measures ~0.02s, but in cy-pca/txwtf#21's run 2026-11-29 two tests
+    (test_paid_dm::test_self_unlock_rejected and
+    test_rerender_posts_script::test_post_ids_and_username_selection) passed
+    their bodies and then failed at asgi_lifespan's default 5s shutdown ceiling,
+    with three PRs' lanes sharing the runner host. A shutdown over 5s is logged
+    as LIFESPAN_SHUTDOWN_SLOW, so a real shutdown hang stays visible. On the
+    raising path (a test body raising) asgi_lifespan never calls shutdown().
     """
     import inspect
     import logging
@@ -620,6 +625,9 @@ def _install_lifespan_timeout_floor() -> None:
         # None means "no timeout"; leave it. Otherwise raise sub-floor values.
         if startup_timeout is not None:
             startup_timeout = max(startup_timeout, floor)
+        shutdown_floor = float(os.environ.get("TXWTF_LIFESPAN_SHUTDOWN_TIMEOUT", "60"))
+        if shutdown_timeout is not None:
+            shutdown_timeout = max(shutdown_timeout, shutdown_floor)
         orig_init(
             self,
             app,
@@ -646,6 +654,21 @@ def _install_lifespan_timeout_floor() -> None:
                 )
 
     _m.LifespanManager.startup = startup
+
+    orig_shutdown = _m.LifespanManager.shutdown
+
+    async def shutdown(self):
+        t0 = time.monotonic()
+        try:
+            return await orig_shutdown(self)
+        finally:
+            dt = time.monotonic() - t0
+            if dt > 5.0:
+                _log.warning(
+                    "LIFESPAN_SHUTDOWN_SLOW shutdown=%.1fs (old ceiling was 5s)", dt
+                )
+
+    _m.LifespanManager.shutdown = shutdown
 
 
 def pytest_addoption(parser):
