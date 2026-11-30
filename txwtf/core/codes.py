@@ -315,6 +315,9 @@ ErrorCode = IntEnum(
         "E2EEDeviceListInvalid",
         "E2EEDeviceListStale",
         "E2EEDeviceMessageLimitExceeded",
+        # Multi-device E2EE phase S3: a dr-v2 send whose keys don't cover the
+        # recipients' devices (appended to preserve values).
+        "E2EEDeviceMismatch",
     ],
 )
 

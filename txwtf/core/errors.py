@@ -115,5 +115,18 @@ class E2EEError(TXWTFError):
     """Raised for end-to-end-encryption key-directory failures."""
 
 
+class E2EEDeviceMismatchError(E2EEError):
+    """A ``dr-v2`` send whose keys don't match the recipients' devices.
+
+    ``missing`` lists the ``{user_id, device_id, algorithm}`` that need a key,
+    ``extra`` the ``{user_id, device_id}`` that must not get one.
+    """
+
+    def __init__(self, code, msg, *, missing, extra):
+        super().__init__(code, msg)
+        self.missing = missing
+        self.extra = extra
+
+
 class MediaStoreError(TXWTFError):
     """Raised for encrypted media store failures (grants, rotation, access)."""

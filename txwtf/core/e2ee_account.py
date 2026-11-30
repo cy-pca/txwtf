@@ -25,8 +25,9 @@ Phase S2 of docs/roadmap/MULTI_DEVICE_E2EE.md. Built on the devices of S1
 - **Rotating the AK** (section 5.4) needs a rotation statement signed by both
   the old and the new AK (``ROTATION_CONTEXT``), unless the account resets.
 - **Revoking** a device (a signed list without it, or ``DELETE`` without a
-  signature) deletes its prekeys and pending device messages; its bundle is no
-  longer served and its key uploads are refused.
+  signature) deletes its prekeys, pending device messages and undelivered
+  message key rows; its bundle is no longer served and its key uploads are
+  refused.
 - **Device messages** are opaque blobs for one of the account's own devices
   (linking, section 5.2), deleted once fetched or after a day.
 
@@ -40,7 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from sqlalchemy import delete, update
+from sqlalchemy import delete, or_, update
 from sqlalchemy import func as _func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,6 +64,7 @@ from txwtf.core.errors import E2EEError
 from txwtf.core.model import (
     E2EEDevice,
     E2EEDeviceMessage,
+    EncryptedMessageKey,
     UserAccountKey,
     UserOneTimePreKey,
     UserSignedPreKey,
@@ -210,7 +212,12 @@ async def get_account(session: AsyncSession, user: Union[int, str]) -> Dict[str,
 
 
 async def revoke_device(session: AsyncSession, device: E2EEDevice) -> None:
-    """Revoke a device: no bundle, no key uploads, no pending messages."""
+    """Revoke a device: no bundle, no key uploads, no pending messages.
+
+    Its message key rows that were never delivered go too (section 5.3);
+    only that device could open them. A null ``recipient_device_id`` is
+    device 1's.
+    """
     device.status = "revoked"
     device.revoked_at = _now()
     session.add(device)
@@ -220,6 +227,18 @@ async def revoke_device(session: AsyncSession, device: E2EEDevice) -> None:
         .where(
             E2EEDeviceMessage.user_id == device.user_id,
             E2EEDeviceMessage.device_id == device.device_id,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    for_device = EncryptedMessageKey.recipient_device_id == device.device_id
+    if device.device_id == LEGACY_DEVICE_ID:
+        for_device = or_(for_device, EncryptedMessageKey.recipient_device_id.is_(None))
+    await session.exec(
+        delete(EncryptedMessageKey)
+        .where(
+            EncryptedMessageKey.recipient_id == device.user_id,
+            for_device,
+            EncryptedMessageKey.delivered_at.is_(None),
         )
         .execution_options(synchronize_session=False)
     )
