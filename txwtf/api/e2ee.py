@@ -26,6 +26,12 @@ client-side X3DH + Double Ratchet implementation relies on:
 - ``PUT    /e2ee/account/devices`` — upload a newer signed device list.
 - ``GET    /e2ee/account[/{username}]`` — an account's key and signed list.
 - ``GET    /e2ee/keys/{username}?devices=all`` — every active device's bundle.
+- ``POST   /e2ee/dm/messages/keys`` — ``rewrap-v2`` keys for the caller's own
+                                     devices.
+- ``POST   /e2ee/dm/conversations/{id}/read`` — one device's read receipts.
+
+The DM calls take ``device_id`` (query) or ``X-E2EE-Device`` (header): the
+caller's device making the call. Without it they act as device 1.
 
 The single-device ``/e2ee/keys`` endpoints act on device 1 (see
 docs/roadmap/MULTI_DEVICE_E2EE.md).
@@ -38,14 +44,17 @@ needs live ``Annotated[..., Depends(...)]`` metadata to wire the JWT dependency.
 """
 
 import logging
-from typing import Annotated
+from contextlib import asynccontextmanager
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from txwtf.core import e2ee_keys
 from txwtf.core.codes import ErrorCode
 from txwtf.core.db import get_session
+from txwtf.core.errors import E2EEDeviceMismatchError
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +91,61 @@ _ERROR_STATUS = {
     ErrorCode.E2EEDeviceListInvalid: 400,
     ErrorCode.E2EEDeviceListStale: 409,
     ErrorCode.E2EEDeviceMessageLimitExceeded: 409,
+    ErrorCode.E2EEDeviceMismatch: 409,
 }
+
+
+def calling_device(
+    device_id: Optional[int] = Query(
+        None, ge=1, description="The caller's device making the call"
+    ),
+    x_e2ee_device: Optional[str] = Header(None, alias="X-E2EE-Device"),
+) -> Optional[int]:
+    """The device a DM call names: ``device_id`` or ``X-E2EE-Device``.
+
+    None means device 1's view, as for old clients. Whether the device is
+    the caller's is checked by the core functions.
+    """
+    header_id = None
+    if x_e2ee_device is not None:
+        value = x_e2ee_device.strip()
+        if not value.isdigit() or int(value) < 1:
+            raise HTTPException(
+                status_code=400, detail="X-E2EE-Device must be a device id"
+            )
+        header_id = int(value)
+    if device_id is not None and header_id is not None and device_id != header_id:
+        raise HTTPException(
+            status_code=400, detail="device_id and X-E2EE-Device name different devices"
+        )
+    return device_id if device_id is not None else header_id
+
+
+class _Mismatch(Exception):
+    def __init__(self, error: E2EEDeviceMismatchError):
+        self.error = error
+
+
+@asynccontextmanager
+async def _catch_mismatch():
+    """Carry a device mismatch past ``map_txwtf_errors``, which flattens it."""
+    try:
+        yield
+    except E2EEDeviceMismatchError as exc:
+        raise _Mismatch(exc)
+
+
+def _mismatch_response(error: E2EEDeviceMismatchError) -> JSONResponse:
+    """409 ``E2EEDeviceMismatch`` with the devices to add and to drop."""
+    code, msg = error.args
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": "{} ({})".format(msg, code.name),
+            "missing": error.missing,
+            "extra": error.extra,
+        },
+    )
 
 
 def get_e2ee_router(
@@ -535,6 +598,7 @@ def get_e2ee_router(
     @router.post("/e2ee/dm/conversations/{conversation_id}/encrypt")
     async def encrypt_conversation(
         conversation_id: int,
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
         """Cut a conversation over to end-to-end-encrypted mode.
@@ -546,6 +610,7 @@ def get_e2ee_router(
         user_id = token_payload["user_id"]
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=user_id) as session:
+                await e2ee_dm.touch_device(session, user_id, device_id)
                 conv = await e2ee_dm.mark_conversation_encrypted(
                     session, conversation_id, user_id
                 )
@@ -558,6 +623,7 @@ def get_e2ee_router(
     async def send_message(
         conversation_id: int,
         body: dict,
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
         """Send an end-to-end-encrypted direct message.
@@ -575,6 +641,19 @@ def get_e2ee_router(
               "price_scrip": "1.5",          # optional paid content
               "expires_in": 3600             # optional disappearing TTL seconds
             }
+
+        A ``dr-v2`` send names its device (``device_id`` or
+        ``X-E2EE-Device``), and each key names a device and its format::
+
+            {"recipient": 7, "device_id": 2, "algorithm": "dr-v2",
+             "wrapped_key": "<b64>", "header": "<b64>"}
+            {"recipient": 8, "device_id": 1, "algorithm": "dr-v1",
+             "wrapped_key": "<b64>", "header": "<b64>", "envelope": "<b64>"}
+
+        with ``"unreachable": [user ids]`` for participants with no ``dr-v2``
+        device who get nothing. Keys that don't cover the devices get 409
+        ``E2EEDeviceMismatch`` with ``missing`` and ``extra``, and nothing
+        is stored.
         """
         from decimal import Decimal
 
@@ -590,38 +669,54 @@ def get_e2ee_router(
         expires_in = body.get("expires_in")
         expires_in = int(expires_in) if expires_in is not None else None
 
-        async with map_txwtf_errors(code_map=_ERROR_STATUS):
-            async with get_session(engine, user_id=user_id) as session:
-                message = await e2ee_dm.send_encrypted_message(
-                    session,
-                    conversation_id,
-                    user_id,
-                    ciphertext=ciphertext,
-                    recipient_keys=recipient_keys,
-                    algorithm=str(body.get("algorithm") or "dr-v1"),
-                    envelope=body.get("envelope"),
-                    price_scrip=price_scrip,
-                    expires_in=expires_in,
-                )
-                return {
-                    "id": message.id,
-                    "conversation_id": message.conversation_id,
-                    "sender_id": message.sender_id,
-                    "is_paid_content": message.is_paid_content,
-                    "is_ephemeral": message.is_ephemeral,
-                    "created_at": (
-                        message.created_at.isoformat() if message.created_at else None
-                    ),
-                }
+        try:
+            async with map_txwtf_errors(code_map=_ERROR_STATUS):
+                async with get_session(engine, user_id=user_id) as session:
+                    async with _catch_mismatch():
+                        message = await e2ee_dm.send_encrypted_message(
+                            session,
+                            conversation_id,
+                            user_id,
+                            ciphertext=ciphertext,
+                            recipient_keys=recipient_keys,
+                            algorithm=str(body.get("algorithm") or "dr-v1"),
+                            envelope=body.get("envelope"),
+                            price_scrip=price_scrip,
+                            expires_in=expires_in,
+                            device_id=device_id,
+                            unreachable=body.get("unreachable"),
+                        )
+                    return {
+                        "id": message.id,
+                        "conversation_id": message.conversation_id,
+                        "sender_id": message.sender_id,
+                        "sender_device_id": message.sender_device_id,
+                        "algorithm": message.algorithm,
+                        "is_paid_content": message.is_paid_content,
+                        "is_ephemeral": message.is_ephemeral,
+                        "created_at": (
+                            message.created_at.isoformat()
+                            if message.created_at
+                            else None
+                        ),
+                    }
+        except _Mismatch as exc:
+            return _mismatch_response(exc.error)
 
     @router.get("/e2ee/dm/conversations/{conversation_id}/messages")
     async def list_messages(
         conversation_id: int,
         limit: int = Query(50, ge=1, le=200),
         before_id: int = Query(None),
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
-        """List encrypted messages (newest first) for the caller."""
+        """List encrypted messages (newest first) for the caller.
+
+        With ``device_id`` each message carries that device's key row, and
+        ``for_other_device`` when only the caller's other devices have one.
+        Without it the view is device 1's, as before.
+        """
         from txwtf.core import e2ee_dm
 
         user_id = token_payload["user_id"]
@@ -633,12 +728,66 @@ def get_e2ee_router(
                     user_id,
                     limit=limit,
                     before_id=before_id,
+                    device_id=device_id,
                 )
                 return {"messages": messages}
+
+    @router.post("/e2ee/dm/conversations/{conversation_id}/read")
+    async def mark_messages_read(
+        conversation_id: int,
+        body: Optional[dict] = None,
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Read receipts for the calling device (device 1 without one).
+
+        Body (optional): ``{"up_to_id": <message id>}``.
+        """
+        from txwtf.core import e2ee_dm
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_dm.mark_encrypted_messages_read(
+                    session,
+                    conversation_id,
+                    user_id,
+                    device_id=device_id,
+                    up_to_id=(body or {}).get("up_to_id"),
+                )
+
+    @router.post("/e2ee/dm/messages/keys")
+    async def add_message_keys(
+        body: dict,
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
+        token_payload: Annotated[dict, Depends(jwt)] = None,
+    ):
+        """Add ``rewrap-v2`` keys for the caller's own devices.
+
+        Body::
+
+            {"keys": [{"message_id": 41, "device_id": 3,
+                       "wrapped_key": "<b64 crypto_box>", "header": "<b64>"},
+                      ...]}
+
+        Only for active ``dr-v2`` devices of the caller, on messages the
+        caller can read (sent, or holding a released key), never on
+        disappearing ones. A device that already has a key for a message
+        keeps it (``skipped``).
+        """
+        from txwtf.core import e2ee_dm
+
+        user_id = token_payload["user_id"]
+        async with map_txwtf_errors(code_map=_ERROR_STATUS):
+            async with get_session(engine, user_id=user_id) as session:
+                return await e2ee_dm.add_rewrapped_keys(
+                    session, user_id, body.get("keys"), device_id=device_id
+                )
 
     @router.get("/e2ee/dm/messages/{message_id}/key")
     async def get_message_key(
         message_id: int,
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
         """Return the caller's wrapped key + header for a message, if released."""
@@ -647,21 +796,24 @@ def get_e2ee_router(
         user_id = token_payload["user_id"]
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=user_id) as session:
-                return await e2ee_dm.get_message_key(session, message_id, user_id)
+                return await e2ee_dm.get_message_key(
+                    session, message_id, user_id, device_id=device_id
+                )
 
     @router.post("/e2ee/dm/messages/{message_id}/unlock")
     async def unlock_message(
         message_id: int,
+        device_id: Annotated[Optional[int], Depends(calling_device)] = None,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
-        """Pay to unlock a paid encrypted DM, releasing the caller's key."""
+        """Pay to unlock a paid encrypted DM, releasing all the caller's keys."""
         from txwtf.core import e2ee_dm
 
         user_id = token_payload["user_id"]
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=user_id) as session:
                 return await e2ee_dm.unlock_encrypted_message(
-                    session, user_id, message_id
+                    session, user_id, message_id, device_id=device_id
                 )
 
     # -- Phase E4: cross-domain (federated) encrypted DMs ------------------

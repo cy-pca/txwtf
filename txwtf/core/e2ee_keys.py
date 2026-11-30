@@ -73,6 +73,10 @@ LEGACY_DEVICE_ID = 1
 MAX_DEVICES = 16
 
 PROTOCOLS = ("dr-v1", "dr-v2")
+
+# Key backup formats (docs/roadmap/MULTI_DEVICE_E2EE.md section 7): 1 holds an
+# identity and SPK, 2 the account key and box key. Opaque to the server.
+BACKUP_VERSIONS = (1, 2)
 MAX_DEVICE_NAME_LEN = 64
 MAX_CLAIM_ID_LEN = 128
 
@@ -936,7 +940,15 @@ async def put_key_backup(
     version: int = 1,
     do_commit: bool = True,
 ) -> UserKeyBackup:
-    """Upsert the passphrase-wrapped private-key backup blob for a user."""
+    """Upsert the passphrase-wrapped private-key backup blob for a user.
+
+    ``version`` is the blob's format, 1 or 2; the server never reads it.
+    """
+    if version not in BACKUP_VERSIONS or isinstance(version, bool):
+        raise E2EEError(
+            ErrorCode.E2EEInvalidKeyMaterial,
+            f"Backup version must be one of {', '.join(map(str, BACKUP_VERSIONS))}.",
+        )
     if not ciphertext or not kdf_salt or not nonce:
         raise E2EEError(
             ErrorCode.E2EEInvalidKeyMaterial,

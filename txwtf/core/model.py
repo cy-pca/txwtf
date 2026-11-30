@@ -4162,6 +4162,10 @@ class EncryptedMessage(SystemObject, table=True):
 
     conversation_id: int = Field(foreign_key="conversation.id", index=True)
     sender_id: int = Field(foreign_key="user.id", index=True)
+    # The sender's E2EEDevice.device_id; null for an old client (device 1).
+    sender_device_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer(), nullable=True)
+    )
 
     # Opaque AEAD ciphertext of the message body (encrypted under the content
     # key). Base64 or the client's own framing — never interpreted server-side.
@@ -4221,6 +4225,13 @@ class EncryptedMessageKey(SystemObject, table=True):
     For paid/locked messages, ``released`` starts ``False`` and is flipped to
     ``True`` only after the recipient pays, gating access to the wrapped key
     (and thus the plaintext) without the server ever reading content.
+
+    With several devices per account (docs/roadmap/MULTI_DEVICE_E2EE.md) a row
+    is for one device of the recipient: ``recipient_device_id``, null meaning
+    device 1. Rows for the sender's own other devices have ``recipient_id``
+    equal to the sender. ``algorithm`` is the key's own format (``dr-v1``,
+    ``grp-dr-v1``, ``dr-v2``, ``rewrap-v2``), null on rows written before it
+    existed, which take their message's.
     """
 
     __tablename__ = "encrypted_message_key"
@@ -4228,12 +4239,20 @@ class EncryptedMessageKey(SystemObject, table=True):
         UniqueConstraint(
             "encrypted_message_id",
             "recipient_id",
-            name="uq_encrypted_message_key_msg_recipient",
+            "recipient_device_id",
+            name="uq_encrypted_message_key_msg_recipient_device",
         ),
     )
 
     encrypted_message_id: int = Field(foreign_key="encrypted_message.id", index=True)
     recipient_id: int = Field(foreign_key="user.id", index=True)
+    # The recipient's E2EEDevice.device_id; null for device 1.
+    recipient_device_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer(), nullable=True)
+    )
+    algorithm: Optional[str] = Field(default=None, sa_type=String(32), max_length=32)
+    # This key's X3DH envelope, for a dr-v1 key inside a dr-v2 message.
+    envelope: Optional[str] = Field(default=None, sa_type=Text())
 
     # Content key wrapped to this recipient's ratchet session (opaque).
     wrapped_key: str = Field(sa_type=Text())

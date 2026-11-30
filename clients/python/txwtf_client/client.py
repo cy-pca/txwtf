@@ -5748,6 +5748,14 @@ class E2EEAPI:
     def __init__(self, client: TxwtfClient):
         self.client: TxwtfClient = client
 
+    @staticmethod
+    def _device(device_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """``device_id`` as the query parameter the DM calls take.
+
+        None is device 1's view, as for single-device clients.
+        """
+        return {"device_id": int(device_id)} if device_id is not None else None
+
     # -- Key directory ----------------------------------------------------
 
     async def publish_keys(
@@ -5828,7 +5836,8 @@ class E2EEAPI:
         """Store the caller's passphrase-wrapped private-key backup blob.
 
         The server holds only opaque ciphertext + public KDF params; it can
-        never derive the key.
+        never derive the key. ``version`` is the blob's format: 1 (identity
+        and SPK) or 2 (account key and box key, multi-device).
         """
         body: Dict[str, Any] = {
             "ciphertext": ciphertext,
@@ -5850,10 +5859,14 @@ class E2EEAPI:
 
     # -- Encrypted direct messages (local) --------------------------------
 
-    async def encrypt_conversation(self, conversation_id: int) -> Dict[str, Any]:
+    async def encrypt_conversation(
+        self, conversation_id: int, device_id: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Cut a conversation over to end-to-end-encrypted mode (idempotent)."""
         return await self.client.request(
-            "POST", f"/e2ee/dm/conversations/{conversation_id}/encrypt"
+            "POST",
+            f"/e2ee/dm/conversations/{conversation_id}/encrypt",
+            params=self._device(device_id),
         )
 
     async def send_message(
@@ -5865,6 +5878,8 @@ class E2EEAPI:
         envelope: Optional[str] = None,
         price_scrip: Optional[Union[str, Decimal]] = None,
         expires_in: Optional[int] = None,
+        device_id: Optional[int] = None,
+        unreachable: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         """Send an end-to-end-encrypted direct message.
 
@@ -5874,11 +5889,21 @@ class E2EEAPI:
             ciphertext: Opaque client-encrypted message body.
             recipient_keys: One entry per other participant:
                 ``{"recipient": id|username, "wrapped_key": b64,
-                "header": b64}``.
+                "header": b64}``. For ``dr-v2``, one per device, with
+                ``device_id`` and ``algorithm`` (``dr-v2``, or ``dr-v1`` plus
+                ``envelope`` for a v1 device 1), including the sender's own
+                other devices.
             algorithm: Ratchet algorithm tag (default ``dr-v1``).
             envelope: Optional opaque envelope blob.
             price_scrip: Optional paid-content price (gates wrapped-key release).
             expires_in: Optional disappearing-message TTL in seconds.
+            device_id: The sending device; required for ``dr-v2``.
+            unreachable: ``dr-v2`` only: participants with no ``dr-v2``
+                device who get no key.
+
+        A ``dr-v2`` send whose keys don't cover the devices raises
+        ``httpx.HTTPStatusError`` with 409; its JSON body has ``missing``
+        and ``extra``.
         """
         body: Dict[str, Any] = {
             "ciphertext": ciphertext,
@@ -5891,8 +5916,13 @@ class E2EEAPI:
             body["price_scrip"] = str(price_scrip)
         if expires_in is not None:
             body["expires_in"] = int(expires_in)
+        if unreachable is not None:
+            body["unreachable"] = [int(u) for u in unreachable]
         return await self.client.request(
-            "POST", f"/e2ee/dm/conversations/{conversation_id}/messages", json=body
+            "POST",
+            f"/e2ee/dm/conversations/{conversation_id}/messages",
+            json=body,
+            params=self._device(device_id),
         )
 
     async def send_group_message(
@@ -5904,6 +5934,7 @@ class E2EEAPI:
         envelope: Optional[str] = None,
         price_scrip: Optional[Union[str, Decimal]] = None,
         expires_in: Optional[int] = None,
+        device_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Send an end-to-end-encrypted group message (sender fan-out).
 
@@ -5922,6 +5953,7 @@ class E2EEAPI:
             envelope=envelope,
             price_scrip=price_scrip,
             expires_in=expires_in,
+            device_id=device_id,
         )
 
     async def list_messages(
@@ -5929,25 +5961,88 @@ class E2EEAPI:
         conversation_id: int,
         limit: int = 50,
         before_id: Optional[int] = None,
+        device_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """List encrypted messages (newest first) for the caller."""
+        """List encrypted messages (newest first) for the caller.
+
+        With ``device_id`` each message carries that device's key, and
+        ``for_other_device`` when only the caller's other devices have one.
+        """
         params: Dict[str, Any] = {"limit": limit}
         if before_id is not None:
             params["before_id"] = before_id
+        params.update(self._device(device_id) or {})
         return await self.client.request(
             "GET",
             f"/e2ee/dm/conversations/{conversation_id}/messages",
             params=params,
         )
 
-    async def get_message_key(self, message_id: int) -> Dict[str, Any]:
+    async def get_message_key(
+        self, message_id: int, device_id: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Return the caller's wrapped key + header for a message, if released."""
-        return await self.client.request("GET", f"/e2ee/dm/messages/{message_id}/key")
-
-    async def unlock_message(self, message_id: int) -> Dict[str, Any]:
-        """Pay to unlock a paid encrypted DM, releasing the caller's key."""
         return await self.client.request(
-            "POST", f"/e2ee/dm/messages/{message_id}/unlock"
+            "GET",
+            f"/e2ee/dm/messages/{message_id}/key",
+            params=self._device(device_id),
+        )
+
+    async def unlock_message(
+        self, message_id: int, device_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Pay to unlock a paid encrypted DM, releasing all the caller's keys.
+
+        The key returned is ``device_id``'s (device 1's when None).
+        """
+        return await self.client.request(
+            "POST",
+            f"/e2ee/dm/messages/{message_id}/unlock",
+            params=self._device(device_id),
+        )
+
+    async def mark_messages_read(
+        self,
+        conversation_id: int,
+        device_id: Optional[int] = None,
+        up_to_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Record read receipts for one device (device 1 when None).
+
+        Returns ``{"conversation_id", "device_id", "marked"}``.
+        """
+        body: Dict[str, Any] = {}
+        if up_to_id is not None:
+            body["up_to_id"] = int(up_to_id)
+        return await self.client.request(
+            "POST",
+            f"/e2ee/dm/conversations/{conversation_id}/read",
+            json=body,
+            params=self._device(device_id),
+        )
+
+    async def add_message_keys(
+        self,
+        keys: List[Dict[str, Any]],
+        device_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Add ``rewrap-v2`` keys for the caller's own devices.
+
+        Args:
+            keys: ``{"message_id": int, "device_id": int, "wrapped_key": b64,
+                "header": b64}`` entries: a message's content key boxed for
+                one of the caller's active ``dr-v2`` devices.
+            device_id: The device doing the re-wrapping, if it names itself.
+
+        Returns:
+            ``{"added": [...], "skipped": [...]}``; a device that already
+            has a key for a message is skipped.
+        """
+        return await self.client.request(
+            "POST",
+            "/e2ee/dm/messages/keys",
+            json={"keys": keys},
+            params=self._device(device_id),
         )
 
     # -- Cross-domain (federated) encrypted DMs ---------------------------
