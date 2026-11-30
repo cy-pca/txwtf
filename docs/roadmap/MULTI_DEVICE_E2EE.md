@@ -1,10 +1,11 @@
 # Multi-device end-to-end encrypted DMs
 
 > **Status: design agreed, in progress.** The owner accepted every recommendation (D1-D11) on
-> 2026-11-28. W0 (cy-pca/txwtf#19) and S1 (cy-pca/txwtf#20) are merged, so the browser-store
-> problems listed in section 1 are fixed; S2 is next. The goal is encrypted DMs that can be read and written from
-> every client that supports them, all at once: the tx.wtf web app, nicotina, the sublevels app
-> (which mounts nicotina's `dm` component), the browser builds of those, and a phone beside a
+> 2026-11-28. W0 (cy-pca/txwtf#19), S1 (cy-pca/txwtf#20) and S2 (cy-pca/txwtf#22) are merged,
+> so the browser-store problems listed in section 1 are fixed and accounts have signed device
+> lists; S3 is next. The wire details S2 settled are written into sections 2, 3.1, 3.2, 5.4
+> and 8.3. The goal is encrypted DMs that can be read and written from every client that
+> supports them, all at once: the tx.wtf web app, nicotina, the sublevels app (which mounts nicotina's `dm` component), the browser builds of those, and a phone beside a
 > desktop. Today one device per account can read new messages. The nicotina components design
 > found this limit (cy-pca/nicotina#46, `docs/COMPONENTS.md` section 4.1, decision CD-8); this
 > note is the protocol change it asks txwtf for. The owner's answers are in
@@ -99,9 +100,19 @@ for every device of every recipient and for its own other devices. Three kinds o
   one libcvc store file. It has a server-assigned `device_id`, a small integer that is unique per
   user and never reused.
 - **The device list** is a statement signed by the AK:
-  `{v: 1, user_id, version, devices: [{device_id, identity_key_ed25519, identity_key_x25519}],
-  revoked: [device_id, ...]}`. `version` only goes up. A peer seals only to devices on the
-  newest list it has verified, and never accepts a lower version than one it has seen.
+  `{v: 1, user_id, version, account_box_x25519, devices: [{device_id, identity_key_ed25519,
+  identity_key_x25519}], revoked: [device_id, ...]}`. `version` only goes up. A peer seals only
+  to devices on the newest list it has verified, and never accepts a lower version than one it
+  has seen.
+  - The list signs the ABK too, so a server can't swap the key media grants are sealed to.
+  - The signature is Ed25519 by the AK over the ASCII prefix `txwtf-e2ee-device-list-v1:`
+    followed by the statement's UTF-8 bytes exactly as uploaded. The server stores and serves
+    that string verbatim, so clients verify the same bytes and need no canonical JSON. The
+    prefix keeps an AK signature (the AK starts out as device 1's identity key, which also signs
+    its SPKs) from passing for anything else.
+  - `revoked` is cumulative: it names every device that is revoked once the list applies, both
+    devices already revoked (signed or not) and devices taken off since the last list. Listed
+    devices become `active`. A pending device on neither list stays pending.
 - **Continuity with today.** The existing identity key pair becomes the account's AK and ABK
   ([D1](#decisions)): AK is today's `identity_key_ed25519`, ABK today's `identity_key_x25519`. So
   the fingerprint people already compare doesn't change, media grants already sealed to the
@@ -122,8 +133,8 @@ for every device of every recipient and for its own other devices. Three kinds o
 - **`user_identity_key`** stays, as each user's device 1 for old clients. The migration copies
   every row into `e2ee_device` as device 1, `active`, protocols `dr-v1`, and nothing else.
 - **`user_account_key`** (new, one row per user): `account_key_ed25519`, `account_box_x25519`,
-  `device_list` (the signed statement, as JSON), `device_list_version`, and `rotations` (signed
-  AK rotation statements, section 5.4).
+  `device_list` (the signed statement, the string as uploaded), `device_list_signature`,
+  `device_list_version`, and `rotations` (signed AK rotation statements, section 5.4).
 - **`user_signed_prekey`, `user_one_time_prekey`**: add `device_id`, default 1 for existing rows.
   The unique keys become `(user_id, device_id, key_id)`.
 - **`encrypted_message`**: add `sender_device_id` (null: an old client, read as device 1).
@@ -144,11 +155,13 @@ Old endpoints keep their shape and act on device 1, so today's clients work unch
 |---|---|---|
 | `POST` | `/e2ee/devices` | Register a device: its public keys, SPK, OPKs, name, protocols. Returns `device_id`, status `pending` |
 | `GET` | `/e2ee/devices` | The caller's devices, pending ones included, with `last_seen_at` and OPKs left per device |
-| `PUT` | `/e2ee/account` | Set the AK, ABK and the first signed device list. The first time, the AK must equal device 1's `identity_key_ed25519`, unless `reset: true` (section 8.3) |
-| `PUT` | `/e2ee/account/devices` | Upload a new signed device list. Refused unless its signature verifies against the AK and its version is higher. Devices on it become `active`; devices taken off become `revoked` |
+| `PUT` | `/e2ee/account` | Set the AK, ABK and a signed device list: the first upload, a list update that changes the ABK, an AK rotation (section 5.4) or a reset (section 8.3). The first time, the AK and ABK must equal device 1's `identity_key_ed25519` and `identity_key_x25519`, unless `reset: true` |
+| `PUT` | `/e2ee/account/devices` | Upload a new signed device list. Refused unless its signature verifies against the AK and its version is higher. Devices on it become `active`; devices taken off become `revoked`. The ABK stays as it is; `PUT /e2ee/account` with the same AK can change it |
+| `GET` | `/e2ee/account` | The caller's AK, ABK, device list (as uploaded), its signature and version, and the rotations. Consumes nothing |
+| `GET` | `/e2ee/account/{username}` | The same for any user. Consumes nothing |
 | `DELETE` | `/e2ee/devices/{device_id}` | Revoke without a signature (a lost device, no AK at hand): the server stops serving and delivering to it at once. A signed list should follow (section 5.3) |
 | `POST` | `/e2ee/devices/{device_id}/keys` | Rotate that device's SPK, or add OPKs. Never touches another device |
-| `GET` | `/e2ee/keys/{username}?devices=all` | Every active device's bundle, plus the AK, ABK and signed device list. Consumes one OPK per device returned. `&device_ids=2,5` limits it to the devices the caller has no session with |
+| `GET` | `/e2ee/keys/{username}?devices=all` | Every active device's bundle, plus the AK, ABK and signed device list (null for an account that has none). Consumes one OPK per device returned. `&device_ids=2,5` limits it to the devices the caller has no session with |
 | `POST` | `/e2ee/devices/{device_id}/messages` | Leave an opaque blob for one of the caller's own devices (linking, section 5.2) |
 | `GET` | `/e2ee/devices/{device_id}/messages` | Fetch and delete them |
 | `POST` | `/e2ee/dm/messages/keys` | Add `rewrap-v2` key rows for the caller's own devices on messages the caller can read (sections 6 and 8.2) |
@@ -270,7 +283,17 @@ list should follow when the user next restores the AK.
 ### 5.4 Rotating the account key
 
 If a revoked device held the AK ([D2](#decisions)), the next list is signed by a new AK, with a
-rotation statement signed by both the old and the new key. Peers that trust the old AK follow it
+rotation statement signed by both the old and the new key:
+
+```
+{v: 1, user_id, from: <old AK>, to: <new AK>, account_box_x25519: <new ABK>,
+ device_list_version: <the new list's version>}
+```
+
+It goes with the upload to `PUT /e2ee/account` as `rotation: {statement, old_signature,
+new_signature}`, the statement as a string. Each key signs the ASCII prefix
+`txwtf-e2ee-account-key-rotation-v1:` followed by the statement's UTF-8 bytes. The server keeps
+the rotations in order and serves them with the account. Peers that trust the old AK follow it
 without a warning. A peer seeing two different rotations from one AK shows a safety-number
 warning: one of them came from a revoked device colluding with the server.
 
@@ -350,7 +373,17 @@ were forked already; it keeps them only to show what it had opened.
 
 An account that wants a fresh start (lost every device and the backup) sends
 `PUT /e2ee/account` with `reset: true`: a new AK, every old device revoked, and peers see the
-safety number change.
+safety number change. The list may name only pending devices, and every older device must be in
+`revoked`. Earlier rotations are dropped. The version still has to go up.
+
+Device 1 and the legacy endpoints (`GET /e2ee/keys/{username}`, `/e2ee/keys/me`,
+`/e2ee/keys/identity/{id}`, `POST /e2ee/keys`, `/e2ee/keys/one-time`):
+
+- **A revoked device 1** ends them for that account. The `GET`s answer 404, and key uploads and
+  the legacy claim are refused.
+- **A new legacy identity** (`POST /e2ee/keys` with a different identity, from an old client
+  that lost its store) on an account with a list puts device 1 back to `pending`. v1 peers reach
+  it through the old bundle; v2 peers do again once a list names its new keys.
 
 ### 8.4 Turning v1 off
 
@@ -464,9 +497,9 @@ Each phase is one PR or a few. Server phases keep old clients working at every s
 
 | Phase | Repo | What | Needs |
 |---|---|---|---|
-| **W0** | txwtf (e2ee.js) | Fixes that don't wait for v2: the store scoped by user, a Web Lock across tabs, transactional decrypt and the skipped-key fix. Wire format unchanged | — |
-| **S1** | txwtf | Schema and migration (3.1); `e2ee_device` with every identity as device 1; per-device prekeys; `POST /e2ee/devices`, `GET /e2ee/devices`, per-device key rotation; publishing a device's keys never touches another's. Old endpoints act on device 1 | — |
-| **S2** | txwtf | `PUT /e2ee/account`, signed device lists, legacy claim, revocation (signed and unsigned), `GET /e2ee/keys/{user}?devices=all`, device messages for linking | S1 |
+| **W0** (done, cy-pca/txwtf#19) | txwtf (e2ee.js) | Fixes that don't wait for v2: the store scoped by user, a Web Lock across tabs, transactional decrypt and the skipped-key fix. Wire format unchanged | — |
+| **S1** (done, cy-pca/txwtf#20) | txwtf | Schema and migration (3.1); `e2ee_device` with every identity as device 1; per-device prekeys; `POST /e2ee/devices`, `GET /e2ee/devices`, per-device key rotation; publishing a device's keys never touches another's. Old endpoints act on device 1. The legacy claim (8.3) landed here too | — |
+| **S2** (done, cy-pca/txwtf#22) | txwtf | `PUT /e2ee/account`, `GET /e2ee/account`, signed device lists, revocation (signed and unsigned), `GET /e2ee/keys/{user}?devices=all`, device messages for linking | S1 |
 | **S3** | txwtf | `dr-v2` sends and listing: per-device rows, the sender's own devices, 409 mismatch, `device_id` on list calls, per-device paid unlock and receipts, `rewrap-v2` rows; backup v2 accepted; Python client parameters | S2 |
 | **W1** | txwtf (e2ee.js) | v2 store layout and in-place upgrade; device registration; `dr-v2` seal and open with list verification; re-wrapping for own devices; backup v2 | S3, W0 |
 | **W2** | txwtf (web UI) | Devices beside the lock icon, linking with the code, revoke, safety number = AK fingerprint, history choice ([D3](#decisions)) | W1 |
