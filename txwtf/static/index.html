@@ -2790,6 +2790,72 @@
                         </table>
                     </div>
                 </div>
+
+                <!-- App passwords: a password made for one kind of client
+                     (NMDC hubs today), never the account's own password. The
+                     secret is shown once, when it is created. -->
+                <div class="box">
+                    <div class="level mb-4">
+                        <div class="level-left">
+                            <div>
+                                <h2 class="title is-4 mb-0">
+                                    <span class="icon"><i class="fas fa-key"></i></span>
+                                    <span>App passwords / NMDC hubs</span>
+                                </h2>
+                                <p class="subtitle is-6 has-text-grey mb-0">
+                                    Log in to an NMDC hub from DC++, AirDC++ or ncdc with your username and one of these
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                    <form id="app-password-create-form" class="field has-addons mb-4" onsubmit="createAppPassword(event)">
+                        <div class="control is-expanded">
+                            <input id="app-password-name" class="input" type="text" maxlength="128"
+                                   placeholder="A name, for example &quot;laptop DC++&quot;" required>
+                        </div>
+                        <div class="control">
+                            <button type="submit" class="button is-primary">
+                                <span class="icon"><i class="fas fa-plus"></i></span>
+                                <span>Create</span>
+                            </button>
+                        </div>
+                    </form>
+                    <div id="app-password-new" class="notification is-warning is-light is-hidden">
+                        <p class="mb-2">
+                            Your new app password for <strong id="app-password-new-name"></strong>.
+                            Copy it now: it won't be shown again.
+                        </p>
+                        <div class="field has-addons mb-0">
+                            <div class="control is-expanded">
+                                <input id="app-password-new-secret" class="input is-family-monospace" type="text" readonly>
+                            </div>
+                            <div class="control">
+                                <button type="button" class="button" onclick="copyNewAppPassword()">
+                                    <span class="icon"><i class="fas fa-copy"></i></span>
+                                    <span>Copy</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="app-passwords-loading" class="notification is-light">Loading&hellip;</div>
+                    <div id="app-passwords-empty" class="notification is-light is-hidden">
+                        You have no app passwords.
+                    </div>
+                    <div id="app-passwords-content" class="table-container is-hidden">
+                        <table class="table is-fullwidth is-striped is-hoverable">
+                            <thead>
+                                <tr>
+                                    <th>Name</th>
+                                    <th>For</th>
+                                    <th>Created</th>
+                                    <th>Last used</th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody id="app-passwords-body"></tbody>
+                        </table>
+                    </div>
+                </div>
             </div>
         </section>
 

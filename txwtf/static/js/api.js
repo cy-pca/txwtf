@@ -2842,6 +2842,35 @@ class TxwtfAPI {
     }
 
     /**
+     * The current user's live app passwords, newest first. Never the secrets.
+     * @returns {Promise<Array<{id, name, scope, created_time, last_used_time}>>}
+     */
+    async listAppPasswords() {
+        return this.request('GET', '/user/app-passwords');
+    }
+
+    /**
+     * Make an app password. The answer's `password` is the only time the
+     * secret is returned.
+     * @returns {Promise<{id, name, scope, created_time, last_used_time, password}>}
+     */
+    async createAppPassword(name, scope = 'nmdc') {
+        return this.request('POST', '/user/app-passwords', { name, scope });
+    }
+
+    async renameAppPassword(id, name) {
+        return this.request('PUT', `/user/app-passwords/${encodeURIComponent(id)}`, { name });
+    }
+
+    /**
+     * Revoke an app password. A hub in the same process closes the logins
+     * that used it.
+     */
+    async revokeAppPassword(id) {
+        return this.request('DELETE', `/user/app-passwords/${encodeURIComponent(id)}`);
+    }
+
+    /**
      * Get the admin-curated managed-domains list shown to users in the
      * new-mailbox / new-alias dropdowns.
      * @returns {Promise<{domains: string[], default_domain: ?string}>}

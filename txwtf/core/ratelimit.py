@@ -117,6 +117,14 @@ DEFAULT_POLICIES: Dict[str, RatePolicy] = {
     # own and lock them out; it takes a genuinely distributed attack, which is
     # the case worth blocking.
     "auth_identifier": RatePolicy("auth_identifier", limit=50, window_seconds=60),
+    # An NMDC hub checking its users' app passwords (/oauth/app-passwords/check),
+    # per address and per hub client. One hub sends every user's login from
+    # one address, so this is far looser than ``auth_strict``; the per-username
+    # budget above still caps guessing at any one account, and the hub keeps
+    # its own limit (5 wrong passwords per 10 minutes) as well.
+    "app_password_check": RatePolicy(
+        "app_password_check", limit=120, window_seconds=60, burst_limit=30
+    ),
     # Endpoints that send mail or create accounts — abuse is someone else's
     # inbox, so these are tighter than the rest.
     "auth_email": RatePolicy("auth_email", limit=5, window_seconds=60),

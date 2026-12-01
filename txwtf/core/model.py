@@ -593,6 +593,40 @@ class GroupPermission(SystemObject, table=True):
     )
 
 
+class AppPassword(SystemObject, table=True):
+    """A password a user issues to one kind of outside client.
+
+    Today the only scope is ``nmdc``: a vanilla NMDC client (DC++, AirDC++,
+    ncdc) can send a nick and a password and nothing else, so it logs in to a
+    sublevels hub with the TX.WTF username and one of these (cy-pca/sublevels
+    docs/IDENTITY.md 3.3). It is never the account's own password, so a client
+    that keeps it in its favorites file holds something that opens only the
+    hub, and the user can revoke it alone.
+
+    The secret is generated server-side and shown once. It starts with
+    ``public_id``, which finds the row without a scan, so a check runs exactly
+    one hash; only the werkzeug hash of the whole secret is stored.
+    """
+
+    __tablename__ = "app_password"
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    public_id: str = Field(sa_type=String(16), max_length=16, unique=True, index=True)
+    name: str = Field(sa_type=String(128), max_length=128)
+    scope: str = Field(sa_type=String(32), max_length=32)
+    secret_hash: str = Field(sa_type=String(256), max_length=256)
+    created_time: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+    last_used_time: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    revoked_time: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
 #
 # OIDC identity-provider flow models (authorization-code + PKCE)
 #

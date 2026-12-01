@@ -100,6 +100,9 @@ _RULES: List[Tuple[Pattern, str, Optional[Tuple[str, ...]]]] = [
     # belong on the credential budget rather than the generic write tier.
     _rule(r"^/oauth/revoke$", "auth_strict", ("POST",)),
     _rule(r"^/oauth/introspect$", "auth_strict", ("POST",)),
+    # A hub's app-password checks: one hash each, but one hub sends all of its
+    # users' logins from one address (see the policy).
+    _rule(r"^/oauth/app-passwords/check$", "app_password_check", ("POST",)),
     # Logout verifies an id_token_hint against every published signing key.
     _rule(r"^/oauth/logout$", "auth_strict", ("GET",)),
     # Low-entropy 6-digit code: guessing must be as tightly capped as the
@@ -147,6 +150,7 @@ _IDENTIFIER_ROUTES: Tuple[Pattern, ...] = tuple(
         r"^/oauth/authorize/2fa$",
         r"^/user/password/reset/request$",
         r"^/user/password/reset/confirm$",
+        r"^/oauth/app-passwords/check$",
     )
 )
 

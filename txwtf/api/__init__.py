@@ -8216,6 +8216,23 @@ def create_app(
         prefix="/user/oidc",
     )
 
+    # App passwords (NMDC hubs today): the user's own management routes, and
+    # the check an external hub makes as its confidential client. A hub in
+    # this process calls txwtf.core.app_passwords.check_app_password, which
+    # uses the engine bound here.
+    from txwtf.api.app_passwords import (
+        get_app_password_check_router,
+        get_user_app_passwords_router,
+    )
+    from txwtf.core.app_passwords import bind_engine as bind_app_password_engine
+
+    bind_app_password_engine(engine)
+    app.include_router(
+        get_user_app_passwords_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/user/app-passwords",
+    )
+    app.include_router(get_app_password_check_router(engine))
+
     # Dynamic client registration (RFC 7591). Refuses everything unless an
     # initial access token is configured; see txwtf.api.oidc_registration.
     from txwtf.api.oidc_registration import get_oidc_registration_router

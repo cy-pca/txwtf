@@ -3600,6 +3600,13 @@ async def update_user(
     await session.commit()
     await session.refresh(user)
 
+    if "enabled" in changes and not user.enabled:
+        # A disabled account's app passwords stop working (the check refuses
+        # it); an embedded NMDC hub closes the logins that used them.
+        from txwtf.core.app_passwords import notify_account_disabled
+
+        await notify_account_disabled(session, user)
+
     if changes:
         await log_system_change(
             session,

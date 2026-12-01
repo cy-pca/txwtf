@@ -2332,6 +2332,8 @@ function showScreen(screenName, pushToHistory = true) {
         case 'auth':
             loadAuthSessions();
             loadAuthorizedApps();
+            hideNewAppPassword();
+            loadAppPasswords();
             break;
         case 'settings':
             // Initialize theme tab first since it's the default visible tab
@@ -7444,6 +7446,145 @@ async function revokeAuthorizedApp(clientId) {
 
 window.loadAuthorizedApps = loadAuthorizedApps;
 window.revokeAuthorizedApp = revokeAuthorizedApp;
+
+// ---- App passwords (NMDC hubs) ----------------------------------------
+// A password made for one kind of client, never the account's own. The
+// server returns the secret once, in the create answer; it is shown here and
+// then forgotten (it is not kept in this list or anywhere else).
+
+let appPasswords = [];
+
+const APP_PASSWORD_SCOPES = { nmdc: 'NMDC hubs' };
+
+function formatAppPasswordTime(value) {
+    return value ? escapeHtml(new Date(value).toLocaleString()) : '<span class="has-text-grey">never</span>';
+}
+
+async function loadAppPasswords() {
+    const loadingEl = document.getElementById('app-passwords-loading');
+    const emptyEl = document.getElementById('app-passwords-empty');
+    const contentEl = document.getElementById('app-passwords-content');
+    const bodyEl = document.getElementById('app-passwords-body');
+    if (!loadingEl || !bodyEl) return;
+
+    loadingEl.classList.remove('is-hidden');
+    emptyEl.classList.add('is-hidden');
+    contentEl.classList.add('is-hidden');
+
+    try {
+        appPasswords = await api.listAppPasswords();
+    } catch (err) {
+        loadingEl.textContent = 'Could not load app passwords: ' +
+            (err && err.message ? err.message : err);
+        return;
+    }
+
+    loadingEl.classList.add('is-hidden');
+    if (!appPasswords.length) {
+        emptyEl.classList.remove('is-hidden');
+        return;
+    }
+
+    bodyEl.innerHTML = '';
+    for (const pw of appPasswords) {
+        const tr = document.createElement('tr');
+        const id = Number(pw.id);
+        tr.innerHTML = `
+            <td>${escapeHtml(pw.name)}</td>
+            <td><span class="tag is-light">${escapeHtml(APP_PASSWORD_SCOPES[pw.scope] || pw.scope)}</span></td>
+            <td class="is-size-7">${pw.created_time ? escapeHtml(new Date(pw.created_time).toLocaleDateString()) : ''}</td>
+            <td class="is-size-7">${formatAppPasswordTime(pw.last_used_time)}</td>
+            <td class="has-text-right">
+                <button class="button is-small is-light" onclick="renameAppPassword(${id})">
+                    <span class="icon"><i class="fas fa-pen"></i></span>
+                    <span>Rename</span>
+                </button>
+                <button class="button is-small is-danger is-light" onclick="revokeAppPassword(${id})">
+                    <span class="icon"><i class="fas fa-ban"></i></span>
+                    <span>Revoke</span>
+                </button>
+            </td>`;
+        bodyEl.appendChild(tr);
+    }
+    contentEl.classList.remove('is-hidden');
+}
+
+async function createAppPassword(event) {
+    if (event) event.preventDefault();
+    const nameEl = document.getElementById('app-password-name');
+    const name = (nameEl.value || '').trim();
+    if (!name) return;
+    try {
+        const created = await api.createAppPassword(name, 'nmdc');
+        document.getElementById('app-password-new-name').textContent = created.name;
+        document.getElementById('app-password-new-secret').value = created.password;
+        document.getElementById('app-password-new').classList.remove('is-hidden');
+        nameEl.value = '';
+        await loadAppPasswords();
+    } catch (err) {
+        showNotification(
+            'Could not create the app password: ' + escapeHtml(err && err.message ? err.message : String(err)),
+            'danger');
+    }
+}
+
+async function copyNewAppPassword() {
+    const secretEl = document.getElementById('app-password-new-secret');
+    try {
+        await navigator.clipboard.writeText(secretEl.value);
+        showNotification('App password copied', 'success');
+    } catch (err) {
+        secretEl.select();
+        showNotification('Select the password and copy it yourself', 'warning');
+    }
+}
+
+function hideNewAppPassword() {
+    const box = document.getElementById('app-password-new');
+    if (!box) return;
+    box.classList.add('is-hidden');
+    document.getElementById('app-password-new-secret').value = '';
+}
+
+async function renameAppPassword(id) {
+    const pw = appPasswords.find(p => p.id === id);
+    const name = prompt('New name for this app password:', pw ? pw.name : '');
+    if (name === null || !name.trim()) return;
+    try {
+        await api.renameAppPassword(id, name.trim());
+        await loadAppPasswords();
+    } catch (err) {
+        showNotification(
+            'Could not rename the app password: ' + escapeHtml(err && err.message ? err.message : String(err)),
+            'danger');
+    }
+}
+
+async function revokeAppPassword(id) {
+    const pw = appPasswords.find(p => p.id === id);
+    const label = pw ? pw.name : 'this app password';
+    if (!confirm(
+        `Revoke "${label}"?\n\n` +
+        'Hubs logged in with it are disconnected, and it stops working at once.')) {
+        return;
+    }
+    try {
+        await api.revokeAppPassword(id);
+        hideNewAppPassword();
+        showNotification(`Revoked ${escapeHtml(label)}`, 'success');
+        await loadAppPasswords();
+    } catch (err) {
+        showNotification(
+            'Could not revoke the app password: ' + escapeHtml(err && err.message ? err.message : String(err)),
+            'danger');
+    }
+}
+
+window.loadAppPasswords = loadAppPasswords;
+window.createAppPassword = createAppPassword;
+window.copyNewAppPassword = copyNewAppPassword;
+window.renameAppPassword = renameAppPassword;
+window.revokeAppPassword = revokeAppPassword;
 window.describeOidcScope = describeOidcScope;
 
 async function loadAuthSessions() {
