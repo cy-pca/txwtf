@@ -2863,6 +2863,12 @@
                                     <span>Country Policy</span>
                                 </a>
                             </li>
+                            <li id="settings-tab-traffic" class="is-hidden">
+                                <a onclick="showSettingsTab('traffic')">
+                                    <span class="icon is-small"><i class="fas fa-chart-line"></i></span>
+                                    <span>Traffic</span>
+                                </a>
+                            </li>
                             <li id="settings-tab-background">
                                 <a onclick="showSettingsTab('background')">
                                     <span class="icon is-small"><i class="fas fa-globe"></i></span>
@@ -4541,6 +4547,184 @@
                             <div class="field">
                                 <div class="control">
                                     <button class="button is-primary" id="country-policy-save" onclick="saveCountryPolicy()">Save</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Traffic Tab Content (StatsTrafficView; TRAFFIC_ANALYTICS.md TA4) -->
+                    <div id="settings-content-traffic" class="settings-tab-content is-hidden">
+                        <div class="level mb-2">
+                            <div class="level-left">
+                                <h3 class="title is-5 mb-0">Live</h3>
+                            </div>
+                            <div class="level-right">
+                                <p id="traffic-live-window" class="is-size-7 has-text-grey"></p>
+                            </div>
+                        </div>
+                        <p class="help mb-3">The last complete minute, summed across nodes, refreshed every 10 seconds.</p>
+                        <div class="columns is-multiline" id="traffic-live-tiles">
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-info is-light has-text-centered">
+                                    <p class="heading">Requests / s</p>
+                                    <p id="traffic-live-rps" class="title is-4">-</p>
+                                    <p id="traffic-live-requests" class="is-size-7"></p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-info is-light has-text-centered">
+                                    <p class="heading">Status classes</p>
+                                    <p id="traffic-live-status" class="title is-5">-</p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-warning is-light has-text-centered">
+                                    <p class="heading">Latency avg / max</p>
+                                    <p id="traffic-live-latency" class="title is-4">-</p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-warning is-light has-text-centered">
+                                    <p class="heading">Bytes in / out per second</p>
+                                    <p id="traffic-live-bytes" class="title is-5">-</p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-success is-light has-text-centered">
+                                    <p class="heading">Logins</p>
+                                    <p id="traffic-live-logins" class="title is-4">-</p>
+                                    <p id="traffic-live-logins-detail" class="is-size-7"></p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-danger is-light has-text-centered">
+                                    <p class="heading">Refusals</p>
+                                    <p id="traffic-live-refusals" class="title is-4">-</p>
+                                    <p id="traffic-live-refusals-detail" class="is-size-7"></p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-success is-light has-text-centered">
+                                    <p class="heading">Live WebSocket connections</p>
+                                    <p id="traffic-live-connections" class="title is-4">-</p>
+                                    <p id="traffic-live-connections-nodes" class="is-size-7"></p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-success is-light has-text-centered">
+                                    <p class="heading">Logged-in sessions</p>
+                                    <p id="traffic-live-sessions" class="title is-4">-</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="level mt-5 mb-3">
+                            <div class="level-left">
+                                <h3 class="title is-5 mb-0">History</h3>
+                            </div>
+                            <div class="level-right">
+                                <div class="field has-addons">
+                                    <div class="control">
+                                        <div class="select is-small">
+                                            <select id="traffic-range" onchange="loadTrafficHistory()">
+                                                <option value="1">Last hour</option>
+                                                <option value="24" selected>Last 24 hours</option>
+                                                <option value="168">Last 7 days</option>
+                                                <option value="720">Last 30 days</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <div class="control">
+                                        <button class="button is-small" id="traffic-refresh" onclick="loadTrafficHistory()" title="Refresh">
+                                            <span class="icon is-small"><i class="fas fa-sync-alt"></i></span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="columns is-multiline">
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Requests / s by status class</h3>
+                                <div id="traffic-chart-requests" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Latency (ms)</h3>
+                                <div id="traffic-chart-latency" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Bytes / s</h3>
+                                <div id="traffic-chart-bytes" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Live WebSocket connections</h3>
+                                <div id="traffic-chart-connections" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Top countries</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Country</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-country">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Top route groups</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Group</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-group">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Refusals by reason</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Reason</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-refusal_reason">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Logins by method</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Method</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-login_method">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
                                 </div>
                             </div>
                         </div>
