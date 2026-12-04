@@ -111,6 +111,7 @@ from txwtf.core.errors import (
     TXWTFError,
     DatabaseError,
 )
+from txwtf.core import country_policy
 from txwtf.core.events import (
     get_event_bus,
     emit_user_event,
@@ -3920,6 +3921,18 @@ async def execute_login(
     # by its home instance (see txwtf.core.fed_auth). Refused explicitly rather
     # than relying on the placeholder hash never matching -- a future change to
     # how shadow accounts are seeded must not quietly become a login bypass.
+    # Country policy (TRAFFIC_ANALYTICS.md, section 7). From a refused
+    # country the password is checked as above, but only an exempt account
+    # goes on; every other attempt gets the country refusal, right password
+    # or not, so the refusal says nothing about the account. Exemption is
+    # looked up whatever the password, so its cost is no oracle either.
+    if country_policy.pending_refusal(request) is not None:
+        await country_policy.check_login(
+            session, request, user.id if user is not None else None
+        )
+        if user is None or not password_ok or user.home_domain:
+            country_policy.refuse(request)
+
     if user is None or not password_ok or user.home_domain:
         raise LoginError(ErrorCode.InvalidCredentials, "Access denied!")
 
@@ -4114,7 +4127,10 @@ async def verify_login_2fa(
     )
     verification = (await session.exec(v_stmt)).first()
     if verification is None:
+        country_policy.refuse(request)
         raise LoginError(ErrorCode.InvalidInput, _LOGIN_2FA_REJECT_MSG)
+    # From a refused country, only an exempt account's code is checked.
+    await country_policy.check_login(session, request, verification.user_id)
 
     async def _burn() -> None:
         verification.verified = True
@@ -4207,9 +4223,15 @@ async def execute_oidc_login(
     """
     from txwtf.core import oidc_flow
 
-    _record, client, user = await oidc_flow.resolve_api_session_grant(
-        session, access_token
-    )
+    try:
+        _record, client, user = await oidc_flow.resolve_api_session_grant(
+            session, access_token
+        )
+    except oidc_flow.OIDCFlowError:
+        # From a refused country a bad token gets the same refusal as a good
+        # one for an account that isn't exempt.
+        country_policy.refuse(request)
+        raise
     cap = timedelta(seconds=oidc_flow.REFRESH_TOKEN_TTL_SECONDS)
     if expire_delta is None or expire_delta <= timedelta(0):
         expire_delta = timedelta(hours=1)
@@ -4242,6 +4264,10 @@ async def _complete_login(
     execute_oidc_login so the second factor and the OIDC exchange have exactly
     the same side effects as a plain login.
     """
+    # Every login ends here, so this is where the country policy's login rule
+    # holds whatever the way in: no session for an account that isn't exempt.
+    await country_policy.check_login(session, request, user.id)
+
     token_payload = await authorized_session_launch(
         session,
         user.id,

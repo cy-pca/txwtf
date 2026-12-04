@@ -139,6 +139,7 @@ from txwtf.core.defaults import (
 from txwtf.core.codes import ErrorCode, PermissionCode
 from txwtf.core.errors import (
     TXWTFError,
+    CountryRefusedError,
     AuthorizedSessionError,
     PermissionError,
     InviteError,
@@ -298,6 +299,10 @@ from txwtf.core.wallet.admin import (
 )
 from txwtf.core.wallet.fees import estimate_withdrawal_fee
 from txwtf.core.wallet import get_wallet_config
+from txwtf.api.country_policy import (
+    CountryPolicyMiddleware,
+    country_refused_handler,
+)
 from txwtf.api.ratelimit import RateLimitMiddleware
 from txwtf.core.retention import (
     RETENTION_DATA_TYPES,
@@ -802,6 +807,9 @@ async def map_txwtf_errors(default_status_code=400, code_map=None):
 
     try:
         yield
+    except CountryRefusedError:
+        # Answered by country_refused_handler, with the country in the body.
+        raise
     except TXWTFError as e:
         code, msg = e.args
 
@@ -7881,6 +7889,18 @@ def create_app(
     # Add user activity tracking middleware
     app.add_middleware(UserActivityMiddleware, engine=engine, jwt_secret=jwt_secret)
 
+    # Country deny/allow policy, just inside the rate limiter: a flood from a
+    # refused country is throttled before it costs a geolocation or a session
+    # lookup, and a refusal is answered before the session lookups and the
+    # handler inside. It logs its own refusals, as the rate limiter does.
+    app.add_middleware(
+        CountryPolicyMiddleware,
+        engine=engine,
+        jwt_secret=jwt_secret,
+        jwt_algorithm=jwt_algorithm,
+    )
+    app.add_exception_handler(CountryRefusedError, country_refused_handler)
+
     # Rate limiting. Added last so it wraps the others and runs FIRST on the
     # way in (Starlette applies middleware in reverse registration order):
     # a flood should be rejected before it costs a request-log write, a
@@ -8333,6 +8353,14 @@ def create_app(
 
     app.include_router(
         get_content_retention_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Country deny/allow policy (TRAFFIC_ANALYTICS.md, section 7). The
+    # middleware is registered with the others above.
+    from txwtf.api.country_policy import get_country_policy_router
+
+    app.include_router(
+        get_country_policy_router(engine, jwt_secret, jwt_algorithm),
     )
 
     # Per-account bot memory (durable, queryable, audience-scoped)

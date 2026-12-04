@@ -318,6 +318,10 @@ ErrorCode = IntEnum(
         # Multi-device E2EE phase S3: a dr-v2 send whose keys don't cover the
         # recipients' devices (appended to preserve values).
         "E2EEDeviceMismatch",
+        # Traffic analytics TA6: a request from a country the country policy
+        # refuses (appended to preserve values). See
+        # docs/roadmap/TRAFFIC_ANALYTICS.md, section 7.
+        "CountryRefused",
     ],
 )
 
@@ -724,6 +728,12 @@ PermissionCodeInfo = {
     "MediaStoreGrantAsUser": "Grant/revoke access to the current user's encrypted media",
     "MediaStoreReadAsUser": "Fetch encrypted media ciphertext and own wrapped key for objects granted to the current user",
     "OIDCClientAdmin": "ADMIN: Register, inspect, rotate and delete OIDC relying-party clients",
+    # Country policy (docs/roadmap/TRAFFIC_ANALYTICS.md, section 7). Holding
+    # TrafficCountryPolicyExempt exempts an account from the policy; the admin
+    # group holds it like every other code.
+    "TrafficCountryPolicyGet": "ADMIN: View the country deny/allow policy",
+    "TrafficCountryPolicySet": "ADMIN: Change the country deny/allow policy",
+    "TrafficCountryPolicyExempt": "ADMIN: Exempt from the country deny/allow policy",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 

@@ -7925,6 +7925,16 @@ function updateSettingsButtonVisibility() {
         }
     }
     
+    // Country policy tab, for admins who may read or change it
+    const countryTab = document.getElementById('settings-tab-country');
+    if (countryTab) {
+        if (hasPermission('TrafficCountryPolicyGet') || hasPermission('TrafficCountryPolicySet')) {
+            countryTab.classList.remove('is-hidden');
+        } else {
+            countryTab.classList.add('is-hidden');
+        }
+    }
+
     // Show monetization/platform-fee tab to billing admins
     const monetizationTab = document.getElementById('settings-tab-monetization');
     if (monetizationTab) {
@@ -8030,6 +8040,10 @@ function showSettingsTab(tabName) {
     if (monetizationTab) {
         monetizationTab.classList.toggle('is-active', tabName === 'monetization');
     }
+    const countryTab = document.getElementById('settings-tab-country');
+    if (countryTab) {
+        countryTab.classList.toggle('is-active', tabName === 'country');
+    }
 
     // Show/hide content
     document.getElementById('settings-content-theme').classList.toggle('is-hidden', tabName !== 'theme');
@@ -8053,6 +8067,10 @@ function showSettingsTab(tabName) {
     const monetizationContent = document.getElementById('settings-content-monetization');
     if (monetizationContent) {
         monetizationContent.classList.toggle('is-hidden', tabName !== 'monetization');
+    }
+    const countryContent = document.getElementById('settings-content-country');
+    if (countryContent) {
+        countryContent.classList.toggle('is-hidden', tabName !== 'country');
     }
 
     // Initialize theme presets if showing theme tab
@@ -8106,6 +8124,58 @@ function showSettingsTab(tabName) {
         loadTreasuryPanel();
         loadMonetizationSettings();
     }
+
+    if (tabName === 'country') {
+        loadCountryPolicy();
+    }
+}
+
+// ==================== Country policy (TRAFFIC_ANALYTICS.md, section 7) ====================
+
+async function loadCountryPolicy() {
+    try {
+        const policy = await api.getCountryPolicy();
+        document.getElementById('country-policy-mode').value = policy.mode;
+        document.getElementById('country-policy-countries').value = (policy.countries || []).join(', ');
+        document.getElementById('country-policy-admit-unknown').checked = !!policy.admit_unknown;
+        document.getElementById('country-policy-exempt-federation').checked = !!policy.exempt_federation;
+        document.getElementById('country-policy-exempt-backchannel').checked = !!policy.exempt_backchannel;
+        document.getElementById('country-policy-exempt-users').value = (policy.exempt_users || []).join('\n');
+        document.getElementById('country-policy-geoip-warning').classList.toggle('is-hidden', !!policy.geoip_available);
+    } catch (error) {
+        showError('Could not load the country policy: ' + error.message);
+    }
+}
+
+async function saveCountryPolicy() {
+    const split = (text, pattern) => text.split(pattern).map(s => s.trim()).filter(Boolean);
+    const policy = {
+        mode: document.getElementById('country-policy-mode').value,
+        countries: split(document.getElementById('country-policy-countries').value, /[\s,]+/),
+        admit_unknown: document.getElementById('country-policy-admit-unknown').checked,
+        exempt_federation: document.getElementById('country-policy-exempt-federation').checked,
+        exempt_backchannel: document.getElementById('country-policy-exempt-backchannel').checked,
+        exempt_users: split(document.getElementById('country-policy-exempt-users').value, /[\s,]+/),
+    };
+    try {
+        await api.updateCountryPolicy(policy);
+        showSuccess('Country policy saved');
+        await loadCountryPolicy();
+    } catch (error) {
+        showError('Could not save the country policy: ' + error.message);
+    }
+}
+
+// One line saying why, when the country policy refuses a request.
+function showCountryRefusedBanner(data) {
+    const banner = document.getElementById('country-refused-banner');
+    if (!banner) return;
+    banner.textContent = (data && data.detail) || 'This server does not accept connections from your location.';
+    banner.classList.remove('is-hidden');
+}
+
+if (typeof api !== 'undefined' && api.setCountryRefusedCallback) {
+    api.setCountryRefusedCallback(showCountryRefusedBanner);
 }
 
 // ===== Monetization / platform-fee admin panel =====
