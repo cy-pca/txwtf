@@ -1,0 +1,150 @@
+"""Batched writes to ``RequestLog``.
+
+Before this, every HTTP request opened a session and committed one row on its
+way out. That is a database round trip per request, and it was skipped for
+requests the rate limiter refused, so floods and refusals never showed up.
+
+Now a request is :meth:`RequestLogWriter.record`-ed into a bounded in-memory
+queue, and a background task writes the queue in one transaction every
+``flush_seconds`` (and on shutdown). Recording is a list append, cheap enough
+for the rate limiter to log its own 429s before anything else runs.
+
+With ``flush_seconds`` 0 the writer is write-through instead: the middleware
+flushes at the end of each request, as the old code wrote. create_app uses
+that on SQLite, where every session shares one connection and a background
+commit could land in the middle of a request's statements.
+
+When the queue is full (the database is down, or a flood outruns the flusher)
+new rows are dropped and counted in :attr:`RequestLogWriter.dropped`, rather
+than growing memory without bound.
+
+Part of TA1 in docs/roadmap/TRAFFIC_ANALYTICS.md.
+"""
+
+import asyncio
+import logging
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from txwtf.core.db import SYSTEM_USER_ID, get_session
+from txwtf.core.model import RequestLog
+
+logger = logging.getLogger(__name__)
+
+_writer: Optional["RequestLogWriter"] = None
+
+
+class RequestLogWriter:
+    """Collects request-log rows in memory and writes them in batches."""
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        flush_seconds: float = 2.0,
+        max_queue: int = 20000,
+        max_batch: int = 1000,
+    ):
+        self.engine = engine
+        self.flush_seconds = flush_seconds
+        self.max_queue = max_queue
+        self.max_batch = max_batch
+        self.dropped = 0
+        self.written = 0
+        self._queue: List[Dict[str, Any]] = []
+        self._task: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+
+    def record(self, **fields: Any) -> None:
+        """Queue one ``RequestLog`` row (its column values). Never blocks."""
+        if len(self._queue) >= self.max_queue:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 10000 == 0:
+                logger.warning(
+                    "Request log queue is full (%d rows); %d row(s) dropped",
+                    self.max_queue,
+                    self.dropped,
+                )
+            return
+        self._queue.append(fields)
+
+    @property
+    def write_through(self) -> bool:
+        """Whether the caller flushes after each record (no background task)."""
+        return self.flush_seconds <= 0
+
+    @property
+    def pending(self) -> int:
+        return len(self._queue)
+
+    async def flush(self) -> int:
+        """Write everything queued so far; returns how many rows were written.
+
+        Writes in chunks of ``max_batch``. A failed chunk is dropped and
+        logged, not retried, so a broken database can't wedge the queue.
+        """
+        async with self._lock:
+            total = 0
+            while self._queue:
+                batch = self._queue[: self.max_batch]
+                del self._queue[: self.max_batch]
+                try:
+                    async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                        s.add_all([RequestLog(**row) for row in batch])
+                        await s.commit()
+                    total += len(batch)
+                except Exception as e:
+                    self.dropped += len(batch)
+                    logger.warning(
+                        "Failed to write %d request log row(s): %s", len(batch), e
+                    )
+            self.written += total
+            return total
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(self.flush_seconds)
+            try:
+                await self.flush()
+            except Exception:  # pragma: no cover - flush already logs
+                logger.exception("Request log flush failed")
+
+    def start(self) -> None:
+        if self.write_through:
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run(), name="request-log-writer")
+
+    async def stop(self) -> None:
+        """Stop the background task and write what's left."""
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        await self.flush()
+
+
+def set_request_log_writer(writer: Optional[RequestLogWriter]) -> None:
+    """Make ``writer`` the one :func:`record_request` uses (create_app does)."""
+    global _writer
+    _writer = writer
+
+
+def get_request_log_writer() -> Optional[RequestLogWriter]:
+    return _writer
+
+
+def record_request(**fields: Any) -> None:
+    """Queue a ``RequestLog`` row on the app's writer; a no-op without one."""
+    if _writer is not None:
+        _writer.record(**fields)
+
+
+async def flush_request_log() -> int:
+    """Write the queued rows now (tests, and before reading the log)."""
+    if _writer is None:
+        return 0
+    return await _writer.flush()
