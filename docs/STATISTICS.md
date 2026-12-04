@@ -209,13 +209,27 @@ It computes statistics for multiple time periods (1h, 24h, 7d) and caches result
 
 ## Request Logging
 
-All API requests (except static files and health checks) are logged to the `RequestLog` table via middleware:
+All API requests and WebSocket sessions (except static files and the root page) are logged to the
+`RequestLog` table by `RequestLoggingMiddleware`:
 
-- Request method, endpoint, status code
-- Response time in milliseconds
-- User ID (if authenticated)
-- User agent, remote address, referrer
-- Request and response sizes
+- Request method (`WS` for a WebSocket session), endpoint, status code (a WebSocket session is
+  101 when accepted, 403 when refused)
+- Response time in milliseconds (a WebSocket session's duration)
+- User ID, when a bearer token named one
+- User agent and referrer
+- The client's address, resolved the way the rate limiter does it: `X-Forwarded-For` counts only
+  from a trusted proxy (`TXWTF_TRUSTED_PROXIES`, default loopback and private ranges), so it is
+  the real client and can't be forged from outside
+- The client's country (`geo_country_code`), from a cached GeoLite2 lookup; country only. The
+  database (`GEOIP_DATABASE_PATH`) is reopened within a minute when its file changes or appears
+- Request and response sizes in bytes
+- Requests the rate limiter refuses, with status 429
+
+Rows are written in batches by `txwtf.core.request_log.RequestLogWriter`: every
+`TXWTF_REQUEST_LOG_FLUSH_SECONDS` (default 2 on PostgreSQL and MySQL) and at shutdown. On SQLite the
+default is 0, which writes at the end of each request. The queue holds at most
+`TXWTF_REQUEST_LOG_MAX_QUEUE` rows (default 20000); beyond that new rows are dropped and counted
+rather than growing memory.
 
 ## Frontend Usage
 

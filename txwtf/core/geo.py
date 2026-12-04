@@ -15,6 +15,8 @@ https://www.maxmind.com.
 
 import os
 import logging
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional
 from pathlib import Path
@@ -67,6 +69,13 @@ class GeoIPService:
     _instance: Optional["GeoIPService"] = None
     _reader: Optional["geoip2.database.Reader"] = None
 
+    #: How often (seconds) a lookup may stat the database file to see whether
+    #: it changed. MaxMind republishes GeoLite2 twice a week; picking a new
+    #: file up within a minute, without a restart, is plenty.
+    RELOAD_CHECK_SECONDS = 60.0
+    #: Addresses kept in the country cache (per loaded database).
+    COUNTRY_CACHE_SIZE = 8192
+
     def __init__(self, database_path: Optional[str] = None):
         """
         Initialize the GeoIP service.
@@ -78,6 +87,10 @@ class GeoIPService:
         """
         self._database_path = database_path
         self._reader = None
+        self._loaded_path: Optional[str] = None
+        self._loaded_mtime: Optional[float] = None
+        self._last_check = 0.0
+        self._country_cache: "OrderedDict[str, Optional[str]]" = OrderedDict()
         self._load_database()
 
     @classmethod
@@ -135,11 +148,43 @@ class GeoIPService:
             return
 
         try:
-            self._reader = geoip2.database.Reader(db_path)
-            logger.info(f"GeoIP database loaded from: {db_path}")
+            mtime = os.path.getmtime(db_path)
+            reader = geoip2.database.Reader(db_path)
         except Exception as e:
             logger.error(f"Failed to load GeoIP database: {e}")
-            self._reader = None
+            return
+        old, self._reader = self._reader, reader
+        self._loaded_path, self._loaded_mtime = db_path, mtime
+        self._country_cache.clear()
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        logger.info(f"GeoIP database loaded from: {db_path}")
+
+    def _maybe_reload(self) -> None:
+        """Reopen the database when its file changed, or appeared.
+
+        Stats the file at most every ``RELOAD_CHECK_SECONDS``. A database
+        installed after startup is picked up the same way, so geolocation
+        doesn't need a restart to start working either.
+        """
+        if not GEOIP2_AVAILABLE:
+            return
+        now = time.monotonic()
+        if now - self._last_check < self.RELOAD_CHECK_SECONDS:
+            return
+        self._last_check = now
+        path = self._database_path or self._find_database()
+        if not path:
+            return
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return
+        if path != self._loaded_path or mtime != self._loaded_mtime:
+            self._load_database()
 
     def is_available(self) -> bool:
         """Check if the GeoIP service is available and ready for lookups."""
@@ -156,6 +201,7 @@ class GeoIPService:
             GeoLocation with available geographic data.
             Returns empty GeoLocation if lookup fails or service unavailable.
         """
+        self._maybe_reload()
         if not self._reader or not ip_address:
             return GeoLocation()
 
@@ -185,6 +231,28 @@ class GeoIPService:
         except Exception as e:
             logger.debug(f"GeoIP lookup failed for {ip_address}: {e}")
             return GeoLocation()
+
+    def country_code(self, ip_address: str) -> Optional[str]:
+        """The ISO country code for an address, or None; cached.
+
+        For logging every request: one database lookup per distinct address
+        (per loaded database), not per request. Private and unknown addresses
+        are None.
+        """
+        if not ip_address:
+            return None
+        self._maybe_reload()
+        if not self._reader:
+            return None
+        cache = self._country_cache
+        if ip_address in cache:
+            cache.move_to_end(ip_address)
+            return cache[ip_address]
+        code = self.lookup(ip_address).country_code
+        cache[ip_address] = code
+        if len(cache) > self.COUNTRY_CACHE_SIZE:
+            cache.popitem(last=False)
+        return code
 
     def _is_private_ip(self, ip_address: str) -> bool:
         """Check if an IP address is private/reserved."""
@@ -268,3 +336,8 @@ def lookup_ip(ip_address: str) -> GeoLocation:
         GeoLocation with available geographic data.
     """
     return get_geo_service().lookup(ip_address)
+
+
+def country_code(ip_address: str) -> Optional[str]:
+    """The ISO country code for an address, or None (cached per address)."""
+    return get_geo_service().country_code(ip_address)

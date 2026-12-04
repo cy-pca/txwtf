@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import time
-from typing import Any, Union, List, Dict, Optional
+from typing import Any, Union, List, Dict, Optional, Tuple
 from typing_extensions import Annotated
 from sqlmodel import select
 from sqlalchemy import func
@@ -475,12 +475,16 @@ class JWTBearer(HTTPBearer):
             )
 
         try:
-            return await self.verify_jwt(credentials.credentials)
+            payload = await self.verify_jwt(credentials.credentials)
         except TXWTFError as e:
             code, msg = e.args
             raise HTTPException(
                 status_code=401, detail="{} ({})".format(msg, code.name)
             )
+        # The request log (RequestLoggingMiddleware) reads the user from the
+        # scope, which the router shares with the middleware.
+        request.scope["user_id"] = payload.get("user_id")
+        return payload
 
     async def verify_jwt(self, jwtoken: str):
         payload = decode_jwt(self._jwt_secret, self._jwt_algorithm, jwtoken)
@@ -582,79 +586,126 @@ class FrontendNoCacheMiddleware:
 
 
 class RequestLoggingMiddleware:
-    """Middleware to log API requests for statistics."""
+    """Middleware to log API requests and WebSocket sessions for statistics.
 
-    def __init__(self, app, engine: AsyncEngine):
+    Rows go to a :class:`txwtf.core.request_log.RequestLogWriter`, which writes
+    them in batches, so logging costs a list append on the request path. Each
+    row has the client's real address (the rate limiter's trusted-proxy rule,
+    not the proxy's), its country (a cached GeoIP lookup; country only), the
+    request and response sizes, and the user when a bearer token named one.
+    A WebSocket session is one row, method ``WS``, with its duration as the
+    response time and 101 (accepted) or 403 (refused) as its status.
+    """
+
+    def __init__(self, app, engine: AsyncEngine, writer=None):
         self.app = app
         self.engine = engine
+        self.writer = writer
+
+    @staticmethod
+    def _header(scope, name: bytes) -> Optional[str]:
+        for key, value in scope.get("headers") or ():
+            if key == name:
+                return value.decode("latin-1")
+        return None
+
+    def _client(self, scope) -> Tuple[Optional[str], Optional[str]]:
+        from txwtf.core.geo import country_code
+        from txwtf.core.ratelimit import client_identity
+
+        peer = (scope.get("client") or (None,))[0]
+        addr = client_identity(peer, self._header(scope, b"x-forwarded-for"))
+        if addr == "unknown":
+            return None, None
+        try:
+            country = country_code(addr)
+        except Exception:
+            country = None
+        return addr[:256], country
+
+    def _record(self, scope, **fields) -> None:
+        if self.writer is None:
+            return
+        path = scope.get("path", "") or ""
+        addr, country = self._client(scope)
+        user_agent = self._header(scope, b"user-agent")
+        referrer = self._header(scope, b"referer")
+        self.writer.record(
+            endpoint=path[:256] or None,
+            user_id=scope.get("user_id"),
+            user_agent=user_agent[:512] if user_agent else None,
+            referrer=referrer[:512] if referrer else None,
+            remote_addr=addr,
+            geo_country_code=country,
+            **fields,
+        )
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        kind = scope["type"]
+        if kind not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "") or ""
+        # Static files and the root page aren't API traffic.
+        if path.startswith("/static") or path == "/":
             await self.app(scope, receive, send)
             return
 
         import time
 
         start_time = time.time()
-
-        # Create a new Request to extract info
-        request = Request(scope, receive, send)
-
-        # Track response status code
-        status_code = 200
+        status_code = 101 if kind == "websocket" else 200
         response_size = 0
+        request_size = 0
+
+        async def receive_wrapper():
+            nonlocal request_size
+            message = await receive()
+            if message["type"] == "http.request":
+                request_size += len(message.get("body", b"") or b"")
+            elif message["type"] == "websocket.receive":
+                request_size += len(
+                    message.get("bytes") or (message.get("text") or "").encode()
+                )
+            return message
 
         async def send_wrapper(message):
             nonlocal status_code, response_size
-            if message["type"] == "http.response.start":
+            mtype = message["type"]
+            if mtype == "http.response.start":
                 status_code = message.get("status", 200)
-            elif message["type"] == "http.response.body":
-                body = message.get("body", b"")
-                if body:
-                    response_size += len(body)
+            elif mtype == "http.response.body":
+                response_size += len(message.get("body", b"") or b"")
+            elif mtype == "websocket.send":
+                response_size += len(
+                    message.get("bytes") or (message.get("text") or "").encode()
+                )
+            elif mtype == "websocket.accept":
+                accepted["seen"] = True
+            elif mtype == "websocket.close" and not accepted["seen"]:
+                # Closed before (or instead of) being accepted: refused.
+                status_code = 403
             await send(message)
 
+        accepted = {"seen": False}
         try:
-            await self.app(scope, receive, send_wrapper)
+            await self.app(scope, receive_wrapper, send_wrapper)
         finally:
-            # Calculate response time
-            response_time_ms = (time.time() - start_time) * 1000
-
-            # Get user_id from scope if available (set by JWT auth)
-            user_id = scope.get("user_id", None)
-
-            # Skip logging for static files and health checks
-            path = scope.get("path", "")
-            if not path.startswith("/static") and path != "/":
-                # Log the request asynchronously
-                try:
-                    async with get_session(
-                        self.engine, user_id=SYSTEM_USER_ID
-                    ) as session:
-                        log_entry = RequestLog(
-                            endpoint=path[:256] if path else None,
-                            method=scope.get("method", "GET"),
-                            status_code=status_code,
-                            response_time_ms=response_time_ms,
-                            user_id=user_id,
-                            response_size=response_size,
-                            user_agent=(
-                                request.headers.get("user-agent", "")[:512]
-                                if request.headers.get("user-agent")
-                                else None
-                            ),
-                            remote_addr=request.client.host if request.client else None,
-                            referrer=(
-                                request.headers.get("referer", "")[:512]
-                                if request.headers.get("referer")
-                                else None
-                            ),
-                        )
-                        session.add(log_entry)
-                        await session.commit()
-                except Exception as e:
-                    # Don't fail requests due to logging errors
-                    logger.warning(f"Failed to log request: {e}")
+            try:
+                self._record(
+                    scope,
+                    method="WS" if kind == "websocket" else scope.get("method", "GET"),
+                    status_code=status_code,
+                    response_time_ms=(time.time() - start_time) * 1000,
+                    request_size=request_size,
+                    response_size=response_size,
+                )
+                if self.writer is not None and self.writer.write_through:
+                    await self.writer.flush()
+            except Exception as e:
+                # Don't fail requests due to logging errors
+                logger.warning(f"Failed to log request: {e}")
 
 
 class UserActivityMiddleware:
@@ -7221,6 +7272,23 @@ def create_app(
         ).lower() in ("1", "true")
 
     engine = get_engine(db_url, use_null_pool=use_null_pool)
+    from txwtf.core.request_log import (
+        RequestLogWriter,
+        get_request_log_writer,
+        set_request_log_writer,
+    )
+
+    # Batches every 2s on PostgreSQL/MySQL. On SQLite every session shares
+    # one connection, so rows are written at the end of each request instead
+    # (write-through, flush_seconds 0), as they were before batching.
+    _default_flush = "0" if engine.dialect.name == "sqlite" else "2"
+    request_log_writer = RequestLogWriter(
+        engine,
+        flush_seconds=float(
+            config("TXWTF_REQUEST_LOG_FLUSH_SECONDS", default=_default_flush)
+        ),
+        max_queue=int(config("TXWTF_REQUEST_LOG_MAX_QUEUE", default="20000")),
+    )
 
     # Import jobs here to avoid circular imports
     from txwtf.core.jobs import (
@@ -7690,6 +7758,11 @@ def create_app(
         app._engine = engine
         app._jwt_secret = jwt_secret
         app._jwt_algorithm = jwt_algorithm
+        # Batched request logging (txwtf.core.request_log): the middleware
+        # holds this app's writer; the module-level one is what the rate
+        # limiter logs its 429s through.
+        request_log_writer.start()
+        set_request_log_writer(request_log_writer)
         # Readiness state for load-balancer health checks. Flips to draining on
         # shutdown so the LB stops routing new requests before we tear down.
         app._ready = True
@@ -7737,6 +7810,11 @@ def create_app(
             # Stop the emoji image copy job
             if app._emoji_copy_job is not None:
                 await app._emoji_copy_job.stop()
+
+        # Write the request log's last rows before the engine goes away.
+        await request_log_writer.stop()
+        if get_request_log_writer() is request_log_writer:
+            set_request_log_writer(None)
 
         # Always shutdown event bus and storage
         await shutdown_event_bus()
@@ -7793,8 +7871,12 @@ def create_app(
     if "*" in origins:
         allow_credentials = False
 
-    # Add request logging middleware
-    app.add_middleware(RequestLoggingMiddleware, engine=engine)
+    # Add request logging middleware. Rows are written in batches by
+    # request_log_writer (started and stopped in the lifespan).
+    app._request_log_writer = request_log_writer
+    app.add_middleware(
+        RequestLoggingMiddleware, engine=engine, writer=request_log_writer
+    )
 
     # Add user activity tracking middleware
     app.add_middleware(UserActivityMiddleware, engine=engine, jwt_secret=jwt_secret)

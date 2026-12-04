@@ -277,6 +277,39 @@ def _identifiers_from_body(body: bytes, content_type: str) -> List[str]:
     return found
 
 
+def _log_refusal(scope, method: str, path: str, identity: str, headers) -> None:
+    """Put a refused request in the request log (TA1).
+
+    The rate limiter answers before the request-logging middleware runs, so
+    without this a flood and its 429s never show up. Recording is a list
+    append on the batched writer (txwtf.core.request_log), and the writer's
+    queue is bounded, so logging a flood can't become its own cost.
+    """
+    try:
+        from txwtf.core.geo import country_code
+        from txwtf.core.request_log import record_request
+
+        addr = None if identity == "unknown" else identity
+        try:
+            country = country_code(addr) if addr else None
+        except Exception:
+            country = None
+        user_agent = headers.get("user-agent")
+        referrer = headers.get("referer")
+        record_request(
+            endpoint=(path or "")[:256] or None,
+            method=method,
+            status_code=429,
+            response_time_ms=0.0,
+            remote_addr=addr[:256] if addr else None,
+            geo_country_code=country,
+            user_agent=user_agent[:512] if user_agent else None,
+            referrer=referrer[:512] if referrer else None,
+        )
+    except Exception as e:  # pragma: no cover - logging must not fail the 429
+        logger.debug("Could not log a refused request: %s", e)
+
+
 class RateLimitMiddleware:
     """Enforce the per-tier request budgets.
 
@@ -388,6 +421,7 @@ class RateLimitMiddleware:
                 headers=decision.headers,
             )
             await response(scope, receive, send)
+            _log_refusal(scope, method, path, identity, headers)
             return
 
         extra = [

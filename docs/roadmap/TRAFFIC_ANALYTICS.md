@@ -235,6 +235,10 @@ Addresses and locations are personal data. Before this ships:
 1. **TA1, accurate collection.** Proxy-aware addresses, `request_size`, per-request geolocation
    and country on `RequestLog`,
    batched writes, refusal reasons, WebSocket and federation counters, GeoIP reload.
+   *Done (2026-12):* the real client address, the request size, the country, the bearer
+   token's user (it was never recorded before), batched writes, the rate limiter's 429s,
+   WebSocket sessions, and GeoIP reload. Refusal reasons beyond the status code, and the
+   federation counters, move to TA2's series.
 2. **TA2, series and rollups.** In-memory counters, the 10 s flush, cross-node merge, the
    `traffic_series` table, the rollup job, the three retention types, and `request_logs` cut to
    30 days. Tested on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2 (section 9).
