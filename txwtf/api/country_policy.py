@@ -288,6 +288,7 @@ def _log_refusal(method, path, addr, country, headers, user_id, status) -> None:
             method=method,
             status_code=status,
             response_time_ms=0.0,
+            _refusal="country",
             user_id=user_id,
             remote_addr=addr[:256] if addr else None,
             geo_country_code=None if country == cp.UNKNOWN_COUNTRY else country,

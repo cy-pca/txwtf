@@ -231,6 +231,50 @@ default is 0, which writes at the end of each request. The queue holds at most
 `TXWTF_REQUEST_LOG_MAX_QUEUE` rows (default 20000); beyond that new rows are dropped and counted
 rather than growing memory.
 
+## Traffic Series
+
+`txwtf.core.traffic` keeps traffic counters (TA2 of
+[roadmap/TRAFFIC_ANALYTICS.md](roadmap/TRAFFIC_ANALYTICS.md)). Each request-log row is counted
+into in-memory 10-second buckets as it is recorded, and the buckets are written when the request
+log flushes. Only complete buckets are written, except at shutdown.
+
+| Series | Labels | Value |
+|---|---|---|
+| `requests` | `group`, `method`, `status_class` | 1 per request |
+| `latency_ms` | `group` | response time (a WebSocket session's duration) |
+| `bytes.in`, `bytes.out` | `proto` (`http`, `ws`), `group` | request and response sizes |
+| `requests.geo` | `country` (`ZZ` when unknown) | 1 per request |
+| `ws.sessions` | `result` (`accepted`, `refused`) | 1 per WebSocket session |
+| `connections.live` | `proto=ws` | open WebSocket sessions, sampled at each flush (a gauge) |
+| `logins` | `method` (`password`, `2fa`, `oidc`, `oauth`), `result` (`ok`, `fail`) | 1 per login attempt |
+| `refusals` | `reason` (`rate_limit`, `country`, `auth`) | 1 per refused request |
+| `sessions.active` | | logged-in sessions, sampled each minute (1 min tier only) |
+
+`group` is the first path segment when it is a router prefix, `other` for paths no router owns,
+and `root` for `/`, so label sets stay bounded. A failed login is a 4xx from a login route; a
+login the rate limiter or country policy refused counts as that refusal instead.
+
+Each point holds count, sum, min and max, so averages and rates survive downsampling. There are
+three tables, `traffic_point_10s`, `traffic_point_1m` and `traffic_point_1h`. Rows are only ever
+inserted: several nodes (or several flushes) can write the same bucket, and readers and the
+rollup add them up, so no node needs to coordinate with another.
+
+`TrafficRollupJobManager` runs on the leader every `TXWTF_TRAFFIC_ROLLUP_INTERVAL` seconds
+(default 60). It folds 10 s points into minutes and minutes into hours, waiting 20 s (2 min for
+hours) after a bucket ends so late flushes land first. Its progress is a watermark in the settings
+(`traffic.rollup.tier_1m`, `traffic.rollup.tier_1h`), so each bucket is folded once. The same job
+samples `sessions.active`.
+
+`read_series(session, series, start, end, tier=None, labels=None, group_by=None)` returns one
+point per bucket, summed across nodes, filtered by labels and split by the labels in `group_by`.
+Without a tier it picks one by the range: 10 s up to 2 hours, 1 min up to 3 days, 1 h beyond.
+The admin API (TA3) is built on it.
+
+Each tier is its own retention data type: `traffic_10s` (2 days), `traffic_1m` (31 days) and
+`traffic_1h` (1095 days). The rollup job purges the three once an hour by those settings, since the
+app doesn't start the general retention job. `request_logs` now defaults to 30 days; it is purged
+only when an admin runs a purge, as before.
+
 ## Frontend Usage
 
 1. Navigate to **Main Menu → Statistics**

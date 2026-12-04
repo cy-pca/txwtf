@@ -688,15 +688,20 @@ class RequestLoggingMiddleware:
                 )
             elif mtype == "websocket.accept":
                 accepted["seen"] = True
+                if traffic is not None:
+                    traffic.ws_opened()
             elif mtype == "websocket.close" and not accepted["seen"]:
                 # Closed before (or instead of) being accepted: refused.
                 status_code = 403
             await send(message)
 
         accepted = {"seen": False}
+        traffic = getattr(self.writer, "traffic", None)
         try:
             await self.app(scope, receive_wrapper, send_wrapper)
         finally:
+            if accepted["seen"] and traffic is not None:
+                traffic.ws_closed()
             try:
                 self._record(
                     scope,
@@ -7290,6 +7295,12 @@ def create_app(
     # one connection, so rows are written at the end of each request instead
     # (write-through, flush_seconds 0), as they were before batching.
     _default_flush = "0" if engine.dialect.name == "sqlite" else "2"
+    from txwtf.core.traffic import TrafficCounters, set_traffic_counters
+
+    # TA2's traffic series: counted from every request-log row and written
+    # to traffic_point_10s whenever the request log flushes.
+    traffic_counters = TrafficCounters(engine)
+
     request_log_writer = RequestLogWriter(
         engine,
         flush_seconds=float(
@@ -7297,6 +7308,7 @@ def create_app(
         ),
         max_queue=int(config("TXWTF_REQUEST_LOG_MAX_QUEUE", default="20000")),
     )
+    request_log_writer.traffic = traffic_counters
 
     # Import jobs here to avoid circular imports
     from txwtf.core.jobs import (
@@ -7763,12 +7775,31 @@ def create_app(
             )
             await app._emoji_copy_job.start()
 
+        # TA2: roll the traffic series up, on the leader only.
+        app._traffic_rollup_job = None
+        if not disable_background_jobs:
+            from txwtf.core.jobs import TrafficRollupJobManager
+
+            app._traffic_rollup_job = _gate(
+                TrafficRollupJobManager(
+                    engine,
+                    interval_seconds=int(
+                        config("TXWTF_TRAFFIC_ROLLUP_INTERVAL", default="60")
+                    ),
+                )
+            )
+            await app._traffic_rollup_job.start()
+
         app._engine = engine
         app._jwt_secret = jwt_secret
         app._jwt_algorithm = jwt_algorithm
         # Batched request logging (txwtf.core.request_log): the middleware
         # holds this app's writer; the module-level one is what the rate
         # limiter logs its 429s through.
+        from txwtf.core.traffic import route_groups
+
+        traffic_counters.groups = route_groups(app.routes)
+        set_traffic_counters(traffic_counters)
         request_log_writer.start()
         set_request_log_writer(request_log_writer)
         # Readiness state for load-balancer health checks. Flips to draining on
@@ -7818,11 +7849,17 @@ def create_app(
             # Stop the emoji image copy job
             if app._emoji_copy_job is not None:
                 await app._emoji_copy_job.stop()
+            if getattr(app, "_traffic_rollup_job", None) is not None:
+                await app._traffic_rollup_job.stop()
 
         # Write the request log's last rows before the engine goes away.
         await request_log_writer.stop()
         if get_request_log_writer() is request_log_writer:
             set_request_log_writer(None)
+        from txwtf.core.traffic import get_traffic_counters
+
+        if get_traffic_counters() is traffic_counters:
+            set_traffic_counters(None)
 
         # Always shutdown event bus and storage
         await shutdown_event_bus()

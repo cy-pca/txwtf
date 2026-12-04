@@ -24,10 +24,14 @@ The following data types are managed by the retention system:
 | `ledger_entries` | LedgerEntry | timestamp | Bank account transactions |
 | `cached_stats` | CachedStatistic | timestamp | Cached statistics values |
 | `candlesticks` | Candlestick | period_start | Trading candlestick data |
+| `traffic_10s` | TrafficPoint10s | bucket_start | Traffic series, 10-second points (default 2 days) |
+| `traffic_1m` | TrafficPoint1m | bucket_start | Traffic series, 1-minute points (default 31 days) |
+| `traffic_1h` | TrafficPoint1h | bucket_start | Traffic series, 1-hour points (default 1095 days) |
 
 ## Default Configuration
 
-- **Default Retention Period**: 1095 days (3 years)
+- **Default Retention Period**: 1095 days (3 years), except `request_logs` (30 days) and the
+  traffic tiers (above)
 - **Default Enabled State**: Enabled for all data types
 - **Background Job Interval**: Every 24 hours
 
@@ -55,7 +59,7 @@ Authorization: Bearer <token>
 Response:
 {
   "settings": {
-    "request_logs": {"days": 1095, "enabled": true},
+    "request_logs": {"days": 30, "enabled": true},
     "system_logs": {"days": 1095, "enabled": true},
     ...
   }

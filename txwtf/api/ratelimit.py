@@ -301,6 +301,7 @@ def _log_refusal(scope, method: str, path: str, identity: str, headers) -> None:
             method=method,
             status_code=429,
             response_time_ms=0.0,
+            _refusal="rate_limit",
             remote_addr=addr[:256] if addr else None,
             geo_country_code=country,
             user_agent=user_agent[:512] if user_agent else None,
