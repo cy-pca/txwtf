@@ -167,6 +167,34 @@ As sublevels D12 has it. Owner decision, 2026-11-15.
 - Managed from an admin settings section in the SPA and the admin API.
 - The policy is coarse: a VPN or proxy defeats it, and it is not presented as more than that.
 
+*Shipped in TA6 (2026-12).* `txwtf/core/country_policy.py` and `txwtf/api/country_policy.py`:
+
+- The policy is one setting (`traffic.country_policy`), read through a 5 s per-process cache, so
+  a change reaches every node within seconds. It is managed at
+  `GET/PUT /admin/traffic/country-policy` (permissions `TrafficCountryPolicyGet` and
+  `TrafficCountryPolicySet`) and in the SPA's Site Settings, Country Policy tab. Exempt accounts
+  are named by username and stored by id.
+- "Admin rights" is the `TrafficCountryPolicyExempt` permission. The admin group holds every
+  code, so admins are exempt, and an admin can grant it to another group.
+- `CountryPolicyMiddleware` runs just inside the rate limiter. For a refused address it serves
+  the SPA's shell, static files and health probes (so the app can say why, and an exempt admin
+  can reach the login form), and passes a request whose bearer token or OIDC browser-session
+  cookie belongs to an exempt account. An exemption is remembered for 30 s.
+- Logins (`/user/login`, `/user/login/2fa`, `/user/login/oidc`, `/oauth/authorize/login` and
+  `/2fa`) and the OIDC pages that lead to one (`GET /oauth/authorize`, `/oauth/device`) reach
+  their handlers marked, and the login rule is applied in the core login functions, ending in
+  `_complete_login`, which every login goes through. A refused OIDC login page re-renders with
+  the refusal and status 403.
+- A WebSocket upgrade from a refused address with no ticket or token is closed before it is
+  accepted (a 403 handshake). One with a ticket or token is decided after it is authenticated,
+  and the middleware converts its accept into a close (code 4451) unless it was found exempt.
+- The federation exemption covers `/federation/` except `/federation/auth/` (a person signing in
+  through a peer), `/.well-known/txwtf` and webfinger. The back-channel exemption covers the OIDC
+  token, userinfo, JWKS, discovery, introspection and revocation endpoints, and `/webhooks/`.
+- A refusal is `403 {"detail", "error": "CountryRefused", "country"}`, with `ZZ` for an address
+  GeoLite2 can't place, and a request-log row with that status. The `refusals{reason="country"}`
+  series comes with TA2.
+
 ### 8. Public stats
 
 A public interface for general figures. Owner decision, 2026-11-15.
@@ -248,6 +276,8 @@ Addresses and locations are personal data. Before this ships:
    ([ARIADNE_CLIENT.md](ARIADNE_CLIENT.md)).
 6. **TA6, country policy** (section 7). Needs TA1's per-request geolocation only, so it can ship
    before TA2.
+   *Done (2026-12):* the policy, its middleware, the login rule, the exemptions, the admin API and
+   the SPA settings tab, as section 7 describes.
 7. **TA7, public stats** (section 8): `/stats/public`, the HyperLogLog counts and the public page.
    Needs TA2.
 

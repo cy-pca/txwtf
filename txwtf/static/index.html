@@ -2857,6 +2857,12 @@
                                     <span>Monetization</span>
                                 </a>
                             </li>
+                            <li id="settings-tab-country" class="is-hidden">
+                                <a onclick="showSettingsTab('country')">
+                                    <span class="icon is-small"><i class="fas fa-flag"></i></span>
+                                    <span>Country Policy</span>
+                                </a>
+                            </li>
                             <li id="settings-tab-background">
                                 <a onclick="showSettingsTab('background')">
                                     <span class="icon is-small"><i class="fas fa-globe"></i></span>
@@ -4472,6 +4478,72 @@
                         </div>
                     </div>
 
+                    </div>
+
+                    <!-- Country Policy Tab Content (TrafficCountryPolicyGet/Set) -->
+                    <div id="settings-content-country" class="settings-tab-content is-hidden">
+                        <div class="notification is-info is-light mb-4">
+                            <span class="icon"><i class="fas fa-info-circle"></i></span>
+                            Refuse or admit clients by the country their address is in, from the
+                            GeoLite2 database. A VPN or proxy gets around it: it is a coarse control.
+                            Refused clients get a 403 and a line saying why. Accounts with admin rights,
+                            and the accounts listed below, are exempt; from a refused country they can
+                            still sign in, and nobody else can.
+                        </div>
+                        <div id="country-policy-geoip-warning" class="notification is-warning is-light is-hidden">
+                            No GeoLite2 database is loaded, so no address can be placed and only
+                            "Admit addresses that can't be placed" decides.
+                        </div>
+                        <div class="box">
+                            <div class="field">
+                                <label class="label" for="country-policy-mode">Mode</label>
+                                <div class="control">
+                                    <div class="select">
+                                        <select id="country-policy-mode">
+                                            <option value="off">Off</option>
+                                            <option value="deny">Deny the listed countries</option>
+                                            <option value="allow">Allow only the listed countries</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="field">
+                                <label class="label" for="country-policy-countries">Countries</label>
+                                <div class="control">
+                                    <input class="input" type="text" id="country-policy-countries" placeholder="e.g. KP, IR">
+                                </div>
+                                <p class="help">ISO 3166-1 alpha-2 codes, separated by commas or spaces.</p>
+                            </div>
+                            <div class="field">
+                                <label class="checkbox">
+                                    <input type="checkbox" id="country-policy-admit-unknown" checked>
+                                    Admit addresses that can't be placed (private ranges, unknown)
+                                </label>
+                            </div>
+                            <div class="field">
+                                <label class="checkbox">
+                                    <input type="checkbox" id="country-policy-exempt-federation" checked>
+                                    Exempt signed federation calls (governed by federation trust instead)
+                                </label>
+                            </div>
+                            <div class="field">
+                                <label class="checkbox">
+                                    <input type="checkbox" id="country-policy-exempt-backchannel" checked>
+                                    Exempt back-channel endpoints other servers call (OIDC token, userinfo, JWKS; webhooks)
+                                </label>
+                            </div>
+                            <div class="field">
+                                <label class="label" for="country-policy-exempt-users">Exempt accounts</label>
+                                <div class="control">
+                                    <textarea class="textarea" id="country-policy-exempt-users" rows="3" placeholder="One username per line"></textarea>
+                                </div>
+                            </div>
+                            <div class="field">
+                                <div class="control">
+                                    <button class="button is-primary" id="country-policy-save" onclick="saveCountryPolicy()">Save</button>
+                                </div>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Monetization Settings Tab Content (BillingAdmin) -->
@@ -10276,6 +10348,10 @@
             </footer>
         </div>
     </div>
+
+    <!-- Country policy refusal: one line saying why (see api.setCountryRefusedCallback) -->
+    <div id="country-refused-banner" class="notification is-warning is-hidden" role="alert"
+         style="position: fixed; top: 0; left: 0; right: 0; z-index: 1000; margin: 0; border-radius: 0; text-align: center;"></div>
 
     <!-- Notification Area -->
     <div id="notification-container" class="notification-container"></div>

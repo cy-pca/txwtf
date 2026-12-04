@@ -130,3 +130,26 @@ class E2EEDeviceMismatchError(E2EEError):
 
 class MediaStoreError(TXWTFError):
     """Raised for encrypted media store failures (grants, rotation, access)."""
+
+
+class CountryRefusedError(TXWTFError):
+    """A request or login refused by the country policy.
+
+    ``country`` is the ISO code the client's address resolved to, or ``ZZ``
+    when GeoLite2 could not place it.
+    """
+
+    def __init__(self, country: str, msg: Optional[str] = None):
+        from txwtf.core.codes import ErrorCode
+
+        self.country = country
+        super().__init__(ErrorCode.CountryRefused, msg or refusal_message(country))
+
+
+def refusal_message(country: str) -> str:
+    """The one line a refused client is shown."""
+    if not country or country == "ZZ":
+        return "This server does not accept connections from your location."
+    return "This server does not accept connections from your country ({}).".format(
+        country
+    )

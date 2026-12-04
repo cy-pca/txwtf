@@ -45,6 +45,14 @@ class TxwtfAPI {
     }
 
     /**
+     * Set a callback for a refusal by the server's country policy (a 403
+     * with error "CountryRefused"); it gets the response body.
+     */
+    setCountryRefusedCallback(callback) {
+        this.onCountryRefused = callback;
+    }
+
+    /**
      * Make an API request
      */
     async request(method, endpoint, data = null, authenticated = true) {
@@ -105,6 +113,12 @@ class TxwtfAPI {
             error.status = response.status;
             error.data = errorData;
             
+            // The server's country policy refused this request. Say why once,
+            // in one line, wherever it happened.
+            if (response.status === 403 && errorData.error === 'CountryRefused' && this.onCountryRefused) {
+                this.onCountryRefused(errorData);
+            }
+
             // Handle session expiry centrally.
             // A 401 with detail "(AccessDenied)" is a permission failure for an
             // authorized session, not an invalid/expired session. Do NOT clear
@@ -3301,6 +3315,18 @@ class TxwtfAPI {
     /** ADMIN: update federated-search resource-limit settings (Phase 11). */
     async updateFederationSearchSettings(settings) {
         return this.request('PUT', '/admin/federation/search/settings', settings);
+    }
+
+    // ==================== Traffic ====================
+
+    /** ADMIN: the country deny/allow policy. */
+    async getCountryPolicy() {
+        return this.request('GET', '/admin/traffic/country-policy');
+    }
+
+    /** ADMIN: replace the country deny/allow policy. */
+    async updateCountryPolicy(policy) {
+        return this.request('PUT', '/admin/traffic/country-policy', policy);
     }
 
     // ==================== WebSocket ====================

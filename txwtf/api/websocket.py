@@ -717,6 +717,7 @@ def get_websocket_router(
     """
     # Imported here: txwtf.api imports this module from create_app().
     from txwtf.api import JWTBearer
+    from txwtf.api.country_policy import apply_to_websocket as apply_country_policy
 
     store = ticket_store if ticket_store is not None else WsTicketStore()
     install_credential_log_redaction()
@@ -775,7 +776,20 @@ def get_websocket_router(
         Returns None when a ticket was presented and refused; the socket has
         then been closed with 4001. A missing or invalid token gives an
         anonymous connection, as it always has.
+
+        From a country the country policy refuses, the socket goes on only
+        for an exempt account; otherwise it is closed and None returned.
         """
+        auth = await _authenticate(websocket, token, ticket)
+        if auth is not None and not await apply_country_policy(
+            engine, websocket, auth.user_id
+        ):
+            return None
+        return auth
+
+    async def _authenticate(
+        websocket: WebSocket, token: Optional[str], ticket: Optional[str]
+    ) -> Optional[_WsAuth]:
         if ticket is not None:
             # The ticket wins when both are given, and the token is ignored.
             grant = await authenticate_ticket(engine, jwt_secret, store, ticket)
