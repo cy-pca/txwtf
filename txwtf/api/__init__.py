@@ -635,7 +635,12 @@ class RequestLoggingMiddleware:
         addr, country = self._client(scope)
         user_agent = self._header(scope, b"user-agent")
         referrer = self._header(scope, b"referer")
+        # The matched route's path template, for the traffic series' group
+        # label (scope["route"] is set by the router; absent when nothing
+        # matched or the request was refused before routing).
+        route = getattr(scope.get("route"), "path", None)
         self.writer.record(
+            _route=route if isinstance(route, str) else None,
             endpoint=path[:256] or None,
             user_id=scope.get("user_id"),
             user_agent=user_agent[:512] if user_agent else None,

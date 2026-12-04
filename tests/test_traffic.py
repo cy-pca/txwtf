@@ -86,6 +86,32 @@ class TestCounting(unittest.TestCase):
         )
         self.assertIn(("requests.geo", "country=ZZ"), _keys(c))
 
+    def test_group_from_the_matched_route(self):
+        # FastAPI 0.140+ keeps included routers out of app.routes, so the
+        # group comes from the route that matched, and is remembered for
+        # requests refused before routing.
+        c = _Counters(groups=())
+        c.observe_request(
+            {"endpoint": "/user/login", "method": "POST", "status_code": 401},
+            route="/login",  # as FastAPI 0.141 gives it, without the prefix
+        )
+        c.observe_request(
+            {"endpoint": "/user/login", "method": "POST", "status_code": 429},
+            "rate_limit",
+        )
+        c.observe_request(
+            {"endpoint": "/admin/x/3", "method": "GET", "status_code": 200},
+            route="/{rest:path}",
+        )
+        labels = {l for s, l in _keys(c) if s == "requests"}
+        self.assertEqual(
+            labels,
+            {
+                "group=user,method=POST,status_class=4xx",
+                "group=other,method=GET,status_class=2xx",
+            },
+        )
+
     def test_logins_and_refusals(self):
         c = _Counters()
         c.observe_request(

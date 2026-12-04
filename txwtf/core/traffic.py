@@ -28,8 +28,9 @@ series                    labels                                   value
 ``sessions.active``       (none; the rollup job samples it)        gauge
 ========================  =======================================  ==========
 
-``group`` is a path's first segment when the app routes it, else ``other``,
-so label cardinality stays bounded. A gauge's points are samples: ``sum /
+``group`` is a path's first segment when the app routes it (the matched
+route's, or a known group's), else ``other``, so label cardinality stays
+bounded. A gauge's points are samples: ``sum /
 count`` is the average over the bucket, ``max`` its peak.
 """
 
@@ -155,20 +156,36 @@ class TrafficCounters:
             agg = self._buckets[key] = _Agg()
         agg.add(float(value))
 
-    def group_of(self, path: Optional[str]) -> str:
+    def group_of(self, path: Optional[str], route: Optional[str] = None) -> str:
+        """The ``group`` label: the path's first segment if the app routes it.
+
+        ``route`` is the matched route's path template (``scope["route"]``).
+        FastAPI 0.140 and later give it without the prefix its router was
+        included with, so when a route matched, the request path's own first
+        segment is the group, and is remembered for requests refused before
+        routing. A route that starts with a parameter (a catch-all) doesn't
+        count, or any path could make a group; then, and when nothing
+        matched, the segment counts only if it is a known group.
+        """
         segment = (path or "/").strip("/").split("/", 1)[0]
         if not segment:
             return "root"
+        if route is not None and not route.strip("/").startswith("{"):
+            self.groups.add(segment)
+            return segment
         return segment if segment in self.groups else "other"
 
     def observe_request(
-        self, row: Dict[str, Any], refusal: Optional[str] = None
+        self,
+        row: Dict[str, Any],
+        refusal: Optional[str] = None,
+        route: Optional[str] = None,
     ) -> None:
         """Count one request-log row (see the module docstring's table)."""
         path = row.get("endpoint") or "/"
         method = row.get("method") or "GET"
         status = int(row.get("status_code") or 0)
-        group = self.group_of(path)
+        group = self.group_of(path, route)
         proto = "ws" if method == "WS" else "http"
 
         if proto == "ws":
@@ -269,7 +286,12 @@ def get_traffic_counters() -> Optional[TrafficCounters]:
 
 
 def route_groups(routes: Iterable[Any]) -> Set[str]:
-    """The first path segments an app routes (the ``group`` label's values)."""
+    """The first path segments of an app's top-level routes.
+
+    A starting set for the ``group`` label. FastAPI 0.140 and later keep
+    included routers as single entries without a path, so their groups are
+    learned from the matched route instead (:meth:`TrafficCounters.group_of`).
+    """
     groups = set()
     for route in routes:
         path = getattr(route, "path", "") or ""
