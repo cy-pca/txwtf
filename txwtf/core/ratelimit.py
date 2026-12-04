@@ -132,6 +132,11 @@ DEFAULT_POLICIES: Dict[str, RatePolicy] = {
     "write": RatePolicy("write", limit=120, window_seconds=60, burst_limit=20),
     # Ordinary reads, including the public/unauthenticated ones.
     "read": RatePolicy("read", limit=300, window_seconds=60, burst_limit=60),
+    # The public traffic figures (/stats/public): no login, served from a
+    # 60 s cache, so a page or app needs about one a minute.
+    "public_stats": RatePolicy(
+        "public_stats", limit=30, window_seconds=60, burst_limit=10
+    ),
     # Static assets and user media. A single feed page pulls one request per
     # post image plus one per avatar, so ordinary browsing legitimately bursts
     # to hundreds of requests in seconds — the ``read`` budget would reject

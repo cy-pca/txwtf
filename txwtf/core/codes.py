@@ -737,6 +737,10 @@ PermissionCodeInfo = {
     # Traffic analytics admin API (TRAFFIC_ANALYTICS.md, section 4): live
     # figures, series and top-N tables under /admin/traffic/.
     "StatsTrafficView": "View traffic analytics (live rates, series, top countries and groups)",
+    # Public traffic figures (TRAFFIC_ANALYTICS.md, section 8): what
+    # /stats/public shows, under /admin/traffic/public.
+    "TrafficPublicStatsGet": "ADMIN: View what the public traffic figures show",
+    "TrafficPublicStatsSet": "ADMIN: Turn the public traffic figures off or on, or hide sections",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 

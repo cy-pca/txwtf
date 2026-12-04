@@ -1959,6 +1959,8 @@ function routeFromCurrentUrl(unauthenticated = false) {
     if (unauthenticated) {
         if (screen === 'post' && data && data.postId) {
             showPost(data.postId);
+        } else if (screen === 'public-stats') {
+            showScreen('public-stats');
         } else {
             showScreen('login');
         }
@@ -2112,6 +2114,7 @@ function urlToScreen(pathname) {
         case 'oidc-admin':
         case 'federation-admin':
         case 'topup':
+        case 'public-stats':
             return { screen: screenPart, data: null };
         case 'mailbox':
             return { screen: 'mailbox', data: param ? { accountId: parseInt(param, 10) } : null };
@@ -2325,6 +2328,10 @@ function showScreen(screenName, pushToHistory = true) {
         case 'market':
             loadTradingPairs();
             startMarketRefresh();
+            break;
+        case 'public-stats':
+            // Public traffic figures (static/js/public-stats.js).
+            if (typeof loadPublicStats === 'function') loadPublicStats();
             break;
         case 'groups':
             loadGroups();

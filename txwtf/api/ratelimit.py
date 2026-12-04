@@ -115,6 +115,8 @@ _RULES: List[Tuple[Pattern, str, Optional[Tuple[str, ...]]]] = [
     _rule(r"^/\.well-known/webfinger", "read", ("GET",)),
     # ---- signed server-to-server ----------------------------------------
     _rule(r"^/federation/", "federation_s2s"),
+    # ---- public traffic figures (no login; served from a cache) ---------
+    _rule(r"^/stats/public$", "public_stats", ("GET",)),
     # ---- interactive search (debounced typeahead needs burst headroom) ---
     _rule(r"^/search", "search", ("GET",)),
     # ---- outbound fetches / media processing / external APIs -------------
