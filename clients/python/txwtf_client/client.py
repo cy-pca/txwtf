@@ -182,6 +182,7 @@ class TxwtfClient:
         self.loan: LoanAPI = LoanAPI(self)
         self.stats: StatsAPI = StatsAPI(self)
         self.retention: RetentionAPI = RetentionAPI(self)
+        self.traffic: TrafficAPI = TrafficAPI(self)
         self.streams: StreamAPI = StreamAPI(self)
         self.notifications: NotificationAPI = NotificationAPI(self)
         self.social: SocialAPI = SocialAPI(self)
@@ -2276,6 +2277,101 @@ class StatsAPI:
         """
         return await self.client.request(
             "GET", f"/stats/user/{user_id}", params={"hours": hours}
+        )
+
+
+class TrafficAPI:
+    """Traffic analytics admin API (/admin/traffic/).
+
+    live, series and top require StatsTrafficView; the country policy needs
+    TrafficCountryPolicyGet and TrafficCountryPolicySet.
+    """
+
+    def __init__(self, client: "TxwtfClient"):
+        self.client = client
+
+    async def live(self) -> Dict[str, Any]:
+        """
+        The last complete minute of traffic, summed across nodes.
+
+        Returns:
+            Rates per second, requests by status class, latency, logins,
+            refusals, WebSocket sessions, live connections (total and per
+            node) and logged-in sessions.
+        """
+        return await self.client.request("GET", "/admin/traffic/live")
+
+    async def series(
+        self,
+        name: str,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        step: str = "auto",
+        labels: Optional[Dict[str, str]] = None,
+        group_by: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        One traffic series over a range, summed across nodes.
+
+        Args:
+            name: Series name (requests, requests.geo, logins, refusals,
+                ws.sessions, bytes.in, bytes.out, latency_ms,
+                sessions.active, connections.live)
+            start: ISO 8601 start (default an hour before end)
+            end: ISO 8601 end (default now)
+            step: 10s, 1m, 1h, or auto (the tier that fits the range)
+            labels: Keep only points with these label values
+            group_by: Labels to keep apart; the others are summed
+
+        Returns:
+            {name, kind, step, start, end, points: [{t, labels, value,
+            count, sum, min, max}]}
+        """
+        params: Dict[str, Any] = {"name": name, "step": step}
+        if start is not None:
+            params["from"] = start
+        if end is not None:
+            params["to"] = end
+        if labels:
+            params["labels"] = ",".join(f"{k}={v}" for k, v in labels.items())
+        if group_by:
+            params["group_by"] = ",".join(group_by)
+        return await self.client.request("GET", "/admin/traffic/series", params=params)
+
+    async def top(self, by: str, hours: int = 24, limit: int = 10) -> Dict[str, Any]:
+        """
+        The label values with the most events over the last hours.
+
+        Args:
+            by: group, country, status_class, refusal_reason or login_method
+            hours: How far back to look (default 24)
+            limit: How many entries (default 10, at most 100)
+
+        Returns:
+            {by, hours, start, end, total, entries: [{value, count, share}]}
+        """
+        return await self.client.request(
+            "GET",
+            "/admin/traffic/top",
+            params={"by": by, "hours": hours, "limit": limit},
+        )
+
+    async def get_country_policy(self) -> Dict[str, Any]:
+        """The country deny/allow policy."""
+        return await self.client.request("GET", "/admin/traffic/country-policy")
+
+    async def set_country_policy(self, **policy: Any) -> Dict[str, Any]:
+        """
+        Replace the country deny/allow policy.
+
+        Args:
+            mode: off, deny or allow
+            countries: ISO 3166-1 alpha-2 codes
+            admit_unknown, exempt_federation, exempt_backchannel: bools
+            exempt_users: usernames of exempt accounts
+        """
+        return await self.client.request(
+            "PUT", "/admin/traffic/country-policy", json=policy
         )
 
 

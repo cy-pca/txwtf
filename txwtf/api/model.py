@@ -753,6 +753,70 @@ class UserDetailStatsResponse(SQLModel):
 
 
 #
+# Traffic analytics (docs/roadmap/TRAFFIC_ANALYTICS.md, TA3)
+#
+
+
+class TrafficLiveResponse(SQLModel):
+    """The last complete minute, summed across nodes."""
+
+    start: str
+    end: str
+    window_seconds: int
+    requests: int
+    requests_per_second: float
+    requests_by_status_class: Dict[str, int] = {}
+    latency_ms_avg: Optional[float] = None
+    latency_ms_max: Optional[float] = None
+    bytes_in_per_second: float
+    bytes_out_per_second: float
+    logins: Dict[str, int] = {}
+    refusals: Dict[str, int] = {}
+    ws_sessions: Dict[str, int] = {}
+    connections_live: float
+    connections_live_by_node: Dict[str, float] = {}
+    sessions_active: Optional[float] = None
+
+
+class TrafficSeriesPoint(SQLModel):
+    """One bucket of a series. ``value`` is what the series measures (see
+    ``kind``); count, sum, min and max are the raw aggregates, absent for a
+    per-node gauge."""
+
+    t: str
+    labels: Dict[str, str] = {}
+    value: Optional[float] = None
+    count: Optional[int] = None
+    sum: Optional[float] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+
+
+class TrafficSeriesResponse(SQLModel):
+    name: str
+    kind: str
+    step: str
+    start: str
+    end: str
+    points: List[TrafficSeriesPoint] = []
+
+
+class TrafficTopEntry(SQLModel):
+    value: str
+    count: int
+    share: float
+
+
+class TrafficTopResponse(SQLModel):
+    by: str
+    hours: int
+    start: str
+    end: str
+    total: int
+    entries: List[TrafficTopEntry] = []
+
+
+#
 # Data Retention Models
 #
 

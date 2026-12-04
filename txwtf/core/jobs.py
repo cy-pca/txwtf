@@ -1418,7 +1418,7 @@ class TrafficRollupJobManager(BaseJobManager):
     Every minute, on the leader only: folds complete minutes of
     ``traffic_point_10s`` into ``traffic_point_1m`` and complete hours of
     ``traffic_point_1m`` into ``traffic_point_1h``, and samples
-    ``sessions.active`` (live, unexpired sessions) into the minute tier. Each
+    ``sessions.active`` (live, unexpired sessions) as a 10 s point. Each
     rollup keeps a watermark, so a bucket is folded once even across restarts.
     Once an hour it also purges each tier by its retention setting
     (``traffic_10s``, ``traffic_1m``, ``traffic_1h``); the general retention

@@ -8405,6 +8405,13 @@ def create_app(
         get_country_policy_router(engine, jwt_secret, jwt_algorithm),
     )
 
+    # Traffic analytics admin API (TRAFFIC_ANALYTICS.md, section 4).
+    from txwtf.api.traffic import get_traffic_router
+
+    app.include_router(
+        get_traffic_router(engine, jwt_secret, jwt_algorithm),
+    )
+
     # Per-account bot memory (durable, queryable, audience-scoped)
     from txwtf.api.memory import get_memory_router
 
