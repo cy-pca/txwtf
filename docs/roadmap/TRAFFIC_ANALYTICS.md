@@ -104,9 +104,10 @@ change its window like any other type:
 whole for the 30 days, since bans and abuse reports need them; truncating them is a setting, off
 by default.
 
-Storage is a plain `traffic_series` table (series, label set, tier, bucket start, count, sum, min,
-max), indexed on series, tier and bucket start. It works on SQLite, MySQL and PostgreSQL, and needs
-nothing new in the deploy. The databases come from cvcpkg (section 9). See
+Storage is plain tables, one per tier (`traffic_point_10s`, `traffic_point_1m`,
+`traffic_point_1h`: series, label set, bucket start, count, sum, min, max), indexed on series and
+bucket start. It works on SQLite, MySQL and PostgreSQL, and needs nothing new in the deploy. The
+databases come from cvcpkg (section 9). See
 [Decisions](#decisions) for a time-series extension.
 
 ### 4. Admin API
@@ -192,8 +193,8 @@ As sublevels D12 has it. Owner decision, 2026-11-15.
   through a peer), `/.well-known/txwtf` and webfinger. The back-channel exemption covers the OIDC
   token, userinfo, JWKS, discovery, introspection and revocation endpoints, and `/webhooks/`.
 - A refusal is `403 {"detail", "error": "CountryRefused", "country"}`, with `ZZ` for an address
-  GeoLite2 can't place, and a request-log row with that status. The `refusals{reason="country"}`
-  series comes with TA2.
+  GeoLite2 can't place, and a request-log row with that status, counted in the
+  `refusals{reason="country"}` series (TA2).
 
 ### 8. Public stats
 
@@ -270,6 +271,23 @@ Addresses and locations are personal data. Before this ships:
 2. **TA2, series and rollups.** In-memory counters, the 10 s flush, cross-node merge, the
    `traffic_series` table, the rollup job, the three retention types, and `request_logs` cut to
    30 days. Tested on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2 (section 9).
+   *Done in part (2026-12):* the counters, the 10 s flush, the cross-node merge (insert-only rows
+   that readers and the rollup sum, so no shared state), one table per tier, the leader-only
+   rollup job with a watermark, the three retention types (purged hourly by the rollup job, as
+   the app doesn't start the general retention job), `request_logs` cut to 30 days, and
+   `read_series` for TA3. Series: `requests`, `latency_ms`, `bytes.in`/`bytes.out`,
+   `requests.geo` (country), `ws.sessions`, `connections.live` (WebSocket), `logins`, `refusals`
+   (`rate_limit`, `country`, `auth`) and `sessions.active`; see
+   [STATISTICS.md](../STATISTICS.md#traffic-series). Still open:
+   - the latency histogram (points keep count, sum, min and max only, so no p95 yet);
+   - `requests.geo` by region, and keeping it out of the 10 s tier;
+   - `clients`, `ws.messages`, the federation series and the `tls` label;
+   - the series names are the section 2 proposal, not yet settled with sublevels;
+   - tested on SQLite only; the PostgreSQL 18.4 lane is not run yet. Valkey isn't needed, since
+     nodes merge through the table;
+   - a country refusal at a login route, raised through the login rule, counts as `auth`;
+   - no backfill of the series from existing request logs: an admin purge of `request_logs`
+     under the new 30-day default drops history the series don't hold.
 3. **TA3, admin API** and SDK methods, with tests on SQLite and PostgreSQL.
 4. **TA4, SPA Traffic tab** with Playwright coverage.
 5. **TA5, nicotina admin document**, after nicotina's admin screens exist

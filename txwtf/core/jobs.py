@@ -1409,3 +1409,70 @@ class EmojiImageCopyJobManager(BaseJobManager):
             "skipped": len(report["skipped"]),
             "failures": [f":{e['name']}: {e['error']}" for e in report["failed"][:20]],
         }
+
+
+class TrafficRollupJobManager(BaseJobManager):
+    """
+    Rolls the traffic series up (TA2 of docs/roadmap/TRAFFIC_ANALYTICS.md).
+
+    Every minute, on the leader only: folds complete minutes of
+    ``traffic_point_10s`` into ``traffic_point_1m`` and complete hours of
+    ``traffic_point_1m`` into ``traffic_point_1h``, and samples
+    ``sessions.active`` (live, unexpired sessions) into the minute tier. Each
+    rollup keeps a watermark, so a bucket is folded once even across restarts.
+    Once an hour it also purges each tier by its retention setting
+    (``traffic_10s``, ``traffic_1m``, ``traffic_1h``); the general retention
+    job isn't started by the app, and the 10 s tier must not grow unbounded.
+
+    The app's lifespan creates and stops it (``app._traffic_rollup_job``).
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 60,
+        initial_delay_seconds: int = 30,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="traffic_rollup",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+        )
+        self.purge_interval_seconds = 3600
+        self._last_purge: Optional[datetime] = None
+
+    async def _purge(self) -> Dict[str, Any]:
+        from txwtf.core.retention import purge_old_data
+
+        now = datetime.now(timezone.utc)
+        if (
+            self._last_purge is not None
+            and (now - self._last_purge).total_seconds() < self.purge_interval_seconds
+        ):
+            return {}
+        self._last_purge = now
+        purged = {}
+        for data_type in ("traffic_10s", "traffic_1m", "traffic_1h"):
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+                result = await purge_old_data(session, data_type)
+            purged[data_type] = result.get("records_deleted", 0)
+        return purged
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core import traffic
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            minutes = await traffic.rollup(session, "10s", "1m")
+            hours = await traffic.rollup(
+                session, "1m", "1h", margin=timedelta(minutes=2)
+            )
+            active = await traffic.sample_active_sessions(session)
+        return {
+            "minute_points": minutes,
+            "hour_points": hours,
+            "sessions_active": active,
+            "purged": await self._purge(),
+        }

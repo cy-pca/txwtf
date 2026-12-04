@@ -1466,6 +1466,52 @@ class RequestLog(ClientTracking, table=True):
 
 
 #
+# Traffic series (docs/roadmap/TRAFFIC_ANALYTICS.md, TA2)
+#
+
+
+class TrafficPointBase(SQLModel):
+    """One series' aggregate over one time bucket.
+
+    ``series`` is a name such as ``requests`` or ``bytes.out``; ``labels`` is
+    its label set in canonical form (``key=value`` pairs sorted by key, joined
+    with ``,``; empty for none). ``count``, ``sum``, ``min`` and ``max`` keep
+    averages and rates exact through downsampling.
+
+    Rows are insert-only. Several nodes (or two flushes of one) can write the
+    same series, labels and bucket; readers and the rollup sum them. That keeps
+    writes a plain INSERT on SQLite, MySQL and PostgreSQL alike.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    series: str = Field(sa_type=String(64), max_length=64, index=True)
+    labels: str = Field(default="", sa_type=String(256), max_length=256)
+    bucket_start: datetime = Field(sa_type=DateTime(timezone=True), index=True)
+    count: int = Field(default=0, sa_type=BigInteger)
+    sum: float = Field(default=0.0)
+    min: Optional[float] = Field(default=None)
+    max: Optional[float] = Field(default=None)
+
+
+class TrafficPoint10s(TrafficPointBase, table=True):
+    """10-second buckets, written by every node; kept two days."""
+
+    __tablename__ = "traffic_point_10s"
+
+
+class TrafficPoint1m(TrafficPointBase, table=True):
+    """Minute buckets, rolled up from the 10-second ones; kept a month."""
+
+    __tablename__ = "traffic_point_1m"
+
+
+class TrafficPoint1h(TrafficPointBase, table=True):
+    """Hour buckets, rolled up from the minute ones; kept three years."""
+
+    __tablename__ = "traffic_point_1h"
+
+
+#
 # Cached Statistics
 #
 

@@ -50,13 +50,29 @@ class RequestLogWriter:
         self.max_queue = max_queue
         self.max_batch = max_batch
         self.dropped = 0
+        #: TA2's counters (txwtf.core.traffic): each recorded row is counted
+        #: into the traffic series too. Set by create_app.
+        self.traffic = None
         self.written = 0
         self._queue: List[Dict[str, Any]] = []
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
 
     def record(self, **fields: Any) -> None:
-        """Queue one ``RequestLog`` row (its column values). Never blocks."""
+        """Queue one ``RequestLog`` row (its column values). Never blocks.
+
+        ``_refusal`` (not a column) names why the request was refused, for the
+        traffic series' ``refusals{reason}``: ``rate_limit``, ``country``.
+        ``_route`` (not a column) is the matched route's path template, which
+        the series' ``group`` label comes from.
+        """
+        refusal = fields.pop("_refusal", None)
+        route = fields.pop("_route", None)
+        if self.traffic is not None:
+            try:
+                self.traffic.observe_request(fields, refusal, route=route)
+            except Exception as e:  # counting must never fail a request
+                logger.debug("Could not count a request: %s", e)
         if len(self._queue) >= self.max_queue:
             self.dropped += 1
             if self.dropped == 1 or self.dropped % 10000 == 0:
@@ -77,8 +93,12 @@ class RequestLogWriter:
     def pending(self) -> int:
         return len(self._queue)
 
-    async def flush(self) -> int:
+    async def flush(self, final: bool = False) -> int:
         """Write everything queued so far; returns how many rows were written.
+
+        Also writes the traffic counters' complete 10-second buckets (every
+        bucket when ``final``), so they share this writer's schedule: batched
+        on PostgreSQL and MySQL, at the end of each request on SQLite.
 
         Writes in chunks of ``max_batch``. A failed chunk is dropped and
         logged, not retried, so a broken database can't wedge the queue.
@@ -99,7 +119,13 @@ class RequestLogWriter:
                         "Failed to write %d request log row(s): %s", len(batch), e
                     )
             self.written += total
-            return total
+        if self.traffic is not None:
+            try:
+                self.traffic.sample_gauges()
+                await self.traffic.flush(final=final)
+            except Exception as e:
+                logger.warning("Failed to write traffic points: %s", e)
+        return total
 
     async def _run(self) -> None:
         while True:
@@ -124,7 +150,7 @@ class RequestLogWriter:
             except asyncio.CancelledError:
                 pass
             self._task = None
-        await self.flush()
+        await self.flush(final=True)
 
 
 def set_request_log_writer(writer: Optional[RequestLogWriter]) -> None:
