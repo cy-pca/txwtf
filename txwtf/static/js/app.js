@@ -7935,6 +7935,13 @@ function updateSettingsButtonVisibility() {
         }
     }
 
+    // Traffic tab, for accounts that may read the traffic figures (admins
+    // hold every code)
+    const trafficTab = document.getElementById('settings-tab-traffic');
+    if (trafficTab) {
+        trafficTab.classList.toggle('is-hidden', !hasPermission('StatsTrafficView'));
+    }
+
     // Show monetization/platform-fee tab to billing admins
     const monetizationTab = document.getElementById('settings-tab-monetization');
     if (monetizationTab) {
@@ -8044,6 +8051,10 @@ function showSettingsTab(tabName) {
     if (countryTab) {
         countryTab.classList.toggle('is-active', tabName === 'country');
     }
+    const trafficTab = document.getElementById('settings-tab-traffic');
+    if (trafficTab) {
+        trafficTab.classList.toggle('is-active', tabName === 'traffic');
+    }
 
     // Show/hide content
     document.getElementById('settings-content-theme').classList.toggle('is-hidden', tabName !== 'theme');
@@ -8071,6 +8082,10 @@ function showSettingsTab(tabName) {
     const countryContent = document.getElementById('settings-content-country');
     if (countryContent) {
         countryContent.classList.toggle('is-hidden', tabName !== 'country');
+    }
+    const trafficContent = document.getElementById('settings-content-traffic');
+    if (trafficContent) {
+        trafficContent.classList.toggle('is-hidden', tabName !== 'traffic');
     }
 
     // Initialize theme presets if showing theme tab
@@ -8128,6 +8143,12 @@ function showSettingsTab(tabName) {
     if (tabName === 'country') {
         loadCountryPolicy();
     }
+
+    if (tabName === 'traffic') {
+        showTrafficTab();
+    } else {
+        stopTrafficPoll();
+    }
 }
 
 // ==================== Country policy (TRAFFIC_ANALYTICS.md, section 7) ====================
@@ -8163,6 +8184,243 @@ async function saveCountryPolicy() {
         await loadCountryPolicy();
     } catch (error) {
         showError('Could not save the country policy: ' + error.message);
+    }
+}
+
+// ==================== Traffic (TRAFFIC_ANALYTICS.md, TA4) ====================
+
+const TRAFFIC_LIVE_POLL_MS = 10000;
+const TRAFFIC_STEP_SECONDS = { '10s': 10, '1m': 60, '1h': 3600 };
+const TRAFFIC_STATUS_COLORS = { '1xx': '#7a7a7a', '2xx': '#48c78e', '3xx': '#3273dc', '4xx': '#ffb70f', '5xx': '#f14668' };
+const TRAFFIC_TOP_BY = ['country', 'group', 'refusal_reason', 'login_method'];
+
+const trafficState = {
+    pollIntervalId: null,
+};
+
+function showTrafficTab() {
+    if (!hasPermission('StatsTrafficView')) return;
+    loadTrafficLive();
+    loadTrafficHistory();
+    startTrafficPoll();
+}
+
+function startTrafficPoll() {
+    stopTrafficPoll();
+    trafficState.pollIntervalId = setInterval(() => {
+        const screen = document.getElementById('screen-settings');
+        const content = document.getElementById('settings-content-traffic');
+        if (!screen || !content || screen.classList.contains('is-hidden') || content.classList.contains('is-hidden')) {
+            stopTrafficPoll();
+            return;
+        }
+        loadTrafficLive();
+    }, TRAFFIC_LIVE_POLL_MS);
+}
+
+function stopTrafficPoll() {
+    if (trafficState.pollIntervalId) {
+        clearInterval(trafficState.pollIntervalId);
+        trafficState.pollIntervalId = null;
+    }
+}
+
+// {"2xx": 120, "4xx": 3} -> "2xx 120 · 4xx 3", largest first.
+function formatTrafficCounts(counts) {
+    const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    return entries.map(([key, n]) => `${key || '(none)'} ${Math.round(n).toLocaleString()}`).join(' · ');
+}
+
+function sumTrafficCounts(counts) {
+    return Object.values(counts || {}).reduce((a, b) => a + b, 0);
+}
+
+function formatTrafficRate(bytesPerSecond) {
+    return formatBytes(Math.round(bytesPerSecond || 0)) + '/s';
+}
+
+async function loadTrafficLive() {
+    let live;
+    try {
+        live = await api.getTrafficLive();
+    } catch (error) {
+        document.getElementById('traffic-live-window').textContent = 'Could not load: ' + error.message;
+        return;
+    }
+    const set = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    };
+    set('traffic-live-window', 'Minute ending ' + new Date(live.end).toLocaleTimeString());
+    set('traffic-live-rps', live.requests_per_second.toFixed(2));
+    set('traffic-live-requests', `${live.requests.toLocaleString()} in ${live.window_seconds} s`);
+    set('traffic-live-status', formatTrafficCounts(live.requests_by_status_class) || 'none');
+    set('traffic-live-latency', live.latency_ms_avg == null
+        ? '-'
+        : `${live.latency_ms_avg.toFixed(1)} / ${Math.round(live.latency_ms_max || 0)} ms`);
+    set('traffic-live-bytes', `${formatTrafficRate(live.bytes_in_per_second)} / ${formatTrafficRate(live.bytes_out_per_second)}`);
+    set('traffic-live-logins', sumTrafficCounts(live.logins).toLocaleString());
+    set('traffic-live-logins-detail', formatTrafficCounts(live.logins));
+    set('traffic-live-refusals', sumTrafficCounts(live.refusals).toLocaleString());
+    set('traffic-live-refusals-detail', formatTrafficCounts(live.refusals));
+    set('traffic-live-connections', Math.round(live.connections_live).toLocaleString());
+    set('traffic-live-connections-nodes', formatTrafficCounts(live.connections_live_by_node));
+    set('traffic-live-sessions', live.sessions_active == null ? '-' : Math.round(live.sessions_active).toLocaleString());
+}
+
+// A series response's points as ApexCharts series, one per value of `label`
+// (or one named `name` when there is no label). Counts and sums are turned
+// into per-second rates and their empty buckets into zeros; averages and
+// gauges keep their gaps.
+function trafficChartSeries(response, { label = null, name = '', perSecond = false, fillZero = false, field = 'value' } = {}) {
+    const step = (TRAFFIC_STEP_SECONDS[response.step] || 60) * 1000;
+    const byKey = new Map();
+    for (const point of response.points || []) {
+        const key = label ? (point.labels || {})[label] || '(none)' : name;
+        if (!byKey.has(key)) byKey.set(key, new Map());
+        let value = point[field];
+        if (value != null && perSecond) value = value / (step / 1000);
+        byKey.get(key).set(Date.parse(point.t), value);
+    }
+    const start = Math.floor(Date.parse(response.start) / step) * step;
+    const end = Date.parse(response.end);
+    return [...byKey.keys()].sort().map(key => {
+        const values = byKey.get(key);
+        const data = [];
+        if (fillZero) {
+            for (let t = start; t < end; t += step) {
+                data.push([t, values.has(t) ? values.get(t) : 0]);
+            }
+        } else {
+            for (const [t, v] of [...values.entries()].sort((a, b) => a[0] - b[0])) {
+                data.push([t, v]);
+            }
+        }
+        return { name: key, data };
+    });
+}
+
+// The /stats charts' ApexCharts setup, for several series on a time axis.
+function renderTrafficChart(containerId, series, { formatter = (val) => val.toLocaleString(), colors = null, emptyText = 'No data' } = {}) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    if (statsState.charts[containerId]) {
+        statsState.charts[containerId].destroy();
+        delete statsState.charts[containerId];
+    }
+
+    if (series.length === 0) {
+        container.innerHTML = `<p class="has-text-centered has-text-grey">${escapeHtml(emptyText)}</p>`;
+        return;
+    }
+    container.innerHTML = '';
+
+    if (typeof ApexCharts === 'undefined') {
+        container.innerHTML = series.map(s =>
+            `<p class="has-text-centered">${escapeHtml(s.name)}: ${s.data.length} points</p>`
+        ).join('');
+        return;
+    }
+
+    const options = {
+        chart: {
+            type: 'line',
+            height: 260,
+            toolbar: { show: false },
+            animations: { enabled: false },
+            // Axis and legend text in the theme's colour, so it reads on dark themes too
+            foreColor: getComputedStyle(container).color,
+        },
+        series,
+        xaxis: {
+            type: 'datetime',
+            labels: { datetimeUTC: false },
+        },
+        yaxis: {
+            min: 0,
+            labels: { formatter: (val) => val == null ? '' : formatter(val) },
+        },
+        stroke: { curve: 'smooth', width: 2 },
+        legend: { show: series.length > 1 },
+        tooltip: {
+            x: { format: 'MMM dd HH:mm:ss' },
+            y: { formatter: (val) => val == null ? '-' : formatter(val) },
+        },
+    };
+    if (colors) options.colors = series.map(s => colors[s.name] || '#3273dc');
+
+    statsState.charts[containerId] = new ApexCharts(container, options);
+    statsState.charts[containerId].render();
+}
+
+async function loadTrafficHistory() {
+    if (!hasPermission('StatsTrafficView')) return;
+    const hours = parseInt(document.getElementById('traffic-range').value) || 24;
+    const to = new Date();
+    const from = new Date(to.getTime() - hours * 3600 * 1000);
+    const range = { from: from.toISOString(), to: to.toISOString() };
+
+    const charts = [
+        ['traffic-chart-requests', api.getTrafficSeries('requests', { ...range, group_by: 'status_class' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'status_class', perSecond: true, fillZero: true }),
+            formatter: (val) => val.toFixed(2),
+            colors: TRAFFIC_STATUS_COLORS,
+        })],
+        ['traffic-chart-latency', api.getTrafficSeries('latency_ms', range), (r) => ({
+            series: [
+                ...trafficChartSeries(r, { name: 'avg' }),
+                ...trafficChartSeries(r, { name: 'max', field: 'max' }),
+            ],
+            formatter: (val) => `${Math.round(val)} ms`,
+        })],
+        ['traffic-chart-bytes', Promise.all([
+            api.getTrafficSeries('bytes.in', range),
+            api.getTrafficSeries('bytes.out', range),
+        ]), ([bytesIn, bytesOut]) => ({
+            series: [
+                ...trafficChartSeries(bytesIn, { name: 'in', perSecond: true, fillZero: true }),
+                ...trafficChartSeries(bytesOut, { name: 'out', perSecond: true, fillZero: true }),
+            ],
+            formatter: formatTrafficRate,
+        })],
+        ['traffic-chart-connections', api.getTrafficSeries('connections.live', { ...range, group_by: 'node' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'node' }),
+            formatter: (val) => Math.round(val).toLocaleString(),
+        })],
+    ];
+
+    await Promise.all([
+        ...charts.map(async ([id, request, build]) => {
+            try {
+                const { series, ...opts } = build(await request);
+                renderTrafficChart(id, series, opts);
+            } catch (error) {
+                renderTrafficChart(id, [], { emptyText: 'Could not load: ' + error.message });
+            }
+        }),
+        ...TRAFFIC_TOP_BY.map(by => loadTrafficTop(by, hours)),
+    ]);
+}
+
+async function loadTrafficTop(by, hours) {
+    const tbody = document.getElementById(`traffic-top-${by}`);
+    if (!tbody) return;
+    try {
+        const top = await api.getTrafficTop(by, hours, 10);
+        if (!top.entries || top.entries.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="3" class="has-text-centered">No data</td></tr>';
+            return;
+        }
+        tbody.innerHTML = top.entries.map(e => `
+            <tr>
+                <td>${escapeHtml(e.value || '(none)')}</td>
+                <td>${e.count.toLocaleString()}</td>
+                <td>${(e.share * 100).toFixed(1)}%</td>
+            </tr>
+        `).join('');
+    } catch (error) {
+        tbody.innerHTML = `<tr><td colspan="3" class="has-text-centered has-text-danger">Could not load: ${escapeHtml(error.message)}</td></tr>`;
     }
 }
 

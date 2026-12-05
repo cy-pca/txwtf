@@ -3329,6 +3329,27 @@ class TxwtfAPI {
         return this.request('PUT', '/admin/traffic/country-policy', policy);
     }
 
+    /** ADMIN: the last complete minute of traffic (StatsTrafficView). */
+    async getTrafficLive() {
+        return this.request('GET', '/admin/traffic/live');
+    }
+
+    /**
+     * ADMIN: one traffic series. `params` takes from, to (ISO 8601), step
+     * (10s, 1m, 1h or auto), labels ("key=value,...") and group_by.
+     */
+    async getTrafficSeries(name, params = {}) {
+        return this.request('GET', '/admin/traffic/series', { name, ...params });
+    }
+
+    /**
+     * ADMIN: the group, country, status_class, refusal_reason or
+     * login_method values with the most events over the last `hours`.
+     */
+    async getTrafficTop(by, hours = 24, limit = 10) {
+        return this.request('GET', '/admin/traffic/top', { by, hours, limit });
+    }
+
     // ==================== WebSocket ====================
 
     /**
