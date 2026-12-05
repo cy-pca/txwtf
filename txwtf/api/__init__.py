@@ -7314,6 +7314,13 @@ def create_app(
         max_queue=int(config("TXWTF_REQUEST_LOG_MAX_QUEUE", default="20000")),
     )
     request_log_writer.traffic = traffic_counters
+    # TA7: distinct clients per country and hour, for the public figures'
+    # threshold. Hashed with a key every node derives alike.
+    from txwtf.core.public_stats import get_distinct_clients
+
+    traffic_counters.clients = get_distinct_clients()
+    if jwt_secret:
+        traffic_counters.clients.set_key(jwt_secret)
 
     # Import jobs here to avoid circular imports
     from txwtf.core.jobs import (
@@ -8410,6 +8417,13 @@ def create_app(
 
     app.include_router(
         get_traffic_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Public traffic figures (TRAFFIC_ANALYTICS.md, section 8).
+    from txwtf.api.public_stats import get_public_stats_router
+
+    app.include_router(
+        get_public_stats_router(engine, jwt_secret, jwt_algorithm),
     )
 
     # Per-account bot memory (durable, queryable, audience-scoped)

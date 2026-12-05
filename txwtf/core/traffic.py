@@ -146,6 +146,9 @@ class TrafficCounters:
         self.node = node
         self.ws_live = 0
         self.written = 0
+        #: TA7's distinct clients per country and hour
+        #: (:class:`txwtf.core.public_stats.DistinctClients`). Set by create_app.
+        self.clients = None
         self._buckets: Dict[Tuple[datetime, str, str], _Agg] = {}
         self._lock = asyncio.Lock()
 
@@ -223,6 +226,10 @@ class TrafficCounters:
             "bytes.out", {"proto": proto, "group": group}, row.get("response_size") or 0
         )
         self.observe("requests.geo", {"country": row.get("geo_country_code") or "ZZ"})
+        if self.clients is not None:
+            self.clients.observe(
+                row.get("geo_country_code"), row.get("remote_addr"), self._now()
+            )
 
         login_method = _LOGIN_ROUTES.get(path) if method == "POST" else None
         if login_method and refusal is None:
@@ -273,6 +280,11 @@ class TrafficCounters:
 
     async def flush(self, final: bool = False) -> int:
         """Write the complete buckets (every bucket when ``final``)."""
+        if self.clients is not None:
+            try:
+                await self.clients.flush()
+            except Exception as e:
+                logger.warning("Failed to count distinct clients: %s", e)
         if self.engine is None:
             return 0
         async with self._lock:

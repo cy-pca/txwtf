@@ -2284,7 +2284,8 @@ class TrafficAPI:
     """Traffic analytics admin API (/admin/traffic/).
 
     live, series and top require StatsTrafficView; the country policy needs
-    TrafficCountryPolicyGet and TrafficCountryPolicySet.
+    TrafficCountryPolicyGet and TrafficCountryPolicySet. public needs no login;
+    its settings need TrafficPublicStatsGet and TrafficPublicStatsSet.
     """
 
     def __init__(self, client: "TxwtfClient"):
@@ -2373,6 +2374,33 @@ class TrafficAPI:
         return await self.client.request(
             "PUT", "/admin/traffic/country-policy", json=policy
         )
+
+    async def public(self) -> Dict[str, Any]:
+        """
+        The public traffic figures (/stats/public); no login needed.
+
+        Returns:
+            {generated_at, cache_seconds, sections, rates, live, countries,
+            daily}; a hidden section is None. Raises a 404 error when an
+            admin has turned them off.
+        """
+        return await self.client.request("GET", "/stats/public")
+
+    async def get_public_config(self) -> Dict[str, Any]:
+        """What /stats/public shows (needs TrafficPublicStatsGet)."""
+        return await self.client.request("GET", "/admin/traffic/public")
+
+    async def set_public_config(self, **config: Any) -> Dict[str, Any]:
+        """
+        Replace what /stats/public shows (needs TrafficPublicStatsSet).
+
+        Args:
+            enabled: serve /stats/public at all
+            hidden_sections: rates, live, countries and/or daily
+            min_clients: distinct clients a country needs to be listed
+            max_countries: countries listed per window
+        """
+        return await self.client.request("PUT", "/admin/traffic/public", json=config)
 
 
 class RetentionAPI:
