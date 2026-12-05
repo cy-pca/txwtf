@@ -1,0 +1,123 @@
+# The Python environment of the host-side test lanes in ci.yaml (Unit Tests,
+# SQLite, MySQL), installed from cvcpkg.org instead of PyPI by
+# .github/actions/cvcpkg-test-env:
+#
+#   cvcpkg install --from .github/cvcpkg-test-requirements.yaml --prefix P
+#
+# The lanes then run P/bin/python3.12 with the checkout (and clients/python)
+# on PYTHONPATH, so txwtf and txwtf-client are not in this list.
+#
+# The list is what poetry.lock installs for `--with dev --extras "$TEST_EXTRAS"`
+# on CPython 3.12 linux, minus the dev tools the lanes never run (CVCPKG_TEST_SKIP
+# in ci.yaml: black, flake8, ruff and what only they pull in). It is written
+# and checked by scripts/cvcpkg_pins.py:
+#
+#   python scripts/cvcpkg_pins.py --extras s3,geo,sim,tui,mail,perf,kafka,sftp \
+#     --with dev --skip "$CVCPKG_TEST_SKIP" \
+#     --recipe .github/cvcpkg-test-requirements.yaml recipe-write
+#
+# and after each install the lanes check the prefix against poetry.lock's
+# versions (installed-check), so a package that cvcpkg ships at another
+# version fails the lane instead of testing against it.
+
+platform: auto
+arch: auto
+
+components:
+  - name: python312
+  # >>> poetry.lock (generated, do not edit by hand)
+  - name: aiobotocore-cp312
+  - name: aiodns-cp312
+  - name: aiohappyeyeballs-cp312
+  - name: aiohttp-cp312
+  - name: aioimaplib-cp312
+  - name: aioitertools-cp312
+  - name: aiokafka-cp312
+  - name: aiosignal-cp312
+  - name: aiosmtplib-cp312
+  - name: aiosqlite-cp312
+  - name: alembic-cp312
+  - name: annotated-doc-cp312
+  - name: annotated-types-cp312
+  - name: anyio-cp312
+  - name: asgi-lifespan-cp312
+  - name: async-timeout-cp312
+  - name: asyncer-cp312
+  - name: asyncssh-cp312
+  - name: attrs-cp312
+  - name: beautifulsoup4-cp312
+  - name: botocore-cp312
+  - name: ccxt-cp312
+  - name: certifi-cp312
+  - name: cffi-cp312
+  - name: charset-normalizer-cp312
+  - name: click-cp312
+  - name: coincurve-cp312
+  - name: coverage-cp312
+  - name: cryptography-cp312
+  - name: dnspython-cp312
+  - name: email-validator-cp312
+  - name: execnet-cp312
+  - name: faker-cp312
+  - name: fakeredis-cp312
+  - name: fastapi-cp312
+  - name: frozenlist-cp312
+  - name: geoip2-cp312
+  - name: greenlet-cp312
+  - name: h11-cp312
+  - name: httpcore-cp312
+  - name: httptools-cp312
+  - name: httpx-cp312
+  - name: idna-cp312
+  - name: iniconfig-cp312
+  - name: jmespath-cp312
+  - name: lupa-cp312
+  - name: mako-cp312
+  - name: markupsafe-cp312
+  - name: maxminddb-cp312
+  - name: multidict-cp312
+  - name: nh3-cp312
+  - name: packaging-cp312
+  - name: pillow-cp312
+  - name: pluggy-cp312
+  - name: propcache-cp312
+  - name: pycares-cp312
+  - name: pycparser-cp312
+  - name: pydantic-core-cp312
+  - name: pydantic-cp312
+  - name: pygments-cp312
+  - name: pyjwt-cp312
+  - name: pymysql-cp312
+  - name: pytest-asyncio-cp312
+  - name: pytest-cov-cp312
+  - name: pytest-cp312
+  - name: pytest-timeout-cp312
+  - name: pytest-xdist-cp312
+  - name: python-dateutil-cp312
+  - name: python-decouple-cp312
+  - name: python-multipart-cp312
+  - name: pyyaml-cp312
+  - name: redis-cp312
+  - name: requests-cp312
+  - name: restrictedpython-cp312
+  - name: setuptools-cp312
+  - name: sexpdata-cp312
+  - name: six-cp312
+  - name: sniffio-cp312
+  - name: sortedcontainers-cp312
+  - name: soupsieve-cp312
+  - name: sqlalchemy-cp312
+  - name: sqlmodel-cp312
+  - name: starlette-cp312
+  - name: typing-extensions-cp312
+  - name: typing-inspection-cp312
+  - name: urllib3-cp312
+  - name: urwid-cp312
+  - name: uvicorn-cp312
+  - name: uvloop-cp312
+  - name: wcwidth-cp312
+  - name: websockets-cp312
+  - name: werkzeug-cp312
+  - name: wrapt-cp312
+  - name: yarl-cp312
+  # <<< poetry.lock

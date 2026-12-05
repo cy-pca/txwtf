@@ -86,8 +86,15 @@ cvcpkg's versions, and the parts are kept in step like this:
 - **[`scripts/cvcpkg_pins.py`](../scripts/cvcpkg_pins.py)** writes and checks
   all of the above. Its docstring has the details.
 
-Dev-only tools in Poetry's `dev` group are not checked and don't need to exist in
-cvcpkg.
+- **[`.github/cvcpkg-test-requirements.yaml`](../.github/cvcpkg-test-requirements.yaml)**
+  is the Python environment of CI's host-side test lanes (Unit Tests, SQLite,
+  MySQL): every package the lock installs with `--with dev` and `TEST_EXTRAS`,
+  minus the dev tools CI never runs (`CVCPKG_TEST_SKIP` in `ci.yaml`: black,
+  flake8, ruff and what only they pull in). Those lanes install it from
+  cvcpkg.org with cvcpkg's release binary, and Lint installs `black-cp312`
+  the same way, so CI fetches nothing from PyPI. Each lane then checks the
+  prefix against the lock's versions (`installed-check`), so the dev group's
+  packages must exist in cvcpkg at the locked versions too.
 
 ## Adding or upgrading a dependency
 
@@ -130,15 +137,29 @@ cvcpkg.
    ```
 5. **Client dependencies** are listed by hand. If `clients/python/pyproject.toml`
    changes, update `depends` in all three `recipes/txwtf-client-cp3*/recipe.yaml`.
+6. **Update CI's test environment** for any change to the main group, the
+   `TEST_EXTRAS` extras or the `dev` group. This step reads only `poetry.lock`;
+   a dev package also needs a `<name>-cp312` recipe at the locked version
+   (step 1), or CI's `installed-check` fails:
+
+   ```bash
+   poetry run python scripts/cvcpkg_pins.py --extras s3,geo,sim,tui,mail,perf,kafka,sftp \
+     --with dev --skip "$CVCPKG_TEST_SKIP" \
+     --recipe .github/cvcpkg-test-requirements.yaml recipe-write
+   ```
+
+   with `CVCPKG_TEST_SKIP` as set in `ci.yaml`.
 
 `cvcpkg-validate` runs `cvcpkg validate` on `recipes/`, then the script's
-`check` and `recipe-check`. The table below maps each failure to its fix.
+`check` and its two `recipe-check`s. The table below maps each failure to its fix.
 
 | CI step that failed | Fix |
 |---|---|
 | `cvcpkg validate recipes/` | A recipe is malformed, or one of its dependencies has no cvcpkg recipe (step 1). |
 | `poetry.lock is on cvcpkg's versions` | Step 3. If the version you need isn't in cvcpkg, step 1 first. |
 | `txwtf-cp312 depends on what poetry.lock installs` | Step 4. |
+| `CI's test environment matches poetry.lock` (cvcpkg validate), or `Python environment from cvcpkg` (ci.yaml) with `MISSING`/`EXTRA` | Step 6. |
+| `Python environment from cvcpkg` with `MISMATCH` or `not installed` | cvcpkg ships the package at another version, or not at all: step 1, then step 3 or 6. |
 | `tests/test_version_consistency.py` (unit tests) | A version string was missed while bumping. See [Releasing](#releasing). |
 
 ## Releasing

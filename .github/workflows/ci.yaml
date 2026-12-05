@@ -35,16 +35,20 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   LOG_LEVEL: INFO
-  # Optional features (pyproject [project.optional-dependencies]) the host-venv test lanes
-  # install. Everything except "postgres": psycopg2 has no Linux wheel and the
-  # runners have no libpq-dev; the Docker test images install --all-extras.
+  # Optional features (pyproject [project.optional-dependencies]) the host-side test
+  # lanes install. Everything except "postgres", as before they moved to cvcpkg;
+  # the Docker test images install --all-extras.
   TEST_EXTRAS: "s3 geo sim tui mail perf kafka sftp"
-  # When PyPI cuts a download short (ChunkedEncodingError, IncompleteRead),
-  # Poetry resumes it with a Range request up to this many times instead of
-  # failing `poetry install`; its default is 0 (requests.max-retries). The
-  # install commands also run under .github/scripts/retry.sh, which reruns
-  # the whole command when it still fails.
-  POETRY_REQUESTS_MAX_RETRIES: "3"
+  # Lint, Unit Tests and the SQLite and MySQL lanes install their Python
+  # packages from cvcpkg.org, not PyPI (cut-short PyPI downloads kept failing
+  # them): .github/actions/cvcpkg-cli puts this release of cvcpkg's
+  # self-contained binary on PATH, checked against its published sha256, and
+  # .github/actions/cvcpkg-test-env installs .github/cvcpkg-test-requirements.yaml.
+  CVCPKG_CLI_VERSION: "2.5.15"
+  CVCPKG_CLI_SHA256: "1dc02acd243477faef806037512a79316118cfa1f856504b188655b3afae1730"
+  # Dev-group packages the test lanes never run (black, flake8, ruff) and
+  # what only they pull in: left out of cvcpkg-test-requirements.yaml.
+  CVCPKG_TEST_SKIP: "black,flake8,flake8-import-order,ruff,mccabe,pycodestyle,pyflakes,mypy-extensions,pathspec,platformdirs,pytokens"
 
 jobs:
   # =============================================================================
@@ -86,31 +90,40 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
+      - name: cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+
       - name: Install black
         run: |
           # The version poetry.lock locks for the dev group, so this check and
           # `poetry run black` always format the same way.
           BLACK_VERSION="$(sed -n '/^name = "black"$/{n;s/^version = "\(.*\)"$/\1/p;}' poetry.lock)"
           [ -n "${BLACK_VERSION}" ] || { echo "::error::poetry.lock has no black package"; exit 1; }
-          python3 -m venv .venv-lint
-          source .venv-lint/bin/activate
-          .github/scripts/retry.sh pip install --upgrade pip
-          .github/scripts/retry.sh pip install "black==${BLACK_VERSION}"
-          black --version
+          .github/scripts/retry.sh cvcpkg install "black-cp312==${BLACK_VERSION}" \
+            --prefix "${CI_SCRATCH}/lint"
+          # Through the prefix's interpreter: bin/black's shebang is
+          # `/usr/bin/env python3.12`, which finds the runner's own python.
+          echo "LINT_PYTHON=${CI_SCRATCH}/lint/bin/python3.12" >> "${GITHUB_ENV}"
+          PYTHONNOUSERSITE=1 "${CI_SCRATCH}/lint/bin/python3.12" -m black --version
 
       - name: Check formatting
-        run: |
-          source .venv-lint/bin/activate
-          black --check --diff txwtf tests clients/python
+        env:
+          PYTHONNOUSERSITE: "1"
+        run: '"${LINT_PYTHON}" -m black --check --diff txwtf tests clients/python'
 
-      # txwtf-client is published on its own; prove it installs and imports
-      # with only its declared dependencies (httpx), none of the server's.
+      # txwtf-client is published on its own; prove it builds from its recipe
+      # and imports with only its declared dependencies (httpx, websockets),
+      # none of the server's.
       - name: txwtf-client installs standalone
+        env:
+          PYTHONNOUSERSITE: "1"
         run: |
-          python3 -m venv .venv-client
-          .github/scripts/retry.sh .venv-client/bin/pip install --quiet ./clients/python
-          .venv-client/bin/python -c "import txwtf_client; txwtf_client.TxwtfClient('http://localhost'); print('txwtf-client', txwtf_client.__version__, 'ws:', txwtf_client.HAS_WEBSOCKETS)"
-          .venv-client/bin/pip list --format=freeze
+          C="${CI_SCRATCH}/client"
+          .github/scripts/retry.sh cvcpkg install-deps recipes/txwtf-client-cp312 \
+            --recipes-dir recipes --prefix "${C}"
+          cvcpkg build txwtf-client-cp312 --recipes-dir recipes --prefix "${C}"
+          "${C}/bin/python3.12" -c "import txwtf_client; txwtf_client.TxwtfClient('http://localhost'); print('txwtf-client', txwtf_client.__version__, 'ws:', txwtf_client.HAS_WEBSOCKETS)"
+          "${C}/bin/python3.12" -m pip list --format=freeze
 
       # frontend/__tests__ pins the SPA's wiring: api.js routes, deep links,
       # the websocket event contract with txwtf/core/events.py. Nothing else
@@ -140,7 +153,7 @@ jobs:
         if: always()
         run: |
           [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
-          rm -rf .venv-lint .venv-client node_modules
+          rm -rf node_modules
 
   # =============================================================================
   # Unit Tests - Always run first (fast feedback)
@@ -175,15 +188,11 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
-      - name: Create virtual environment
-        run: |
-          python3 -m venv .venv
-          source .venv/bin/activate
-          # retry.sh reruns an install that a cut-short PyPI download failed;
-          # `poetry install` is idempotent against the same .venv.
-          .github/scripts/retry.sh pip install --upgrade pip
-          .github/scripts/retry.sh pip install poetry
-          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
+      - name: cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+
+      - name: Python environment from cvcpkg
+        uses: ./.github/actions/cvcpkg-test-env
 
       - name: Run unit tests (no external dependencies)
         env:
@@ -215,7 +224,6 @@ jobs:
           # itself has to rise for a lane that now runs under a coverage tracer.
           TXWTF_LIFESPAN_STARTUP_TIMEOUT: "180"
         run: |
-          source .venv/bin/activate
           # Run pytest with only unit tests (excluding integration markers)
           # Remove any leftover database from previous runs
           rm -f test_unit.db test_unit.db-shm test_unit.db-wal
@@ -263,7 +271,7 @@ jobs:
           # attempt of run 37659914760 (gw3, then gw0), both times right after
           # a slow federation mesh test crossed 240s. stack_dump_timeout is
           # the GIL-safe equivalent defined in tests/stack_dump.py.
-          pytest tests/ -v --color=yes \
+          "${TEST_PYTHON}" -m pytest tests/ -v --color=yes \
             -n "${PYTEST_WORKERS}" --dist load \
             -m "not integration and not slow" \
             --ignore=tests/test_wallet.py \
@@ -296,7 +304,6 @@ jobs:
         if: always()
         run: |
           [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
-          rm -rf .venv
           rm -f test_unit.db test_unit.db-shm test_unit.db-wal
           rm -f coverage.xml .coverage .coverage.*
           # Defense-in-depth: clear any root-owned artifacts a prior pipeline
@@ -587,15 +594,11 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
-      - name: Create virtual environment
-        run: |
-          python3 -m venv .venv
-          source .venv/bin/activate
-          # retry.sh reruns an install that a cut-short PyPI download failed;
-          # `poetry install` is idempotent against the same .venv.
-          .github/scripts/retry.sh pip install --upgrade pip
-          .github/scripts/retry.sh pip install poetry
-          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
+      - name: cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+
+      - name: Python environment from cvcpkg
+        uses: ./.github/actions/cvcpkg-test-env
 
       - name: Start Redis for registry tests
         run: |
@@ -607,7 +610,6 @@ jobs:
 
       - name: Run tests with SQLite backend
         run: |
-          source .venv/bin/activate
           export TXWTF_API_DB_URL="sqlite+aiosqlite:///./test_db.sqlite"
           export TXWTF_TEST_DB_URL="sqlite+aiosqlite:///./test_db.sqlite"
           export TXWTF_REDIS_URL="redis://localhost:6390/15"
@@ -625,7 +627,7 @@ jobs:
           # the trap that hid the event_code corruption for weeks. On a lane
           # this slow to re-run, a complete failure list is worth far more
           # than an early exit.
-          pytest tests/ -v --color=yes --tb=short \
+          "${TEST_PYTHON}" -m pytest tests/ -v --color=yes --tb=short \
             -n "${PYTEST_WORKERS}" --dist load \
             --ignore=tests/test_wallet.py \
             --ignore=tests/test_email.py \
@@ -637,7 +639,7 @@ jobs:
           [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
           docker stop sqlite-test-redis 2>/dev/null || true
           docker rm sqlite-test-redis 2>/dev/null || true
-          rm -rf .venv test_db.sqlite
+          rm -f test_db.sqlite
 
   # Integration Tests with MySQL (master only)
   integration-mysql:
@@ -685,17 +687,14 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
-      - name: Create virtual environment
-        run: |
-          python3 -m venv .venv
-          source .venv/bin/activate
-          # retry.sh reruns an install that a cut-short PyPI download failed;
-          # `poetry install` is idempotent against the same .venv.
-          .github/scripts/retry.sh pip install --upgrade pip
-          .github/scripts/retry.sh pip install poetry
-          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
-          # Ensure MySQL driver is installed
-          .github/scripts/retry.sh pip install aiomysql cryptography
+      - name: cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+
+      - name: Python environment from cvcpkg
+        uses: ./.github/actions/cvcpkg-test-env
+        with:
+          # The MySQL driver (cryptography is already in the closure).
+          components: aiomysql-cp312
 
       - name: Start MySQL container
         run: |
@@ -746,7 +745,6 @@ jobs:
 
       - name: Run tests with MySQL backend
         run: |
-          source .venv/bin/activate
           export TXWTF_API_DB_URL="mysql+aiomysql://txwtf_test:txwtf_test_password@localhost:3307/txwtf_test"
           export TXWTF_TEST_DB_URL="mysql+aiomysql://txwtf_test:txwtf_test_password@localhost:3307/txwtf_test"
           export TXWTF_REDIS_URL="redis://localhost:6391/15"
@@ -764,7 +762,7 @@ jobs:
           # the trap that hid the event_code corruption for weeks. On a lane
           # this slow to re-run, a complete failure list is worth far more
           # than an early exit.
-          pytest tests/ -v --color=yes --tb=short \
+          "${TEST_PYTHON}" -m pytest tests/ -v --color=yes --tb=short \
             -n "${PYTEST_WORKERS}" --dist load \
             --ignore=tests/test_wallet.py \
             --ignore=tests/test_email.py \
@@ -778,7 +776,6 @@ jobs:
           docker rm mysql-test-db 2>/dev/null || true
           docker stop mysql-test-redis 2>/dev/null || true
           docker rm mysql-test-redis 2>/dev/null || true
-          rm -rf .venv
 
   # Integration Tests with SeaweedFS S3 Storage Backend (master only)
   integration-seaweedfs-s3:
