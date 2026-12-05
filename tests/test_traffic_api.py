@@ -138,7 +138,10 @@ class TestPermissions(_AppCase):
 
 class TestLive(_AppCase):
     async def test_last_complete_minute(self):
-        end = traffic.floor_time(self.now, 10) - timedelta(seconds=10)
+        # A fixed clock: the endpoint reads the time when the request
+        # arrives, which on a slow run is more than a bucket after setup.
+        now = datetime(2026, 1, 1, 12, 0, 5, tzinfo=timezone.utc)
+        end = traffic.floor_time(now, 10) - timedelta(seconds=10)
         inside = end - timedelta(seconds=30)
         outside = end + timedelta(seconds=5)  # the bucket still being written
         await self._add(
@@ -216,9 +219,8 @@ class TestLive(_AppCase):
                 _point(TrafficPoint10s, "sessions.active", "", inside, 1, 12.0),
             ]
         )
-        resp = await self._get("/admin/traffic/live")
-        self.assertEqual(resp.status_code, 200, resp.text)
-        live = resp.json()
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
+            live = await traffic.live(session, now=now)
         self.assertEqual(live["requests"], 66)
         self.assertAlmostEqual(live["requests_per_second"], 66 / 60)
         self.assertEqual(live["requests_by_status_class"], {"2xx": 60, "5xx": 6})
@@ -231,8 +233,11 @@ class TestLive(_AppCase):
         self.assertEqual(live["connections_live_by_node"], {"a": 5.0, "b": 7.0})
         self.assertEqual(live["sessions_active"], 12.0)
 
-    async def test_empty(self):
-        live = (await self._get("/admin/traffic/live")).json()
+    async def test_endpoint(self):
+        resp = await self._get("/admin/traffic/live")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        live = resp.json()
+        self.assertEqual(live["window_seconds"], 60)
         self.assertEqual(live["requests"], 0)
         self.assertEqual(live["connections_live"], 0.0)
 
