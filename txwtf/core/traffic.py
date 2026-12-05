@@ -24,14 +24,20 @@ series                    labels                                   value
 ``logins``                ``method``, ``result``                   1
 ``refusals``              ``reason``                               1
 ``ws.sessions``           ``result`` (``accepted``, ``refused``)   1
-``connections.live``      ``proto`` (``ws``)                       gauge
+``connections.live``      ``proto`` (``ws``), ``node``             gauge
 ``sessions.active``       (none; the rollup job samples it)        gauge
 ========================  =======================================  ==========
 
 ``group`` is a path's first segment when the app routes it (the matched
 route's, or a known group's), else ``other``, so label cardinality stays
-bounded. A gauge's points are samples: ``sum /
-count`` is the average over the bucket, ``max`` its peak.
+bounded. A gauge's points are samples: ``sum / count`` is the average over the
+bucket, ``max`` its peak. A gauge each node samples for itself carries a
+``node`` label (:func:`txwtf.core.cluster.get_node_id`), so :func:`read_gauge`
+can add the nodes' averages up.
+
+Reads (:func:`read_series`, :func:`read_gauge`, :func:`top`, :func:`live`)
+take a coarse tier up to its rollup watermark and the finer tiers after it,
+so the latest minutes are included before the rollup reaches them.
 """
 
 import asyncio
@@ -129,9 +135,15 @@ class TrafficCounters:
         self,
         engine: Optional[AsyncEngine],
         groups: Optional[Iterable[str]] = None,
+        node: Optional[str] = None,
     ):
+        if node is None:
+            from txwtf.core.cluster import get_node_id
+
+            node = get_node_id()
         self.engine = engine
         self.groups: Set[str] = set(groups or ())
+        self.node = node
         self.ws_live = 0
         self.written = 0
         self._buckets: Dict[Tuple[datetime, str, str], _Agg] = {}
@@ -232,7 +244,9 @@ class TrafficCounters:
 
     def sample_gauges(self) -> None:
         """Record the gauges' current values (called on every flush)."""
-        self.observe("connections.live", {"proto": "ws"}, self.ws_live)
+        self.observe(
+            "connections.live", {"proto": "ws", "node": self.node}, self.ws_live
+        )
 
     # ---- flushing --------------------------------------------------------
 
@@ -398,7 +412,10 @@ async def rollup(
 
 
 async def sample_active_sessions(session, now: Optional[datetime] = None) -> int:
-    """Write ``sessions.active`` (live, unexpired sessions) for this minute."""
+    """Write ``sessions.active`` (live, unexpired sessions) as a 10 s point.
+
+    The rollup job samples it once a minute and folds it up like the rest.
+    """
     from sqlalchemy import func
 
     from txwtf.core.model import AuthorizedSession
@@ -412,10 +429,10 @@ async def sample_active_sessions(session, now: Optional[datetime] = None) -> int
         )
     ).one()
     session.add(
-        TrafficPoint1m(
+        TrafficPoint10s(
             series="sessions.active",
             labels="",
-            bucket_start=floor_time(now, 60),
+            bucket_start=floor_time(now, BUCKET_SECONDS),
             count=1,
             sum=float(count),
             min=float(count),
@@ -439,6 +456,57 @@ def pick_tier(start: datetime, end: datetime) -> str:
     return "1h"
 
 
+async def _stitched_rows(
+    session,
+    series: str,
+    start: datetime,
+    end: datetime,
+    tier: str,
+    step: Optional[int] = None,
+) -> List[Tuple[datetime, str, int, float, Optional[float], Optional[float]]]:
+    """Rows of ``series`` in ``[start, end)``, each bucket floored to ``step``.
+
+    ``tier`` is read up to its rollup watermark (everything for ``10s``),
+    and the next finer tier covers the rest.
+    """
+    step = step or TIER_SECONDS[tier]
+    order = list(TIERS)
+    finer = order[order.index(tier) - 1] if tier != order[0] else None
+    upto = end
+    if finer is not None:
+        mark = await _watermark(session, tier)
+        upto = start if mark is None else max(start, min(end, mark))
+    out = []
+    if upto > start:
+        model = TIERS[tier]
+        rows = (
+            await session.exec(
+                select(model)
+                .where(model.series == series)
+                .where(model.bucket_start >= start)
+                .where(model.bucket_start < upto)
+            )
+        ).all()
+        out.extend(
+            (
+                floor_time(_aware(r.bucket_start), step),
+                r.labels,
+                r.count,
+                r.sum,
+                r.min,
+                r.max,
+            )
+            for r in rows
+        )
+    if finer is not None and upto < end:
+        out.extend(await _stitched_rows(session, series, upto, end, finer, step))
+    return out
+
+
+def _matches(parsed: Dict[str, str], want: Optional[Dict[str, str]]) -> bool:
+    return all(parsed.get(k) == v for k, v in (want or {}).items())
+
+
 async def read_series(
     session,
     series: str,
@@ -457,31 +525,22 @@ async def read_series(
     """
     start, end = _aware(start), _aware(end)
     tier = tier or pick_tier(start, end)
-    model = TIERS[tier]
-    rows = (
-        await session.exec(
-            select(model)
-            .where(model.series == series)
-            .where(model.bucket_start >= start)
-            .where(model.bucket_start < end)
-        )
-    ).all()
-    want = labels or {}
     keep = list(group_by or [])
     out: Dict[Tuple, _Agg] = defaultdict(_Agg)
-    for r in rows:
-        parsed = parse_labels(r.labels)
-        if any(parsed.get(k) != v for k, v in want.items()):
+    for bucket, label_text, count, total, lo, hi in await _stitched_rows(
+        session, series, start, end, tier
+    ):
+        parsed = parse_labels(label_text)
+        if not _matches(parsed, labels):
             continue
         key_labels = tuple((k, parsed.get(k, "")) for k in keep)
-        key = (_aware(r.bucket_start), key_labels)
-        agg = out[key]
-        agg.count += r.count
-        agg.sum += r.sum
-        if r.min is not None:
-            agg.min = r.min if agg.min is None else min(agg.min, r.min)
-        if r.max is not None:
-            agg.max = r.max if agg.max is None else max(agg.max, r.max)
+        agg = out[(bucket, key_labels)]
+        agg.count += count
+        agg.sum += total
+        if lo is not None:
+            agg.min = lo if agg.min is None else min(agg.min, lo)
+        if hi is not None:
+            agg.max = hi if agg.max is None else max(agg.max, hi)
     return [
         {
             "t": t.isoformat(),
@@ -493,3 +552,175 @@ async def read_series(
         }
         for (t, key_labels), agg in sorted(out.items(), key=lambda kv: kv[0][0])
     ]
+
+
+async def read_gauge(
+    session,
+    series: str,
+    start: datetime,
+    end: datetime,
+    tier: Optional[str] = None,
+    labels: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """A per-node gauge in ``[start, end)``, added up across nodes.
+
+    Each node's average over a bucket is ``sum / count`` of its rows; the
+    total is the nodes' averages added, and ``peak`` their peaks added (an
+    upper bound, since the peaks needn't coincide). Returns
+    ``[{"t", "total", "peak", "nodes": {node: average}}]`` sorted by time.
+    """
+    start, end = _aware(start), _aware(end)
+    tier = tier or pick_tier(start, end)
+    per_node: Dict[Tuple[datetime, str], _Agg] = defaultdict(_Agg)
+    for bucket, label_text, count, total, _lo, hi in await _stitched_rows(
+        session, series, start, end, tier
+    ):
+        parsed = parse_labels(label_text)
+        if not _matches(parsed, labels):
+            continue
+        agg = per_node[(bucket, parsed.get("node", ""))]
+        agg.count += count
+        agg.sum += total
+        if hi is not None:
+            agg.max = hi if agg.max is None else max(agg.max, hi)
+    buckets: Dict[datetime, Dict[str, Any]] = {}
+    for (bucket, node), agg in per_node.items():
+        point = buckets.setdefault(bucket, {"total": 0.0, "peak": 0.0, "nodes": {}})
+        average = agg.sum / agg.count if agg.count else 0.0
+        point["nodes"][node] = average
+        point["total"] += average
+        point["peak"] += agg.max or 0.0
+    return [{"t": t.isoformat(), **buckets[t]} for t in sorted(buckets)]
+
+
+# Every series, and what a point's value is: the number of events
+# ("count"), their total ("sum", bytes), their average ("mean", ms), a
+# sampled gauge's average ("gauge"), or a per-node gauge's nodes added up
+# ("node_gauge", see read_gauge).
+SERIES = {
+    "requests": "count",
+    "requests.geo": "count",
+    "logins": "count",
+    "refusals": "count",
+    "ws.sessions": "count",
+    "bytes.in": "sum",
+    "bytes.out": "sum",
+    "latency_ms": "mean",
+    "sessions.active": "gauge",
+    "connections.live": "node_gauge",
+}
+
+
+def point_value(kind: str, point: Dict[str, Any]) -> Optional[float]:
+    """A :func:`read_series` point's value for a series of ``kind``."""
+    if kind == "count":
+        return float(point["count"])
+    if kind == "sum":
+        return point["sum"]
+    return point["sum"] / point["count"] if point["count"] else None
+
+
+# What /admin/traffic/top can rank by: (series, label).
+TOP_BY = {
+    "group": ("requests", "group"),
+    "status_class": ("requests", "status_class"),
+    "country": ("requests.geo", "country"),
+    "refusal_reason": ("refusals", "reason"),
+    "login_method": ("logins", "method"),
+}
+
+
+async def top(
+    session,
+    by: str,
+    start: datetime,
+    end: datetime,
+    limit: int = 10,
+    labels: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """The label values of ``TOP_BY[by]`` with the most events in the range.
+
+    Returns ``{"total", "entries": [{"value", "count", "share"}]}``, largest
+    first; ``share`` is the fraction of ``total``.
+    """
+    series, label = TOP_BY[by]
+    counts: Dict[str, int] = defaultdict(int)
+    for _bucket, label_text, count, _sum, _lo, _hi in await _stitched_rows(
+        session, series, _aware(start), _aware(end), pick_tier(start, end)
+    ):
+        parsed = parse_labels(label_text)
+        if _matches(parsed, labels):
+            counts[parsed.get(label, "")] += count
+    total = sum(counts.values())
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return {
+        "total": total,
+        "entries": [
+            {"value": v, "count": c, "share": (c / total) if total else 0.0}
+            for v, c in ranked
+        ],
+    }
+
+
+LIVE_WINDOW_SECONDS = 60
+
+
+async def live(session, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """The last complete minute of 10 s points, summed across nodes.
+
+    The window ends at the start of the previous 10 s bucket, so every node
+    has had a flush to write it. Gauges are the window's latest bucket.
+    """
+    now = _aware(now or datetime.now(timezone.utc))
+    end = floor_time(now, BUCKET_SECONDS) - timedelta(seconds=BUCKET_SECONDS)
+    start = end - timedelta(seconds=LIVE_WINDOW_SECONDS)
+    seconds = float(LIVE_WINDOW_SECONDS)
+
+    async def by(series: str, label: str) -> Dict[str, int]:
+        out: Dict[str, int] = defaultdict(int)
+        for p in await read_series(
+            session, series, start, end, tier="10s", group_by=[label]
+        ):
+            out[p["labels"][label]] += p["count"]
+        return dict(out)
+
+    async def summed(series: str) -> Tuple[int, float, Optional[float]]:
+        count, total, peak = 0, 0.0, None
+        for p in await read_series(session, series, start, end, tier="10s"):
+            count += p["count"]
+            total += p["sum"]
+            if p["max"] is not None:
+                peak = p["max"] if peak is None else max(peak, p["max"])
+        return count, total, peak
+
+    status = await by("requests", "status_class")
+    requests = sum(status.values())
+    latency_count, latency_sum, latency_max = await summed("latency_ms")
+    _, bytes_in, _ = await summed("bytes.in")
+    _, bytes_out, _ = await summed("bytes.out")
+    ws = await read_gauge(session, "connections.live", start, end, tier="10s")
+    sessions = await read_series(
+        session,
+        "sessions.active",
+        end - timedelta(minutes=5),
+        end + timedelta(seconds=BUCKET_SECONDS),
+        tier="1m",
+    )
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "window_seconds": LIVE_WINDOW_SECONDS,
+        "requests": requests,
+        "requests_per_second": requests / seconds,
+        "requests_by_status_class": status,
+        "latency_ms_avg": (latency_sum / latency_count) if latency_count else None,
+        "latency_ms_max": latency_max,
+        "bytes_in_per_second": bytes_in / seconds,
+        "bytes_out_per_second": bytes_out / seconds,
+        "logins": await by("logins", "result"),
+        "refusals": await by("refusals", "reason"),
+        "ws_sessions": await by("ws.sessions", "result"),
+        "connections_live": ws[-1]["total"] if ws else 0.0,
+        "connections_live_by_node": ws[-1]["nodes"] if ws else {},
+        "sessions_active": sessions[-1]["max"] if sessions else None,
+    }

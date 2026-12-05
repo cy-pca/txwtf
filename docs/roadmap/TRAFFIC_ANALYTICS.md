@@ -289,6 +289,14 @@ Addresses and locations are personal data. Before this ships:
    - no backfill of the series from existing request logs: an admin purge of `request_logs`
      under the new 30-day default drops history the series don't hold.
 3. **TA3, admin API** and SDK methods, with tests on SQLite and PostgreSQL.
+   *Done in part (2026-12):* `GET /admin/traffic/live`, `/series` and `/top` under a new
+   `StatsTrafficView` permission (there is no `analytics_admin` group; the admin and site admin
+   groups hold it), typed responses, and `client.traffic` in the SDK (with the country policy).
+   Reads stitch the tiers at the rollup watermarks. `connections.live` carries a `node` label,
+   so live shows it per node and summed; rates are summed only, since the other series have no
+   node label. Still open: the live push over `/ws/events` (with TA4), `/admin/traffic/public`
+   (with TA7), `top?by=client` (no clients series yet), and tests on PostgreSQL (SQLite only so
+   far).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
 5. **TA5, nicotina admin document**, after nicotina's admin screens exist
    ([ARIADNE_CLIENT.md](ARIADNE_CLIENT.md)).

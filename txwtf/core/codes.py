@@ -734,6 +734,9 @@ PermissionCodeInfo = {
     "TrafficCountryPolicyGet": "ADMIN: View the country deny/allow policy",
     "TrafficCountryPolicySet": "ADMIN: Change the country deny/allow policy",
     "TrafficCountryPolicyExempt": "ADMIN: Exempt from the country deny/allow policy",
+    # Traffic analytics admin API (TRAFFIC_ANALYTICS.md, section 4): live
+    # figures, series and top-N tables under /admin/traffic/.
+    "StatsTrafficView": "View traffic analytics (live rates, series, top countries and groups)",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 
@@ -1104,6 +1107,7 @@ class PermissionGroups:
         PermissionCode.StatsTransferView,
         PermissionCode.StatsApiView,
         PermissionCode.StatsUserView,
+        PermissionCode.StatsTrafficView,
         PermissionCode.StatsJobView,
         PermissionCode.StatsJobManage,
         # Data retention

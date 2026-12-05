@@ -32,7 +32,7 @@ class _Counters(traffic.TrafficCounters):
     """Counters with a settable clock."""
 
     def __init__(self, engine=None, groups=("user", "social", "ws")):
-        super().__init__(engine, groups=groups)
+        super().__init__(engine, groups=groups, node="n1")
         self.now = T0
 
     def _now(self):
@@ -154,7 +154,7 @@ class TestCounting(unittest.TestCase):
         self.assertIn(("ws.sessions", "result=accepted"), keys)
         self.assertIn(("ws.sessions", "result=refused"), keys)
         self.assertIn(("bytes.in", "group=ws,proto=ws"), keys)
-        live = c._buckets[(T0, "connections.live", "proto=ws")]
+        live = c._buckets[(T0, "connections.live", "node=n1,proto=ws")]
         self.assertEqual(live.max, 1.0)
 
     def test_labels_are_canonical(self):
@@ -273,7 +273,7 @@ class TestRollup(_DB):
     async def test_sessions_active(self):
         async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
             count = await traffic.sample_active_sessions(s)
-        rows = await self._all(TrafficPoint1m, "sessions.active")
+        rows = await self._all(TrafficPoint10s, "sessions.active")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].max, float(count))
 

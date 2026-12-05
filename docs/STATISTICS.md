@@ -245,10 +245,10 @@ log flushes. Only complete buckets are written, except at shutdown.
 | `bytes.in`, `bytes.out` | `proto` (`http`, `ws`), `group` | request and response sizes |
 | `requests.geo` | `country` (`ZZ` when unknown) | 1 per request |
 | `ws.sessions` | `result` (`accepted`, `refused`) | 1 per WebSocket session |
-| `connections.live` | `proto=ws` | open WebSocket sessions, sampled at each flush (a gauge) |
+| `connections.live` | `proto=ws`, `node` | this node's open WebSocket sessions, sampled at each flush (a gauge) |
 | `logins` | `method` (`password`, `2fa`, `oidc`, `oauth`), `result` (`ok`, `fail`) | 1 per login attempt |
 | `refusals` | `reason` (`rate_limit`, `country`, `auth`) | 1 per refused request |
-| `sessions.active` | | logged-in sessions, sampled each minute (1 min tier only) |
+| `sessions.active` | | logged-in sessions, sampled each minute by the rollup job |
 
 `group` is the first path segment when it is a router prefix, `other` for paths no router owns,
 and `root` for `/`, so label sets stay bounded. A failed login is a 4xx from a login route; a
@@ -267,13 +267,35 @@ samples `sessions.active`.
 
 `read_series(session, series, start, end, tier=None, labels=None, group_by=None)` returns one
 point per bucket, summed across nodes, filtered by labels and split by the labels in `group_by`.
-Without a tier it picks one by the range: 10 s up to 2 hours, 1 min up to 3 days, 1 h beyond.
-The admin API (TA3) is built on it.
+Without a tier it picks one by the range: 10 s up to 2 hours, 1 min up to 3 days, 1 h beyond. A
+coarse tier is read up to its rollup watermark and the finer tiers after it, so the latest minutes
+show up before the rollup reaches them, and nothing is counted twice. `read_gauge` reads a per-node
+gauge: each node's average over a bucket, and the nodes added up.
 
 Each tier is its own retention data type: `traffic_10s` (2 days), `traffic_1m` (31 days) and
 `traffic_1h` (1095 days). The rollup job purges the three once an hour by those settings, since the
 app doesn't start the general retention job. `request_logs` now defaults to 30 days; it is purged
 only when an admin runs a purge, as before.
+
+### Traffic admin API
+
+All three need `StatsTrafficView` (held by the admin and site admin groups).
+
+- `GET /admin/traffic/live`: the minute that ended one 10 s bucket ago, summed across nodes:
+  requests and requests per second, by status class, average and peak latency, bytes in and out
+  per second, logins by result, refusals by reason, WebSocket sessions by result, live WebSocket
+  connections (total and per node) and logged-in sessions.
+- `GET /admin/traffic/series?name=&from=&to=&step=&labels=&group_by=`: one series. `from` and
+  `to` are ISO 8601 (default the last hour), `step` is `10s`, `1m`, `1h` or `auto`, `labels`
+  filters (`group=user,status_class=5xx`) and `group_by` keeps labels apart (comma separated). A
+  point's `value` is what the series measures, given as `kind`: events (`count`), bytes (`sum`),
+  the average (`mean`, `gauge`) or the nodes added up (`node_gauge`; `group_by=node` gives each
+  node). At most 5000 buckets per read.
+- `GET /admin/traffic/top?by=&hours=24&limit=10`: the `group`, `country`, `status_class`,
+  `refusal_reason` or `login_method` values with the most events, with their share of the total.
+
+The Python SDK has them as `client.traffic.live()`, `.series(...)` and `.top(...)`, with
+`.get_country_policy()` and `.set_country_policy(...)` for the country policy.
 
 ## Frontend Usage
 
