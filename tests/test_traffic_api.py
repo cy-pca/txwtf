@@ -60,6 +60,10 @@ class _AppCase(unittest.IsolatedAsyncioTestCase):
         # The first account registered is made an admin.
         self.admin = await self._account(admin=True)
         self.admin_headers = await self._headers(self.admin)
+        # Read only the rows the tests seed: the app's own requests (this
+        # login, the API calls) would otherwise be counted and, on a slow
+        # run, written into the windows the tests read.
+        self._app._request_log_writer.traffic = None
         self.now = datetime.now(timezone.utc)
 
     async def asyncTearDown(self):
