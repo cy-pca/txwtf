@@ -166,9 +166,15 @@ class TxwtfClient:
             timeout: HTTP timeout in seconds, an ``httpx.Timeout``, or None
                    for no timeout. Defaults to httpx's 5 seconds.
         """
+        from txwtf_client import __version__
+
         self.base_url: str = base_url.rstrip("/")
+        # Names the SDK to the server, whose traffic series count clients by
+        # family (txwtf.core.traffic.client_family).
         self.client: httpx.AsyncClient = httpx.AsyncClient(
-            base_url=self.base_url, timeout=timeout
+            base_url=self.base_url,
+            timeout=timeout,
+            headers={"User-Agent": f"txwtf-client/{__version__}"},
         )
         self.token: Optional[str] = token
         self.user: UserAPI = UserAPI(self)
@@ -2344,7 +2350,8 @@ class TrafficAPI:
         The label values with the most events over the last hours.
 
         Args:
-            by: group, country, status_class, refusal_reason or login_method
+            by: group, country, region, client, status_class, refusal_reason or
+                login_method
             hours: How far back to look (default 24)
             limit: How many entries (default 10, at most 100)
 

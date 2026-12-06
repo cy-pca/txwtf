@@ -1491,6 +1491,9 @@ class TrafficPointBase(SQLModel):
     sum: float = Field(default=0.0)
     min: Optional[float] = Field(default=None)
     max: Optional[float] = Field(default=None)
+    #: Counts per fixed bucket (txwtf.core.traffic.HISTOGRAMS), comma
+    #: separated, for the series that keep a histogram (latency_ms).
+    hist: Optional[str] = Field(default=None, sa_type=String(256), max_length=256)
 
 
 class TrafficPoint10s(TrafficPointBase, table=True):

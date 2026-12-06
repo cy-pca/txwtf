@@ -279,26 +279,29 @@ Addresses and locations are personal data. Before this ships:
    `requests.geo` (country), `ws.sessions`, `connections.live` (WebSocket), `logins`, `refusals`
    (`rate_limit`, `country`, `auth`) and `sessions.active`; see
    [STATISTICS.md](../STATISTICS.md#traffic-series). Still open:
-   - the latency histogram (points keep count, sum, min and max only, so no p95 yet);
-   - `requests.geo` by region, and keeping it out of the 10 s tier;
-   - `clients`, `ws.messages`, the federation series and the `tls` label;
+   - `ws.messages` (with the live push);
    - the series names are the section 2 proposal, not yet settled with sublevels;
    - tested on SQLite only; the PostgreSQL 18.4 lane is not run yet. Valkey isn't needed, since
      nodes merge through the table;
-   - a country refusal at a login route, raised through the login rule, counts as `auth`;
-   - no backfill of the series from existing request logs: an admin purge of `request_logs`
-     under the new 30-day default drops history the series don't hold.
+   *Finished (2026-12):* a latency histogram on every point, with p50, p95 and p99 at any tier;
+   `requests.geo{country, region}` with ISO 3166-2 regions (kept in the 10 s tier too, whose
+   two-day retention bounds it); `clients{family}` from the User-Agent, with the SDK naming
+   itself `txwtf-client/<version>`; the `tls` label on requests and WebSocket sessions;
+   `federation.activities` and `federation.peers.live`; a country refusal at login counted as
+   `country`, and the OIDC provider's sign-in and device pages as logins; and a backfill of
+   the minute and hour tiers from the request log, so its 30-day default loses nothing.
 3. **TA3, admin API** and SDK methods, with tests on SQLite and PostgreSQL.
    *Done in part (2026-12):* `GET /admin/traffic/live`, `/series` and `/top` under a new
    `StatsTrafficView` permission (there is no `analytics_admin` group; the admin and site admin
    groups hold it), typed responses, and `client.traffic` in the SDK (with the country policy).
    Reads stitch the tiers at the rollup watermarks. `connections.live` carries a `node` label,
    so live shows it per node and summed; rates are summed only, since the other series have no
-   node label. The live push is the `traffic.live` channel on `/ws/events`: the live figures
+   node label. `top` ranks by `region` and `client` too, and live gives latency percentiles and
+   the client mix. The live push is the `traffic.live` channel on `/ws/events`: the live figures
    every 10 s to sockets whose user holds `StatsTrafficView`, from a task per socket, with
    `ws.messages{direction, kind}` counted there too
-   ([STATISTICS.md](../STATISTICS.md#live-push)). Still open: `top?by=client` (no clients series
-   yet), and tests on PostgreSQL (SQLite only so far).
+   ([STATISTICS.md](../STATISTICS.md#live-push)). Still open: tests on PostgreSQL (SQLite only so
+   far).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
    *Done in part (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
    accounts holding `StatsTrafficView`. Live tiles from `/admin/traffic/live` polled every 10 s
@@ -326,8 +329,9 @@ Addresses and locations are personal data. Before this ships:
    (`TrafficPublicStatsGet`/`Set`): off, hidden sections, threshold, how many countries; the
    public page at `/app/public-stats`; SDK methods. See
    [STATISTICS.md](../STATISTICS.md#public-stats). "Users online" is accounts with a request in
-   the last 5 minutes. Still open: regions (needs `requests.geo` by region, open under TA2),
-   field names shared with sublevels' public live count (D14), and nicotina showing the figures.
+   the last 5 minutes. Regions are listed too (2026-12), each needing `min_clients` distinct
+   clients of its own. Still open: field names shared with sublevels' public live count (D14),
+   and nicotina showing the figures.
 
 TA1 is useful on its own. TA2 and the series names are the part to settle with sublevels' M2
 analytics work (its D14).
@@ -336,8 +340,9 @@ analytics work (its D14).
 
 The owner's answers of 2026-11-15:
 
-- **Series names: not settled yet.** The table in section 2 is a proposal. Where the shared list
-  lives (here, sublevels' roadmap, or a small shared spec both cite) is open too.
+- **Series names: txwtf's** (owner, 2026-12-05). Section 2 is the shared list. sublevels renames
+  its P11 series where they overlap, keeping protocol-only series of its own, and its specs cite
+  this section.
 - **Storage: a plain table.** A PostgreSQL time-series extension (TimescaleDB) is welcome if it
   doesn't make the deploy much more complex. With the databases from cvcpkg (section 9), it is a
   `timescaledb` recipe in cy-pca/cvcpkg, built against `postgresql-server` 18.4 with its

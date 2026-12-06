@@ -58,6 +58,13 @@ class PublicCountry(BaseModel):
     share: float
 
 
+class PublicRegion(BaseModel):
+    region: str = Field(description="ISO 3166-2, e.g. US-TX")
+    country: str = Field(description="ISO 3166-1 alpha-2")
+    requests: int
+    share: float = Field(description="Of all requests in the window")
+
+
 class PublicOther(BaseModel):
     requests: int
     share: float
@@ -71,6 +78,11 @@ class PublicCountryWindow(BaseModel):
     other: PublicOther = Field(
         description="Countries under the threshold or the limit, and unplaced "
         "addresses"
+    )
+    regions: List[PublicRegion] = Field(
+        default_factory=list,
+        description="Regions (states, provinces) with at least min_clients "
+        "distinct clients, most requests first",
     )
 
 

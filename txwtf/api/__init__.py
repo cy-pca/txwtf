@@ -614,33 +614,68 @@ class RequestLoggingMiddleware:
                 return value.decode("latin-1")
         return None
 
-    def _client(self, scope) -> Tuple[Optional[str], Optional[str]]:
-        from txwtf.core.geo import country_code
+    def _client(self, scope) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        from txwtf.core import geo
         from txwtf.core.ratelimit import client_identity
 
         peer = (scope.get("client") or (None,))[0]
         addr = client_identity(peer, self._header(scope, b"x-forwarded-for"))
         if addr == "unknown":
-            return None, None
+            return None, None, None
         try:
-            country = country_code(addr)
+            country = geo.country_code(addr)
         except Exception:
             country = None
-        return addr[:256], country
+        try:
+            region = geo.get_geo_service().region_code(addr)
+        except Exception:
+            region = None
+        return addr[:256], country, region
+
+    def _tls(self, scope) -> bool:
+        """Whether the client's connection was TLS.
+
+        Behind a proxy that terminates TLS, ``X-Forwarded-Proto`` counts only
+        from a trusted proxy (the rate limiter's rule, as for the address).
+        """
+        if scope.get("scheme") in ("https", "wss"):
+            return True
+        forwarded = self._header(scope, b"x-forwarded-proto")
+        if not forwarded:
+            return False
+        from txwtf.core.ratelimit import _is_trusted, _trusted_networks
+
+        peer = (scope.get("client") or (None,))[0]
+        if not peer or not _is_trusted(peer, _trusted_networks()):
+            return False
+        return forwarded.split(",")[0].strip().lower() in ("https", "wss")
 
     def _record(self, scope, **fields) -> None:
         if self.writer is None:
             return
+        from txwtf.core import country_policy as cp
+
         path = scope.get("path", "") or ""
-        addr, country = self._client(scope)
+        addr, country, region = self._client(scope)
         user_agent = self._header(scope, b"user-agent")
         referrer = self._header(scope, b"referer")
         # The matched route's path template, for the traffic series' group
         # label (scope["route"] is set by the router; absent when nothing
         # matched or the request was refused before routing).
         route = getattr(scope.get("route"), "path", None)
+        # A login the country policy refused is raised inside the login and
+        # answered with a 403 here, not by the policy's middleware.
+        if (
+            "_refusal" not in fields
+            and scope.get(cp.SCOPE_REFUSED)
+            and not scope.get(cp.SCOPE_EXEMPT)
+            and fields.get("status_code") == 403
+        ):
+            fields["_refusal"] = "country"
         self.writer.record(
             _route=route if isinstance(route, str) else None,
+            _region=region,
+            _tls=self._tls(scope),
             endpoint=path[:256] or None,
             user_id=scope.get("user_id"),
             user_agent=user_agent[:512] if user_agent else None,

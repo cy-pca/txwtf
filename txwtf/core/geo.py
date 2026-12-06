@@ -18,7 +18,7 @@ import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 from pathlib import Path
 
 try:
@@ -39,6 +39,8 @@ class GeoLocation:
     country_code: Optional[str] = None
     country_name: Optional[str] = None
     region: Optional[str] = None
+    #: ISO 3166-2 code of the most specific subdivision (``US-TX``).
+    region_code: Optional[str] = None
     city: Optional[str] = None
     timezone: Optional[str] = (
         None  # IANA timezone identifier (e.g., "America/New_York")
@@ -90,7 +92,9 @@ class GeoIPService:
         self._loaded_path: Optional[str] = None
         self._loaded_mtime: Optional[float] = None
         self._last_check = 0.0
-        self._country_cache: "OrderedDict[str, Optional[str]]" = OrderedDict()
+        self._country_cache: "OrderedDict[str, Tuple[Optional[str], Optional[str]]]" = (
+            OrderedDict()
+        )
         self._load_database()
 
     @classmethod
@@ -220,6 +224,14 @@ class GeoIPService:
                     if response.subdivisions
                     else None
                 ),
+                region_code=(
+                    f"{response.country.iso_code}-"
+                    f"{response.subdivisions.most_specific.iso_code}"
+                    if response.subdivisions
+                    and response.country.iso_code
+                    and response.subdivisions.most_specific.iso_code
+                    else None
+                ),
                 city=response.city.name,
                 timezone=response.location.time_zone if response.location else None,
                 latitude=response.location.latitude if response.location else None,
@@ -232,27 +244,37 @@ class GeoIPService:
             logger.debug(f"GeoIP lookup failed for {ip_address}: {e}")
             return GeoLocation()
 
-    def country_code(self, ip_address: str) -> Optional[str]:
-        """The ISO country code for an address, or None; cached.
+    def place(self, ip_address: str) -> Tuple[Optional[str], Optional[str]]:
+        """The ISO country and ISO 3166-2 region codes for an address; cached.
 
         For logging every request: one database lookup per distinct address
         (per loaded database), not per request. Private and unknown addresses
-        are None.
+        are ``(None, None)``; an address placed in a country but no
+        subdivision has region None.
         """
         if not ip_address:
-            return None
+            return None, None
         self._maybe_reload()
         if not self._reader:
-            return None
+            return None, None
         cache = self._country_cache
         if ip_address in cache:
             cache.move_to_end(ip_address)
             return cache[ip_address]
-        code = self.lookup(ip_address).country_code
-        cache[ip_address] = code
+        found = self.lookup(ip_address)
+        codes = (found.country_code, found.region_code)
+        cache[ip_address] = codes
         if len(cache) > self.COUNTRY_CACHE_SIZE:
             cache.popitem(last=False)
-        return code
+        return codes
+
+    def country_code(self, ip_address: str) -> Optional[str]:
+        """The ISO country code for an address, or None; cached (see place)."""
+        return self.place(ip_address)[0]
+
+    def region_code(self, ip_address: str) -> Optional[str]:
+        """The ISO 3166-2 region code (``US-TX``), or None; cached (see place)."""
+        return self.place(ip_address)[1]
 
     def _is_private_ip(self, ip_address: str) -> bool:
         """Check if an IP address is private/reserved."""
@@ -341,3 +363,8 @@ def lookup_ip(ip_address: str) -> GeoLocation:
 def country_code(ip_address: str) -> Optional[str]:
     """The ISO country code for an address, or None (cached per address)."""
     return get_geo_service().country_code(ip_address)
+
+
+def place(ip_address: str) -> Tuple[Optional[str], Optional[str]]:
+    """The ISO country and region codes for an address (cached per address)."""
+    return get_geo_service().place(ip_address)

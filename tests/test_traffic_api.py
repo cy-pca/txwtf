@@ -386,9 +386,9 @@ class TestTop(_AppCase):
         )
 
     async def test_unknown_dimension(self):
-        resp = await self._get("/admin/traffic/top", by="client")
+        resp = await self._get("/admin/traffic/top", by="browser")
         self.assertEqual(resp.status_code, 400)
-        self.assertIn("clients series", resp.json()["detail"])
+        self.assertIn("client", resp.json()["detail"])
 
 
 @unittest.skipIf(TxwtfClient is None, "txwtf_client isn't installed")
