@@ -560,7 +560,7 @@ class FrontendNoCacheMiddleware:
     """
 
     _PREFIXES = ("/static/js/", "/static/css/", "/app/")
-    _EXACT = ("/app", "/")
+    _EXACT = ("/app", "/", "/static/config.json")
 
     def __init__(self, app):
         self.app = app
@@ -7231,6 +7231,7 @@ def create_app(
     scrip_cents_per_scrip: int = None,
     scrip_grace_days: int = None,
     disable_background_jobs: bool = None,
+    web_dir: str = None,
 ) -> FastAPI:
 
     start_time = datetime.now(timezone.utc)
@@ -8490,148 +8491,165 @@ def create_app(
         get_registry_router(engine, jwt_secret, jwt_algorithm, _registry_redis_url),
     )
 
-    # **** Static files for web frontend ****
-    static_dir = Path(__file__).parent.parent / "static"
-    if static_dir.exists():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    # **** Web frontend and the backend pages' assets ****
+    # /static layers txwtf/assets (the backend pages' own files, whose URLs
+    # must not break) over the SPA's web directory, TXWTF_WEB_DIR. /app serves
+    # the SPA's index.html, or a 404 note when no SPA is installed. See
+    # txwtf/api/web.py and docs/FRONTEND.md.
+    from txwtf.api.web import (
+        ASSETS_DIR,
+        NO_SPA_NOTE,
+        LayeredStaticFiles,
+        resolve_web_dir,
+    )
 
-        _index_path = static_dir / "index.html"
+    web_root = resolve_web_dir(web_dir)
+    app.state.web_dir = web_root
+    _index_path = web_root / "index.html"
+    _config_path = web_root / "config.json"
 
-        async def _rendered_index():
-            """Serve index.html with the site's real title + logos baked in.
+    @app.get("/static/config.json", tags=["frontend"], include_in_schema=False)
+    async def serve_spa_config():
+        """The SPA's runtime config, or ``{}`` (same origin) when it has none."""
+        if _config_path.is_file():
+            return FileResponse(_config_path, media_type="application/json")
+        return JSONResponse({})
 
-            index.html ships hardcoded ``TX.WTF`` text and default logos; the
-            frontend later overwrites them from ``/social/site-info``, which
-            produces a visible flash of the default branding on first paint.
-            Inject the configured values server-side so the very first byte of
-            HTML already carries the right branding (no flash). Falls back to
-            the raw file on any error.
-            """
-            import html as _html
-            import re as _re
+    app.mount("/static", LayeredStaticFiles([ASSETS_DIR, web_root]), name="static")
 
-            from fastapi.responses import HTMLResponse
+    async def _rendered_index():
+        """Serve index.html with the site's real title + logos baked in.
 
-            text = _index_path.read_text(encoding="utf-8")
-            try:
-                async with get_session(engine, user_id=0) as session:
-                    title = await txwtf.core.get_site_title(session)
-                    logo = await txwtf.core.get_site_logo(session)
-                    logo_small = await txwtf.core.get_site_logo_small(session)
-                    logo_file_id = await txwtf.core.get_site_logo_file_id(session)
-                    logo_small_file_id = await txwtf.core.get_site_logo_small_file_id(
-                        session
-                    )
-                    login_logo, navbar_logo = logo, logo_small
-                    if logo_file_id is not None or logo_small_file_id is not None:
-                        from txwtf.core.model import UserFile
-                        from txwtf.core.storage import get_storage_backend
+        index.html ships hardcoded ``TX.WTF`` text and default logos; the
+        frontend later overwrites them from ``/social/site-info``, which
+        produces a visible flash of the default branding on first paint.
+        Inject the configured values server-side so the very first byte of
+        HTML already carries the right branding (no flash). Falls back to
+        the raw file on any error.
+        """
+        import html as _html
+        import re as _re
 
-                        storage = get_storage_backend()
+        from fastapi.responses import HTMLResponse
 
-                        async def _file_url(fid):
-                            if fid is None:
-                                return None
-                            stmt = select(UserFile).where(
-                                UserFile.id == fid,
-                                UserFile.deleted == False,
-                            )
-                            uf = (await session.exec(stmt)).first()
-                            return await storage.get_url(uf.storage_key) if uf else None
-
-                        login_logo = (await _file_url(logo_file_id)) or logo
-                        navbar_logo = (
-                            await _file_url(logo_small_file_id)
-                        ) or logo_small
-            except Exception:
-                return HTMLResponse(text)
-
-            safe_title = _html.escape(str(title or "").strip() or "tx.wtf")
-
-            def _sub(pattern, repl):
-                nonlocal text
-                text = _re.sub(pattern, repl, text, count=1, flags=_re.S)
-
-            _sub(r"<title>.*?</title>", lambda m: f"<title>{safe_title}</title>")
-            _sub(
-                r'(<span id="navbar-site-title"[^>]*>).*?(</span>)',
-                lambda m: m.group(1) + safe_title + m.group(2),
-            )
-            _sub(
-                r'(<h1 id="login-site-title"[^>]*>).*?(</h1>)',
-                lambda m: m.group(1) + safe_title + m.group(2),
-            )
-            if navbar_logo:
-                nl = _html.escape(str(navbar_logo), quote=True)
-                _sub(
-                    r'(<img id="navbar-logo"[^>]*\bsrc=")[^"]*(")',
-                    lambda m: m.group(1) + nl + m.group(2),
+        if not _index_path.is_file():
+            return HTMLResponse(NO_SPA_NOTE, status_code=404)
+        text = _index_path.read_text(encoding="utf-8")
+        try:
+            async with get_session(engine, user_id=0) as session:
+                title = await txwtf.core.get_site_title(session)
+                logo = await txwtf.core.get_site_logo(session)
+                logo_small = await txwtf.core.get_site_logo_small(session)
+                logo_file_id = await txwtf.core.get_site_logo_file_id(session)
+                logo_small_file_id = await txwtf.core.get_site_logo_small_file_id(
+                    session
                 )
-            if login_logo:
-                ll = _html.escape(str(login_logo), quote=True)
-                _sub(
-                    r'(<img id="login-logo"[^>]*\bsrc=")[^"]*(")',
-                    lambda m: m.group(1) + ll + m.group(2),
-                )
+                login_logo, navbar_logo = logo, logo_small
+                if logo_file_id is not None or logo_small_file_id is not None:
+                    from txwtf.core.model import UserFile
+                    from txwtf.core.storage import get_storage_backend
+
+                    storage = get_storage_backend()
+
+                    async def _file_url(fid):
+                        if fid is None:
+                            return None
+                        stmt = select(UserFile).where(
+                            UserFile.id == fid,
+                            UserFile.deleted == False,
+                        )
+                        uf = (await session.exec(stmt)).first()
+                        return await storage.get_url(uf.storage_key) if uf else None
+
+                    login_logo = (await _file_url(logo_file_id)) or logo
+                    navbar_logo = (await _file_url(logo_small_file_id)) or logo_small
+        except Exception:
             return HTMLResponse(text)
 
-        @app.get("/app", tags=["frontend"])
-        async def serve_frontend():
-            """Serve the web frontend application."""
-            return await _rendered_index()
+        safe_title = _html.escape(str(title or "").strip() or "tx.wtf")
 
-        # User-Agent substrings used by link-unfurling crawlers (Slack,
-        # Facebook, Twitter, LinkedIn, Discord, Telegram, WhatsApp, etc.).
-        # These bots fetch a URL to extract OpenGraph metadata; the SPA
-        # shell has none, so for post deep-links we redirect them to the
-        # server-rendered /social/p/{id} permalink which carries og:* tags.
-        _SOCIAL_CRAWLER_UAS = (
-            "slackbot",
-            "facebookexternalhit",
-            "facebot",
-            "twitterbot",
-            "linkedinbot",
-            "discordbot",
-            "telegrambot",
-            "whatsapp",
-            "skypeuripreview",
-            "pinterest",
-            "redditbot",
-            "embedly",
-            "iframely",
-            "vkshare",
-            "tumblr",
-            "bitlybot",
-            "mastodon",
+        def _sub(pattern, repl):
+            nonlocal text
+            text = _re.sub(pattern, repl, text, count=1, flags=_re.S)
+
+        _sub(r"<title>.*?</title>", lambda m: f"<title>{safe_title}</title>")
+        _sub(
+            r'(<span id="navbar-site-title"[^>]*>).*?(</span>)',
+            lambda m: m.group(1) + safe_title + m.group(2),
         )
+        _sub(
+            r'(<h1 id="login-site-title"[^>]*>).*?(</h1>)',
+            lambda m: m.group(1) + safe_title + m.group(2),
+        )
+        if navbar_logo:
+            nl = _html.escape(str(navbar_logo), quote=True)
+            _sub(
+                r'(<img id="navbar-logo"[^>]*\bsrc=")[^"]*(")',
+                lambda m: m.group(1) + nl + m.group(2),
+            )
+        if login_logo:
+            ll = _html.escape(str(login_logo), quote=True)
+            _sub(
+                r'(<img id="login-logo"[^>]*\bsrc=")[^"]*(")',
+                lambda m: m.group(1) + ll + m.group(2),
+            )
+        return HTMLResponse(text)
 
-        @app.get("/app/{path:path}", tags=["frontend"])
-        async def serve_frontend_spa(path: str, request: Request):
-            """Serve the SPA for all /app/* sub-paths.
+    @app.get("/app", tags=["frontend"])
+    async def serve_frontend():
+        """Serve the web frontend application."""
+        return await _rendered_index()
 
-            This catch-all route enables client-side routing — the browser
-            can navigate to /app/post/42, /app/market/BTC-USD, etc. and
-            the SPA's JavaScript router will parse the URL and show the
-            correct screen.  Without this, refreshing or directly visiting
-            a deep-link URL would return a 404.
+    # User-Agent substrings used by link-unfurling crawlers (Slack,
+    # Facebook, Twitter, LinkedIn, Discord, Telegram, WhatsApp, etc.).
+    # These bots fetch a URL to extract OpenGraph metadata; the SPA
+    # shell has none, so for post deep-links we redirect them to the
+    # server-rendered /social/p/{id} permalink which carries og:* tags.
+    _SOCIAL_CRAWLER_UAS = (
+        "slackbot",
+        "facebookexternalhit",
+        "facebot",
+        "twitterbot",
+        "linkedinbot",
+        "discordbot",
+        "telegrambot",
+        "whatsapp",
+        "skypeuripreview",
+        "pinterest",
+        "redditbot",
+        "embedly",
+        "iframely",
+        "vkshare",
+        "tumblr",
+        "bitlybot",
+        "mastodon",
+    )
 
-            For post deep-links (``/app/post/{id}``) requested by a known
-            link-unfurling crawler, redirect to ``/social/p/{id}`` which
-            renders OpenGraph/Twitter Card meta tags so Slack, Facebook,
-            etc. produce a rich preview instead of a blank unfurl.
-            """
-            import re
+    @app.get("/app/{path:path}", tags=["frontend"])
+    async def serve_frontend_spa(path: str, request: Request):
+        """Serve the SPA for all /app/* sub-paths.
 
-            from fastapi.responses import RedirectResponse
+        This catch-all route enables client-side routing — the browser
+        can navigate to /app/post/42, /app/market/BTC-USD, etc. and
+        the SPA's JavaScript router will parse the URL and show the
+        correct screen.  Without this, refreshing or directly visiting
+        a deep-link URL would return a 404.
 
-            ua = (request.headers.get("user-agent") or "").lower()
-            if ua and any(bot in ua for bot in _SOCIAL_CRAWLER_UAS):
-                m = re.match(r"^post/(\d+)/?$", path)
-                if m:
-                    return RedirectResponse(
-                        url=f"/social/p/{m.group(1)}", status_code=302
-                    )
-            return await _rendered_index()
+        For post deep-links (``/app/post/{id}``) requested by a known
+        link-unfurling crawler, redirect to ``/social/p/{id}`` which
+        renders OpenGraph/Twitter Card meta tags so Slack, Facebook,
+        etc. produce a rich preview instead of a blank unfurl.
+        """
+        import re
+
+        from fastapi.responses import RedirectResponse
+
+        ua = (request.headers.get("user-agent") or "").lower()
+        if ua and any(bot in ua for bot in _SOCIAL_CRAWLER_UAS):
+            m = re.match(r"^post/(\d+)/?$", path)
+            if m:
+                return RedirectResponse(url=f"/social/p/{m.group(1)}", status_code=302)
+        return await _rendered_index()
 
     # **** Favicon endpoint based on site logo ****
     @app.get("/favicon.ico", tags=["frontend"])
@@ -8684,7 +8702,7 @@ def create_app(
             )
 
         # Fall back to default favicon from static files
-        default_favicon = static_dir / "img" / "cropped-atxcf_logo_small-32x32.jpg"
+        default_favicon = ASSETS_DIR / "img" / "cropped-atxcf_logo_small-32x32.jpg"
         if default_favicon.exists():
             return FileResponse(
                 default_favicon,
@@ -8743,7 +8761,7 @@ def create_app(
             )
 
         # Fall back to default logo from static files
-        default_icon = static_dir / "img" / "atxcf_logo_small.jpg"
+        default_icon = ASSETS_DIR / "img" / "atxcf_logo_small.jpg"
         if default_icon.exists():
             return FileResponse(
                 default_icon,

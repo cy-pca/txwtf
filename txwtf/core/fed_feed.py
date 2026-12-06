@@ -722,12 +722,8 @@ def descriptor_url(peer: FederatedPeer) -> str:
     ``/federation`` is dropped from the base URL. Without a base URL the
     peer's domain is used.
     """
-    base = _base(peer)
-    if not base:
-        return f"https://{peer.domain}/.well-known/txwtf"
-    if base.endswith("/federation"):
-        base = base[: -len("/federation")]
-    return base + "/.well-known/txwtf"
+    origin = fed.peer_origin(peer.federation_base_url) or f"https://{peer.domain}"
+    return origin + "/.well-known/txwtf"
 
 
 async def discover_peer(session: AsyncSession, domain: str) -> Dict[str, Optional[str]]:

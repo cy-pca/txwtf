@@ -771,6 +771,20 @@ def body_sha256_hex(raw_body: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
+def peer_origin(federation_base_url: Optional[str]) -> str:
+    """Return a peer's origin (``https://<peer>``) from its federation base URL.
+
+    ``federation_base_url`` points at the peer's federation API
+    (``https://<peer>/federation``); callers append API paths like ``/inbox``
+    to it directly. Rooted paths such as ``/.well-known/txwtf`` live at the
+    origin, so strip a trailing ``/federation`` before appending them.
+    """
+    base = (federation_base_url or "").rstrip("/")
+    if base.endswith("/federation"):
+        base = base[: -len("/federation")]
+    return base
+
+
 async def build_descriptor(session: AsyncSession) -> Dict[str, Any]:
     """Build the ``.well-known/txwtf`` federation descriptor."""
     domain = await get_local_domain(session)

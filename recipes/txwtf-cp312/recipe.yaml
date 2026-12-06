@@ -134,10 +134,12 @@ package:
     - { glob: "bin/txwtf", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf/", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf-*.dist-info/", platforms: [any] }
-    # Served by the app: the SPA shell, and the logo it copies as the default
-    # avatar (core.create_default_global_avatar).
+    # Served by the app: the SPA shell (until txwtf-spa ships it, see
+    # docs/roadmap/SPA_SPLIT.md), and the backend pages' assets, which include
+    # the logo it copies as the default avatar (core.create_default_global_avatar).
     - { glob: "lib/python3.12/site-packages/txwtf/static/index.html", platforms: [any] }
-    - { glob: "lib/python3.12/site-packages/txwtf/static/img/atxcf_logo_small.jpg", platforms: [any] }
+    - { glob: "lib/python3.12/site-packages/txwtf/assets/js/embed.js", platforms: [any] }
+    - { glob: "lib/python3.12/site-packages/txwtf/assets/img/atxcf_logo_small.jpg", platforms: [any] }
     # Registry Lua scripts, loaded by name at runtime.
     - { glob: "lib/python3.12/site-packages/txwtf/core/registry/lua/", platforms: [any] }
     # Migrations: python -m alembic -c <prefix>/share/txwtf/alembic.ini upgrade head
@@ -170,7 +172,7 @@ notes:
     description: >-
       Uploads live wherever TXWTF_STORAGE_PATH (or the S3/SFTP backend)
       points. System initialization copies the default avatar from the
-      package's static/img into uploads/global under the working directory
+      package's assets/img into uploads/global under the working directory
       (core.create_default_global_avatar). Configuration comes from the
       environment (TXWTF_* variables, see docs/), and the GeoLite2 database
       for the geo feature must be supplied by the operator (MaxMind's EULA
