@@ -604,3 +604,129 @@ class TestAdminPeerSetup(_FeedMeshTest):
         async with get_session(self.domains[A].engine) as s:
             with self.assertRaises(fed.FederationError):
                 await fed_feed.discover_peer(s, B)
+
+
+class TestPullEndpointsServeOnlyPublicObjects(_FeedMeshTest):
+    """A peer reads B's ``/federation/anti-entropy``, ``/object`` and
+    ``/thread``: only public posts, replies and reactions come back. B's
+    stored copies of DMs and targeted objects stay with their addressees."""
+
+    async def _get_as(self, name, other, path, params=None):
+        """GET ``other``'s federation ``path`` signed as ``name``."""
+        async with get_session(self.domains[name].engine) as s:
+            headers = await fed_feed._signed_headers(s, "GET", path)
+        return await self.domains[other].client.get(
+            path, headers=headers, params=params
+        )
+
+    async def _listed(self, name, other, **params):
+        resp = await self._get_as(name, other, "/federation/anti-entropy", params)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return set(resp.json()["object_ids"])
+
+    async def _store_on(self, name, envelope):
+        async with get_session(self.domains[name].engine) as s:
+            await prop.store_object(s, envelope, is_local=False)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        pushed = {}
+        # Public objects A sent B.
+        pushed["post"] = await self._sign_envelope_as(A, obj_type="post")
+        pushed["public_post"] = await self._sign_envelope_as(
+            A, obj_type="post", audience=["public"]
+        )
+        pushed["reply"] = await self._sign_envelope_as(
+            A, obj_type="reply", ref=pushed["post"]["object_id"]
+        )
+        pushed["reaction"] = await self._sign_envelope_as(
+            A,
+            obj_type="reaction",
+            ref=pushed["post"]["object_id"],
+            payload={"emoji": "fire"},
+        )
+        # Objects addressed to someone: a targeted reply in the public
+        # thread, a targeted post, and a plaintext dm with no audience.
+        pushed["targeted_reply"] = await self._sign_envelope_as(
+            A,
+            obj_type="reply",
+            ref=pushed["post"]["object_id"],
+            audience=["@carol@" + B],
+        )
+        pushed["targeted_post"] = await self._sign_envelope_as(
+            A, obj_type="post", audience=["@carol@" + B]
+        )
+        pushed["dm"] = await self._sign_envelope_as(
+            A, obj_type="dm", payload={"to": "carol@" + B, "content": "psst"}
+        )
+        for key, env in pushed.items():
+            resp = await self._push(A, B, env)
+            self.assertEqual(resp.status_code, 200, f"{key}: {resp.text}")
+        # An E2EE DM from A to a user on a third domain that B relayed: B
+        # keeps the opaque envelope in its object store as the seen-set entry
+        # (txwtf/core/e2ee_federation.py, transit relay).
+        pushed["e2ee_dm"] = await self._sign_envelope_as(
+            A,
+            obj_type="encrypted-dm",
+            activity="Create",
+            payload={"recipient": "dave@gamma.example", "ciphertext": "AAAA"},
+            audience=["dave@gamma.example"],
+        )
+        await self._store_on(B, pushed["e2ee_dm"])
+        self.ids = {k: v["object_id"] for k, v in pushed.items()}
+
+    async def test_public_posts_replies_and_reactions_are_listed(self):
+        listed = await self._listed(A, B)
+        for key in ("post", "public_post", "reply", "reaction"):
+            self.assertIn(self.ids[key], listed, key)
+        listed = await self._listed(A, B, types="post,reply")
+        self.assertEqual(
+            listed,
+            {self.ids["post"], self.ids["public_post"], self.ids["reply"]},
+        )
+
+    async def test_dms_and_targeted_objects_are_not_listed(self):
+        listed = await self._listed(A, B)
+        for key in ("targeted_reply", "targeted_post", "dm", "e2ee_dm"):
+            self.assertNotIn(self.ids[key], listed, key)
+        # Asking for the types by name does not widen the listing.
+        self.assertEqual(await self._listed(A, B, types="encrypted-dm,dm"), set())
+
+    async def test_public_objects_are_fetchable(self):
+        for key in ("post", "public_post", "reply", "reaction"):
+            path = f"/federation/object/{self.ids[key]}"
+            resp = await self._get_as(A, B, path)
+            self.assertEqual(resp.status_code, 200, f"{key}: {resp.text}")
+            self.assertEqual(resp.json()["object_id"], self.ids[key])
+
+    async def test_dms_and_targeted_objects_are_not_fetchable(self):
+        for key in ("targeted_reply", "targeted_post", "dm", "e2ee_dm"):
+            for kind in ("object", "thread"):
+                path = f"/federation/{kind}/{self.ids[key]}"
+                resp = await self._get_as(A, B, path)
+                self.assertEqual(resp.status_code, 404, f"{kind} {key}")
+                self.assertNotIn(self.ids[key], resp.text)
+
+    async def test_thread_leaves_out_targeted_replies(self):
+        path = f"/federation/thread/{self.ids['post']}"
+        resp = await self._get_as(A, B, path)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["root"]["object_id"], self.ids["post"])
+        self.assertEqual(
+            {r["object_id"] for r in data["replies"]},
+            {self.ids["reply"], self.ids["reaction"]},
+        )
+
+    async def test_deleted_objects_stay_404_and_unlisted(self):
+        async with get_session(self.domains[B].engine) as s:
+            obj = await prop.get_object(s, self.ids["public_post"])
+            obj.is_deleted = True
+            obj.payload = None
+            s.add(obj)
+            await s.commit()
+        for kind in ("object", "thread"):
+            path = f"/federation/{kind}/{self.ids['public_post']}"
+            resp = await self._get_as(A, B, path)
+            self.assertEqual(resp.status_code, 404, kind)
+        self.assertNotIn(self.ids["public_post"], await self._listed(A, B))

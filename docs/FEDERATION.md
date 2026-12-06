@@ -557,6 +557,17 @@ the roadmap.
   ledger.
 - **Idempotency.** Cross-domain transfers are keyed by Object-ID so replays and
   retries never double-spend.
+- **Pull endpoints serve public objects only.** `GET /federation/anti-entropy`,
+  `/federation/object/{id}` and `/federation/thread/{id}` answer only for
+  objects whose type is `post`, `reply` or `reaction` (with their
+  `Update`/`Delete` activities) and whose audience is unset or `["public"]`
+  (`propagation.PULL_OBJECT_TYPES`). Everything else in the object store stays
+  with the peers it was addressed to: the opaque E2EE DM envelopes a domain
+  keeps when it relays or receives them, objects with a targeted audience, and
+  any other type a peer delivered. Such objects are left out of the listing and
+  of thread replies, and a fetch gets the same 404 as an unknown or deleted
+  object, so a peer cannot learn that they exist. A new public type has to be
+  added to that list before peers can pull it.
 - **Private key material** is never exposed by any endpoint.
 
 ## Testing & verification
