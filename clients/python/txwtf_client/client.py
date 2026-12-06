@@ -2888,6 +2888,37 @@ class SocialAPI:
             "GET", "/social/timeline/public", params=params
         )
 
+    async def get_federated_timeline(
+        self,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+        include_replies: bool = False,
+        origin: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Get the federated timeline: public posts received from peer servers.
+
+        Args:
+            limit: Maximum number of posts (default 50, at most 100)
+            cursor: ``next_cursor`` from the previous page
+            include_replies: Also list replies
+            origin: Only posts from this peer domain
+
+        Returns:
+            Dict with posts (each with origin_domain, actor, content,
+            content_html, url, ...), has_more, next_cursor
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        if include_replies:
+            params["include_replies"] = "true"
+        if origin:
+            params["origin"] = origin
+        return await self.client.request(
+            "GET", "/social/timeline/federated", params=params
+        )
+
     async def get_friends_timeline(
         self,
         limit: int = 50,
@@ -6659,6 +6690,14 @@ class AdminFederationAPI:
     async def probe_peer(self, domain: str) -> Dict[str, Any]:
         """Probe a peer's federation endpoint and record the outcome."""
         return await self.client.request("POST", f"{self._P}/peers/{domain}/probe")
+
+    async def subscribe_peer(self, domain: str) -> Dict[str, Any]:
+        """Send (or refresh) this server's feed subscription to a peer now."""
+        return await self.client.request("POST", f"{self._P}/peers/{domain}/subscribe")
+
+    async def sync_peer(self, domain: str) -> Dict[str, Any]:
+        """Subscribe to a peer and pull the public posts we are missing now."""
+        return await self.client.request("POST", f"{self._P}/peers/{domain}/sync")
 
     async def report_peer_abuse(self, domain: str, count: int = 1) -> Dict[str, Any]:
         """Record ``count`` abuse reports against a peer (lowers trust)."""

@@ -373,7 +373,13 @@ test.describe('Traffic admin tab', () => {
     const before = await lastPoints();
 
     const end = await page.evaluate(() => {
-      const end = new Date(Math.floor(Date.now() / 10000) * 10000 - 10000).toISOString();
+      // A minute after every point the history drew. Not from the clock: the
+      // zero-filled history runs up to the current minute, and a push for a
+      // minute the chart already has is (rightly) skipped.
+      const last = Math.max(
+        ...Object.values(trafficState.charts).flatMap((c) => c.series.flatMap((s) => s.data.map((d) => d[0])))
+      );
+      const end = new Date(last + 60000).toISOString();
       window.__lastPush = {
         ...window.__live,
         end,

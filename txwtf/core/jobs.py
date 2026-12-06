@@ -1252,6 +1252,90 @@ def get_federation_outbox_job_manager() -> Optional[FederationOutboxJobManager]:
     return _federation_outbox_job_manager
 
 
+# ==================== Federation Feed Sync Job ====================
+
+
+class FederationSyncJobManager(BaseJobManager):
+    """Keeps feed subscriptions with peers and pulls what pushes missed.
+
+    Each tick, for every active peer above the trust floor: (re)sends our
+    subscription when the peer has not accepted one yet or it is a day old,
+    then pulls the public posts, edits and deletes we lack from the peer's
+    anti-entropy listing (:mod:`txwtf.core.fed_feed`). Runs only on the
+    leader.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 300,
+        initial_delay_seconds: int = 30,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="federation_sync",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core import federation as fed
+        from txwtf.core import fed_feed
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            if not await fed.is_federation_enabled(session):
+                return {"ran": False, "reason": "federation_disabled"}
+            summary = await fed_feed.sync_all_peers(session)
+
+        if summary.get("subscribed") or summary.get("accepted"):
+            logger.info(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"peers={summary.get('peers')} "
+                f"subscribed={summary.get('subscribed')} "
+                f"accepted={summary.get('accepted')}"
+            )
+        summary.pop("results", None)
+        return {"ran": True, **summary}
+
+
+_federation_sync_job_manager: Optional[FederationSyncJobManager] = None
+
+
+async def start_federation_sync_job(
+    engine: AsyncEngine,
+    interval_seconds: int = 300,
+    initial_delay_seconds: int = 30,
+) -> FederationSyncJobManager:
+    """Start the global federation feed sync job."""
+    global _federation_sync_job_manager
+    if _federation_sync_job_manager is not None:
+        await _federation_sync_job_manager.stop()
+    _federation_sync_job_manager = FederationSyncJobManager(
+        engine,
+        interval_seconds=interval_seconds,
+        initial_delay_seconds=initial_delay_seconds,
+    )
+    await _federation_sync_job_manager.start()
+    return _federation_sync_job_manager
+
+
+async def stop_federation_sync_job() -> None:
+    """Stop the global federation feed sync job."""
+    global _federation_sync_job_manager
+    if _federation_sync_job_manager is not None:
+        await _federation_sync_job_manager.stop()
+        _federation_sync_job_manager = None
+
+
+def get_federation_sync_job_manager() -> Optional[FederationSyncJobManager]:
+    return _federation_sync_job_manager
+
+
 # ==================== Federation Reserve Reconciliation Job ====================
 
 

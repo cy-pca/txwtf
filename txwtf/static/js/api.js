@@ -6,7 +6,59 @@
 class TxwtfAPI {
     constructor(baseUrl = '') {
         this.baseUrl = baseUrl;
+        // From config.json (loadRuntimeConfig); empty means this page's origin.
+        this.wsBase = '';
+        this.publicBase = '';
+        this.configReady = null;
         this.token = null;
+    }
+
+    /**
+     * Load the SPA's runtime config, config.json beside index.html
+     * (docs/FRONTEND.md#runtime-config). Its keys are optional: `api_base`
+     * names the backend, `ws_base` its WebSocket origin, and `public_base`
+     * the origin for share, embed, /l/ and /social/p/ links. An absent or
+     * empty file keeps this page's origin, as when the backend serves the
+     * SPA. Requests wait for it once it has started.
+     */
+    loadRuntimeConfig(url = '/static/config.json') {
+        if (!this.configReady) {
+            this.configReady = fetch(url, { cache: 'no-cache' })
+                .then(response => (response.ok ? response.json() : {}))
+                .catch(() => ({}))
+                .then(config => {
+                    this.applyRuntimeConfig(config);
+                    return config;
+                });
+        }
+        return this.configReady;
+    }
+
+    applyRuntimeConfig(config) {
+        if (!config || typeof config !== 'object') return;
+        const base = value =>
+            typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
+        if (base(config.api_base)) this.baseUrl = base(config.api_base);
+        this.wsBase = base(config.ws_base);
+        this.publicBase = base(config.public_base);
+    }
+
+    /**
+     * URL of a backend path, e.g. api.url('/stats/public'), for the few calls
+     * that don't go through request().
+     */
+    url(path) {
+        return `${this.baseUrl}${path}`;
+    }
+
+    /**
+     * Public URL of a path, for links people share or embed: public_base,
+     * else this page's origin.
+     */
+    publicUrl(path) {
+        const origin = this.publicBase
+            || (typeof window !== 'undefined' ? window.location.origin : '');
+        return `${origin}${path}`;
     }
 
     /**
@@ -56,6 +108,7 @@ class TxwtfAPI {
      * Make an API request
      */
     async request(method, endpoint, data = null, authenticated = true) {
+        if (this.configReady) await this.configReady;
         let endpointWithQuery = endpoint;
 
         // GET (and other bodyless methods) carry `data` as a URL query string
@@ -2216,6 +2269,7 @@ class TxwtfAPI {
         if (opts.algorithm) form.append('encryption_algorithm', opts.algorithm);
         if (opts.nonce) form.append('encryption_nonce', opts.nonce);
 
+        if (this.configReady) await this.configReady;
         const headers = {};
         if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
         const response = await fetch(`${this.baseUrl}/social/files`, {
@@ -2242,6 +2296,7 @@ class TxwtfAPI {
      * @returns {Promise<Uint8Array>} the raw bytes
      */
     async fetchEncryptedFileBytes(url) {
+        if (this.configReady) await this.configReady;
         const abs = /^https?:\/\//.test(url) ? url : `${this.baseUrl}${url}`;
         const headers = {};
         if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
@@ -2311,6 +2366,7 @@ class TxwtfAPI {
      * @returns {Promise<Uint8Array>} raw ciphertext bytes
      */
     async downloadEncryptedMedia(objectId) {
+        if (this.configReady) await this.configReady;
         const headers = {};
         if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
         const response = await fetch(
@@ -2395,6 +2451,7 @@ class TxwtfAPI {
      * Internal: POST a multipart form to a media-store endpoint and parse JSON.
      */
     async _mediaFormRequest(method, endpoint, form) {
+        if (this.configReady) await this.configReady;
         const headers = {};
         if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
         const response = await fetch(`${this.baseUrl}${endpoint}`, {

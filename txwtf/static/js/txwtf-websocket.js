@@ -69,6 +69,10 @@ class TxwtfWebSocket {
      * @returns {string} WebSocket base URL
      */
     getWsUrl() {
+        // config.json's ws_base, when set, names the WebSocket origin.
+        if (this.api.wsBase) {
+            return this.api.wsBase;
+        }
         const base = this.api.baseUrl;
         // If baseUrl is empty, derive from current page location
         if (!base) {

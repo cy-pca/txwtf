@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!--
+  A stand-in for the SPA's index.html, used as TXWTF_WEB_DIR by the backend's
+  tests (tests/conftest.py). It carries only what the backend relies on: the
+  branding elements _rendered_index() fills in (docs/FRONTEND.md#branding).
+-->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>TX.WTF</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <nav>
+        <img id="navbar-logo" src="/static/img/cropped-atxcf_logo_small-32x32.jpg" alt="">
+        <span id="navbar-site-title" class="has-text-weight-bold">TX.WTF</span>
+    </nav>
+    <section id="screen-login">
+        <img id="login-logo" src="/static/img/atxcf_logo_small.jpg" alt="">
+        <h1 id="login-site-title" class="title">TX.WTF</h1>
+    </section>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

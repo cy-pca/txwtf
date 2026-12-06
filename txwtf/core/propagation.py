@@ -71,6 +71,10 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _aware(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
@@ -226,12 +230,16 @@ async def list_objects_since(
     since: Optional[datetime] = None,
     *,
     limit: int = ANTI_ENTROPY_LIMIT,
+    obj_types: Optional[List[str]] = None,
 ) -> List[FederatedObject]:
-    """List recently-received objects for anti-entropy gossip catch-up."""
+    """List recently-received objects for anti-entropy gossip catch-up,
+    optionally only those of ``obj_types``."""
     limit = max(1, min(int(limit), ANTI_ENTROPY_LIMIT))
     stmt = select(FederatedObject)
     if since is not None:
         stmt = stmt.where(FederatedObject.received_at > since)
+    if obj_types:
+        stmt = stmt.where(FederatedObject.obj_type.in_(list(obj_types)))
     stmt = stmt.order_by(FederatedObject.received_at).limit(limit)
     return list((await session.exec(stmt)).all())
 
@@ -488,7 +496,18 @@ async def _process_inbound(
     stored = await store_object(session, envelope, is_local=False, do_commit=False)
     # Stamp a trust-scaled cache TTL on the freshly-cached remote object.
     fed_cache.apply_cache_metadata(stored, peer.effective_trust)
+    # The federated timeline orders by origin_created_at; a date in the future
+    # would pin a post to the top.
+    now = _now()
+    if stored.origin_created_at is not None and (
+        _aware(stored.origin_created_at) > now
+    ):
+        stored.origin_created_at = now
     session.add(stored)
+    # A pull can deliver an origin's Delete before the Create it names.
+    from txwtf.core import fed_feed
+
+    await fed_feed.apply_earlier_delete(session, stored)
     peer.last_seen_at = _now()
     session.add(peer)
 
