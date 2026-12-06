@@ -8197,12 +8197,24 @@ async function saveCountryPolicy() {
 // ==================== Traffic (TRAFFIC_ANALYTICS.md, TA4) ====================
 
 const TRAFFIC_LIVE_POLL_MS = 10000;
+// Pushed every 10 s over the events socket to accounts with StatsTrafficView.
+const TRAFFIC_LIVE_CHANNEL = 'traffic.live';
+// A push this recent stands in for the poll; past it the poll reads
+// /admin/traffic/live again (no socket, or the socket dropped).
+const TRAFFIC_PUSH_FRESH_MS = 15000;
 const TRAFFIC_STEP_SECONDS = { '10s': 10, '1m': 60, '1h': 3600 };
 const TRAFFIC_STATUS_COLORS = { '1xx': '#7a7a7a', '2xx': '#48c78e', '3xx': '#3273dc', '4xx': '#ffb70f', '5xx': '#f14668' };
 const TRAFFIC_TOP_BY = ['country', 'group', 'refusal_reason', 'login_method'];
 
 const trafficState = {
     pollIntervalId: null,
+    // When the last traffic.live push came (Date.now()), 0 for none yet.
+    lastPushAt: 0,
+    pushHandler: null,
+    // The range the charts show, in hours, and each chart's series and
+    // options as last drawn, so a push can add a point to them.
+    rangeHours: 24,
+    charts: {},
 };
 
 function showTrafficTab() {
@@ -8210,26 +8222,63 @@ function showTrafficTab() {
     loadTrafficLive();
     loadTrafficHistory();
     startTrafficPoll();
+    subscribeTrafficLive();
 }
 
+function trafficTabIsOpen() {
+    const screen = document.getElementById('screen-settings');
+    const content = document.getElementById('settings-content-traffic');
+    return !!screen && !!content && !screen.classList.contains('is-hidden') && !content.classList.contains('is-hidden');
+}
+
+// The poll runs while the tab is open, but reads only when no push has come
+// lately: with the events socket connected the pushes keep the tiles current.
 function startTrafficPoll() {
-    stopTrafficPoll();
+    if (trafficState.pollIntervalId) clearInterval(trafficState.pollIntervalId);
     trafficState.pollIntervalId = setInterval(() => {
-        const screen = document.getElementById('screen-settings');
-        const content = document.getElementById('settings-content-traffic');
-        if (!screen || !content || screen.classList.contains('is-hidden') || content.classList.contains('is-hidden')) {
+        if (!trafficTabIsOpen()) {
             stopTrafficPoll();
             return;
         }
+        if (Date.now() - trafficState.lastPushAt < TRAFFIC_PUSH_FRESH_MS) return;
         loadTrafficLive();
     }, TRAFFIC_LIVE_POLL_MS);
 }
 
+// Leaving the tab: no more polls or pushes.
 function stopTrafficPoll() {
     if (trafficState.pollIntervalId) {
         clearInterval(trafficState.pollIntervalId);
         trafficState.pollIntervalId = null;
     }
+    unsubscribeTrafficLive();
+}
+
+function subscribeTrafficLive() {
+    const ws = api.ws;
+    if (!ws || typeof ws.subscribe !== 'function') return;
+    if (!trafficState.pushHandler) {
+        trafficState.pushHandler = (message) => applyTrafficPush(message.data);
+        ws.on(TRAFFIC_LIVE_CHANNEL, trafficState.pushHandler);
+    }
+    // Remembered for reconnects; sent now if the socket is open.
+    ws.subscribe(TRAFFIC_LIVE_CHANNEL);
+}
+
+function unsubscribeTrafficLive() {
+    const ws = api.ws;
+    if (!ws || !trafficState.pushHandler) return;
+    ws.off(TRAFFIC_LIVE_CHANNEL, trafficState.pushHandler);
+    trafficState.pushHandler = null;
+    trafficState.lastPushAt = 0;
+    if (typeof ws.unsubscribe === 'function') ws.unsubscribe(TRAFFIC_LIVE_CHANNEL);
+}
+
+function applyTrafficPush(live) {
+    if (!live || !trafficTabIsOpen()) return;
+    trafficState.lastPushAt = Date.now();
+    renderTrafficLive(live);
+    appendTrafficLivePoint(live);
 }
 
 // {"2xx": 120, "4xx": 3} -> "2xx 120 · 4xx 3", largest first.
@@ -8254,6 +8303,10 @@ async function loadTrafficLive() {
         document.getElementById('traffic-live-window').textContent = 'Could not load: ' + error.message;
         return;
     }
+    renderTrafficLive(live);
+}
+
+function renderTrafficLive(live) {
     const set = (id, text) => {
         const el = document.getElementById(id);
         if (el) el.textContent = text;
@@ -8361,9 +8414,68 @@ function renderTrafficChart(containerId, series, { formatter = (val) => val.toLo
     statsState.charts[containerId].render();
 }
 
+// A push's minute as one more point on each chart, at the minute's end:
+// requests and bytes as per-second rates over it, latency as its average and
+// maximum, connections per node. Points older than the range drop off.
+function appendTrafficLivePoint(live) {
+    const t = Date.parse(live.end);
+    if (Number.isNaN(t)) return;
+    const from = t - trafficState.rangeHours * 3600 * 1000;
+    const seconds = live.window_seconds || 60;
+    const rates = {};
+    for (const [key, n] of Object.entries(live.requests_by_status_class || {})) {
+        rates[key || '(none)'] = n / seconds;
+    }
+    const points = {
+        // A status class missing from the minute had no requests: zero.
+        'traffic-chart-requests': { values: rates, zero: true },
+        'traffic-chart-latency': { values: { avg: live.latency_ms_avg, max: live.latency_ms_max } },
+        'traffic-chart-bytes': { values: { in: live.bytes_in_per_second, out: live.bytes_out_per_second } },
+        'traffic-chart-connections': { values: live.connections_live_by_node || {} },
+    };
+    for (const [id, { values, zero }] of Object.entries(points)) {
+        const chart = trafficState.charts[id];
+        if (!chart) continue;  // not drawn yet, or failed to load
+        const names = new Set([...chart.series.map(s => s.name), ...Object.keys(values)]);
+        let added = false;
+        let newSeries = false;
+        for (const name of names) {
+            let value = values[name];
+            if (value == null) {
+                if (!zero) continue;
+                value = 0;
+            }
+            let series = chart.series.find(s => s.name === name);
+            if (!series) {
+                series = { name, data: [] };
+                chart.series.push(series);
+                newSeries = true;
+            }
+            const last = series.data[series.data.length - 1];
+            if (last && last[0] >= t) continue;  // already has this minute
+            series.data.push([t, value]);
+            added = true;
+        }
+        if (!added) continue;
+        for (const series of chart.series) {
+            while (series.data.length && series.data[0][0] < from) series.data.shift();
+        }
+        chart.series.sort((a, b) => a.name.localeCompare(b.name));
+        const copy = chart.series.map(s => ({ name: s.name, data: s.data.slice() }));
+        const drawn = statsState.charts[id];
+        if (drawn && !newSeries && typeof drawn.updateSeries === 'function') {
+            drawn.updateSeries(copy, false);
+        } else {
+            renderTrafficChart(id, copy, chart.opts);
+        }
+    }
+}
+
 async function loadTrafficHistory() {
     if (!hasPermission('StatsTrafficView')) return;
     const hours = parseInt(document.getElementById('traffic-range').value) || 24;
+    trafficState.rangeHours = hours;
+    trafficState.charts = {};
     const to = new Date();
     const from = new Date(to.getTime() - hours * 3600 * 1000);
     const range = { from: from.toISOString(), to: to.toISOString() };
@@ -8401,7 +8513,9 @@ async function loadTrafficHistory() {
         ...charts.map(async ([id, request, build]) => {
             try {
                 const { series, ...opts } = build(await request);
-                renderTrafficChart(id, series, opts);
+                if (trafficState.rangeHours !== hours) return;  // a newer range is loading
+                trafficState.charts[id] = { series, opts };
+                renderTrafficChart(id, series.map(s => ({ name: s.name, data: s.data.slice() })), opts);
             } catch (error) {
                 renderTrafficChart(id, [], { emptyText: 'Could not load: ' + error.message });
             }
