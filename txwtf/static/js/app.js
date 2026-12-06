@@ -1467,6 +1467,10 @@ function renderUserDisplay(user, options = {}) {
 // ==================== Initialization ====================
 
 document.addEventListener('DOMContentLoaded', async () => {
+    // Start loading config.json (docs/FRONTEND.md#runtime-config); API
+    // requests wait for it.
+    api.loadRuntimeConfig();
+
     // Load saved theme first (before any content renders)
     loadSavedTheme();
 
@@ -2078,6 +2082,7 @@ function urlToScreen(pathname) {
         case 'post':
             return { screen: 'post', data: param ? { postId: parseInt(param, 10) } : null };
         case 'tag':
+        case 'hashtag': // the backend's search results (docs/FRONTEND.md#app-routes)
             return { screen: 'hashtag', data: param ? { tag: decodeURIComponent(param) } : null };
         case 'emoji':
             return { screen: 'emoji', data: param ? { emojiId: parseInt(param, 10) } : null };
@@ -2085,13 +2090,17 @@ function urlToScreen(pathname) {
             return { screen: 'profile', data: param ? { userId: parseInt(param, 10) } : null };
         case 'market':
             return { screen: 'market', data: param ? { pair: decodeURIComponent(param) } : null };
+        case 'markets': // search's currency results: /app/markets?currency=X
+            return { screen: 'market', data: null };
         case 'group-users':
+        case 'group': // search's group results
             return { screen: 'group-users', data: param ? { groupId: parseInt(param, 10) } : null };
         case 'settings':
             return { screen: 'settings', data: param ? { tab: param } : null };
+        case 'messages':
+            return { screen: 'messages', data: param ? { conversationId: parseInt(param, 10) } : null };
         case 'login':
         case 'menu':
-        case 'messages':
         case 'transfer':
         case 'wallet':
         case 'ledger':
@@ -2170,6 +2179,19 @@ function navigateToScreenEntry(screen, data) {
             showScreen('settings');
             if (data && data.tab) {
                 showSettingsTab(data.tab);
+            }
+            break;
+        case 'group-users':
+            if (data && data.groupId) {
+                showGroupUsers(data.groupId, `#${data.groupId}`);
+            } else {
+                showScreen('groups');
+            }
+            break;
+        case 'messages':
+            showScreen('messages');
+            if (data && data.conversationId) {
+                selectConversation(data.conversationId);
             }
             break;
         default:
@@ -3100,7 +3122,7 @@ async function requestPasswordReset() {
     const btn = document.getElementById('forgot-password-request-btn');
     btn.classList.add('is-loading');
     try {
-        const res = await fetch('/user/password/reset/request', {
+        const res = await fetch(api.url('/user/password/reset/request'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email })
@@ -3148,7 +3170,7 @@ async function confirmPasswordReset() {
     const btn = document.getElementById('forgot-password-confirm-btn');
     btn.classList.add('is-loading');
     try {
-        const res = await fetch('/user/password/reset/confirm', {
+        const res = await fetch(api.url('/user/password/reset/confirm'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email, code, new_password: newPassword })
@@ -11188,7 +11210,7 @@ async function showUploadMediaDialog() {
                     formData.append('downsample', 'true');
                 }
                 
-                const response = await fetch('/social/files', {
+                const response = await fetch(api.url('/social/files'), {
                     method: 'POST',
                     headers: {
                         'Authorization': `Bearer ${api.token}`
@@ -11340,7 +11362,7 @@ function createLinkCard(link) {
     const card = document.createElement('div');
     card.className = 'box mb-4';
     
-    const shortUrl = `${window.location.origin}/l/${link.short_code}`;
+    const shortUrl = api.publicUrl(`/l/${link.short_code}`);
     const createdDate = formatDate(link.created_at);
     const clickCount = link.click_count || 0;
     
@@ -11491,7 +11513,7 @@ async function submitCreateLink() {
         
         if (response.ok) {
             const link = response.data;
-            const shortUrl = `${window.location.origin}/l/${link.short_code}`;
+            const shortUrl = api.publicUrl(`/l/${link.short_code}`);
             
             // Show the result
             document.getElementById('create-link-result-url').value = shortUrl;
@@ -11924,12 +11946,12 @@ function updateEmbedCode() {
 
 function generateEmbedCode(post, darkMode = true, showReplies = false) {
     const author = post.author || {};
-    const avatarUrl = author.avatar_url || `${window.location.origin}/static/img/atxcf_logo_small.jpg`;
+    const avatarUrl = author.avatar_url || api.publicUrl('/static/img/atxcf_logo_small.jpg');
     const authorName = escapeHtml(author.name || 'Unknown');
     const authorUsername = escapeHtml(author.username || 'unknown');
     const timeAgo = formatTimeAgo(post.created_at);
     const content = post.content_html || escapeHtml(post.content || '');
-    const postUrl = `${window.location.origin}/app/post/${post.id}`;
+    const postUrl = api.publicUrl(`/app/post/${post.id}`);
     const likeCount = post.reaction_count || 0;
     const replyCount = post.reply_count || 0;
     const repostCount = post.repost_count || 0;
@@ -11993,7 +12015,7 @@ function generateEmbedCode(post, darkMode = true, showReplies = false) {
         <a href="${postUrl}" target="_blank" rel="noopener" style="color:${linkColor};text-decoration:none;font-size:13px;">View on TX.WTF →</a>
     </div>
 </blockquote>
-<script async src="${window.location.origin}/static/js/embed.js"></script>`;
+<script async src="${api.publicUrl('/static/js/embed.js')}"></script>`;
 }
 
 function updateEmbedPreview(post, darkMode, showReplies) {
@@ -12011,7 +12033,7 @@ function copyEmbedCode() {
 }
 
 function copyPostPermalink(postId) {
-    const url = `${window.location.origin}/app/post/${postId}`;
+    const url = api.publicUrl(`/app/post/${postId}`);
     copyToClipboard(url);
 }
 
@@ -16001,7 +16023,7 @@ async function exportRetentionData() {
         showNotification('Starting export...', 'is-info');
         
         // Build URL with parameters
-        let url = `/retention/export/${dataType}?format=${format}&limit=${limit}`;
+        let url = api.url(`/retention/export/${dataType}?format=${format}&limit=${limit}`);
         if (startDate) url += `&start_date=${startDate}T00:00:00Z`;
         if (endDate) url += `&end_date=${endDate}T23:59:59Z`;
         
@@ -16104,7 +16126,7 @@ async function loadRetentionJobStatus() {
     if (!statusBadge) return;
     
     try {
-        const response = await fetch('/retention/job/status', {
+        const response = await fetch(api.url('/retention/job/status'), {
             headers: {
                 'Authorization': `Bearer ${api.token}`
             }
@@ -16180,7 +16202,7 @@ async function updateRetentionJobConfig() {
     }
     
     try {
-        const response = await fetch('/retention/job/config', {
+        const response = await fetch(api.url('/retention/job/config'), {
             method: 'PUT',
             headers: {
                 'Authorization': `Bearer ${api.token}`,
@@ -16210,7 +16232,7 @@ async function forceRunRetentionJob(dryRun = false) {
     try {
         showNotification(dryRun ? 'Running retention preview...' : 'Running retention job...', 'is-info');
         
-        const response = await fetch(`/retention/job/run?dry_run=${dryRun}`, {
+        const response = await fetch(api.url(`/retention/job/run?dry_run=${dryRun}`), {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${api.token}`
@@ -16428,7 +16450,7 @@ async function loadEmailWalletSettings(currencySymbol, { force = false } = {}) {
         emailPreferencesState.wallet.currentCurrency = currencySymbol;
         let settings = emailPreferencesState.wallet.settingsCache[currencySymbol];
         if (!settings || force) {
-            const response = await fetch(`/wallet/settings/${currencySymbol}`, {
+            const response = await fetch(api.url(`/wallet/settings/${currencySymbol}`), {
                 headers: { 'Authorization': `Bearer ${api.token}` }
             });
             if (!response.ok) {
@@ -16574,7 +16596,7 @@ async function saveEmailPreferences() {
             };
             hadChanges = true;
             tasks.push((async () => {
-                const response = await fetch(`/wallet/settings/${walletCurrency}`, {
+                const response = await fetch(api.url(`/wallet/settings/${walletCurrency}`), {
                     method: 'PUT',
                     headers: {
                         'Authorization': `Bearer ${api.token}`,
@@ -16620,7 +16642,7 @@ async function loadEmailSettings() {
         return;
     }
     try {
-        const response = await fetch('/email/settings', {
+        const response = await fetch(api.url('/email/settings'), {
             headers: { 'Authorization': `Bearer ${api.token}` }
         });
         if (!response.ok) throw new Error('Failed to load email settings');
@@ -16673,7 +16695,7 @@ async function saveEmailSettings() {
     if (imapPass) data.imap_password = imapPass;
     
     try {
-        const response = await fetch('/email/settings', {
+        const response = await fetch(api.url('/email/settings'), {
             method: 'PUT',
             headers: {
                 'Authorization': `Bearer ${api.token}`,
@@ -16697,7 +16719,7 @@ async function saveEmailSettings() {
 async function testSmtpConnection() {
     try {
         showNotification('Testing SMTP connection...', 'is-info');
-        const response = await fetch('/email/test/smtp', {
+        const response = await fetch(api.url('/email/test/smtp'), {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${api.token}` }
         });
@@ -16719,7 +16741,7 @@ async function sendTestEmail() {
     if (!to) return;
     try {
         showNotification(`Sending test email to ${to}...`, 'is-info');
-        const response = await fetch('/email/test/send', {
+        const response = await fetch(api.url('/email/test/send'), {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${api.token}`,
@@ -16741,7 +16763,7 @@ async function sendTestEmail() {
 async function testImapConnection() {
     try {
         showNotification('Testing IMAP connection...', 'is-info');
-        const response = await fetch('/email/test/imap', {
+        const response = await fetch(api.url('/email/test/imap'), {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${api.token}` }
         });
@@ -16775,7 +16797,7 @@ async function sendVerificationEmail(btn) {
         btn.classList.add('is-loading');
     }
     try {
-        const response = await fetch('/email/verify/send', {
+        const response = await fetch(api.url('/email/verify/send'), {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${api.token}` }
         });
@@ -16809,7 +16831,7 @@ async function submitEmailVerification(code, inputEl) {
         return false;
     }
     try {
-        const response = await fetch('/email/verify', {
+        const response = await fetch(api.url('/email/verify'), {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${api.token}`,
@@ -16887,7 +16909,7 @@ async function loadNotifEmailJobStatus() {
     if (!statusBadge) return;
     
     try {
-        const response = await fetch('/email/notification-job/status', {
+        const response = await fetch(api.url('/email/notification-job/status'), {
             headers: { 'Authorization': `Bearer ${api.token}` }
         });
         if (!response.ok) throw new Error('Failed to load job status');
@@ -16951,7 +16973,7 @@ async function updateNotifEmailJobConfig() {
     }
     
     try {
-        const response = await fetch('/email/notification-job/config', {
+        const response = await fetch(api.url('/email/notification-job/config'), {
             method: 'PUT',
             headers: {
                 'Authorization': `Bearer ${api.token}`,
@@ -16980,7 +17002,7 @@ async function forceRunNotifEmailJob() {
     }
     try {
         showNotification('Running notification email job...', 'is-info');
-        const response = await fetch('/email/notification-job/run', {
+        const response = await fetch(api.url('/email/notification-job/run'), {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${api.token}` }
         });
@@ -17026,7 +17048,7 @@ async function loadStatsJobStatus() {
     }
     
     try {
-        const response = await fetch('/stats/job/status', {
+        const response = await fetch(api.url('/stats/job/status'), {
             headers: {
                 'Authorization': `Bearer ${api.token}`
             }
@@ -17139,7 +17161,7 @@ async function updateStatsJobConfig() {
     }
     
     try {
-        const response = await fetch('/stats/job/config', {
+        const response = await fetch(api.url('/stats/job/config'), {
             method: 'PUT',
             headers: {
                 'Authorization': `Bearer ${api.token}`,
@@ -17170,7 +17192,7 @@ async function runStatsJobNow() {
     try {
         showNotification('Running stats computation...', 'is-info');
         
-        const response = await fetch('/stats/job/run', {
+        const response = await fetch(api.url('/stats/job/run'), {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${api.token}`
@@ -17433,7 +17455,7 @@ async function loadWalletJobStatus() {
     body.classList.add('is-hidden');
 
     try {
-        const response = await fetch('/wallet/admin/jobs/status', {
+        const response = await fetch(api.url('/wallet/admin/jobs/status'), {
             headers: {
                 'Authorization': `Bearer ${api.token}`
             }
@@ -20379,7 +20401,7 @@ function renderLinkPreviewCard(preview) {
     const image = preview.og_image || preview.image_url || preview.image || '';
     const siteName = preview.og_site_name || preview.site_name || preview.domain || extractDomain(preview.original_url || preview.url);
     const url = preview.original_url || preview.url || '#';
-    const shortUrl = preview.short_url || (preview.short_code ? `${window.location.origin}/l/${preview.short_code}` : url);
+    const shortUrl = preview.short_url || (preview.short_code ? api.publicUrl(`/l/${preview.short_code}`) : url);
     
     let html = `
         <a href="${escapeHtml(shortUrl)}" target="_blank" rel="noopener noreferrer" 
@@ -22405,7 +22427,7 @@ async function loadHashtagFeed(reset = true) {
         // Pre-populate the permalink input with the URL
         const permalinkInput = document.getElementById('hashtag-permalink-input');
         if (permalinkInput) {
-            permalinkInput.value = `${window.location.origin}/app/tag/${hashtagState.currentTag}`;
+            permalinkInput.value = api.publicUrl(`/app/tag/${hashtagState.currentTag}`);
         }
     }
     
@@ -22617,7 +22639,7 @@ function addPinButtonToPost(postCard, post) {
 function copyHashtagPermalink() {
     if (!hashtagState.currentTag) return;
     
-    const url = `${window.location.origin}/app/tag/${hashtagState.currentTag}`;
+    const url = api.publicUrl(`/app/tag/${hashtagState.currentTag}`);
     
     // Update and show the permalink input
     const permalinkDisplay = document.getElementById('hashtag-permalink-display');
@@ -22867,7 +22889,7 @@ async function loadPostScreen() {
                 <div class="level-item">
                     <span class="has-text-grey is-size-7">
                         <span class="icon"><i class="fas fa-link"></i></span>
-                        <span>Permalink: ${window.location.origin}/app/post/${post.id}</span>
+                        <span>Permalink: ${api.publicUrl(`/app/post/${post.id}`)}</span>
                     </span>
                 </div>
             </div>
@@ -23090,7 +23112,7 @@ function goBack() {
 function copyPostPermalink() {
     if (!postScreenState.currentPostId) return;
     
-    const url = `${window.location.origin}/social/p/${postScreenState.currentPostId}`;
+    const url = api.publicUrl(`/social/p/${postScreenState.currentPostId}`);
     navigator.clipboard.writeText(url).then(() => {
         showSuccess('Permalink copied to clipboard!');
     }).catch(() => {
@@ -26653,7 +26675,7 @@ async function sendDMMessage() {
             formData.append('file', file);
             formData.append('is_private', 'true');
             
-            const response = await fetch('/social/files', {
+            const response = await fetch(api.url('/social/files'), {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${api.token}`
