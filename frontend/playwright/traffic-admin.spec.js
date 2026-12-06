@@ -5,7 +5,8 @@
  * StatsTrafficView. As in the other admin specs, window.txwtfApi (the same
  * object as `api`) is stubbed rather than run against real traffic: the
  * backend in this lane has had almost none, and an unstubbed call would 401
- * and log the page out.
+ * and log the page out. With `socket: true` the events socket is a stub too:
+ * window.__ws.push(live) delivers a traffic.live push to the tab.
  */
 const { test, expect } = require('./fixtures');
 
@@ -28,7 +29,7 @@ const LIVE = {
   sessions_active: 12,
 };
 
-async function prepareTraffic(page, { live = LIVE, perms = true } = {}) {
+async function prepareTraffic(page, { live = LIVE, perms = true, socket = false } = {}) {
   await page.goto('/app');
   await page.waitForSelector('#login-logo');
   await page.waitForFunction(
@@ -36,13 +37,14 @@ async function prepareTraffic(page, { live = LIVE, perms = true } = {}) {
   );
 
   await page.evaluate(
-    ({ live, perms }) => {
+    ({ live, perms, socket }) => {
       state.user = { id: 901, username: 'traffic_admin', email: 't@test.tx.wtf' };
       state.isLoggedIn = true;
       state.permissionCodes = { StatsTrafficView: 371 };
       state.userPermissions = perms ? [371] : [];
       window.showNotification = window.showNotification || (() => {});
       window.__calls = { live: 0, series: [], top: [] };
+      window.__live = live;
 
       window.txwtfApi.getTrafficLive = async () => {
         window.__calls.live += 1;
@@ -103,10 +105,31 @@ async function prepareTraffic(page, { live = LIVE, perms = true } = {}) {
         return { by, hours, start: '', end: '', total: 100, entries };
       };
 
+      if (socket) {
+        const handlers = {};
+        window.__ws = {
+          sent: [],
+          handlers,
+          push: (data) =>
+            (handlers['traffic.live'] || []).forEach((cb) => cb({ type: 'traffic.live', data })),
+        };
+        window.txwtfApi.ws = {
+          isConnected: () => true,
+          subscribe: (channel) => window.__ws.sent.push(['subscribe', channel]),
+          unsubscribe: (channel) => window.__ws.sent.push(['unsubscribe', channel]),
+          on: (type, cb) => {
+            handlers[type] = [...(handlers[type] || []), cb];
+          },
+          off: (type, cb) => {
+            handlers[type] = (handlers[type] || []).filter((f) => f !== cb);
+          },
+        };
+      }
+
       document.getElementById('screen-login').classList.add('is-hidden');
       updateSettingsButtonVisibility();
     },
-    { live, perms }
+    { live, perms, socket }
   );
 }
 
@@ -283,5 +306,106 @@ test.describe('Traffic admin tab', () => {
       ['country', 'group', 'login_method', 'refusal_reason']
     );
     expect(top.every((t) => t.hours === 24)).toBe(true);
+  });
+
+  test('pushes over the events socket update the tiles and stand in for the poll', async ({ page }) => {
+    await page.clock.install();
+    await prepareTraffic(page, { socket: true });
+    await openTrafficTab(page);
+    await expect.poll(() => page.evaluate(() => window.__ws.sent)).toEqual([
+      ['subscribe', 'traffic.live'],
+    ]);
+    await expect.poll(() => page.evaluate(() => window.__calls.live)).toBe(1);
+
+    const pushed = {
+      ...LIVE,
+      requests: 600,
+      requests_per_second: 10,
+      connections_live: 9,
+      connections_live_by_node: { 'node-a': 9 },
+    };
+    await page.evaluate((live) => window.__ws.push(live), pushed);
+    await expect(page.locator('#traffic-live-rps')).toHaveText('10.00');
+    await expect(page.locator('#traffic-live-requests')).toHaveText('600 in 60 s');
+    await expect(page.locator('#traffic-live-connections')).toHaveText('9');
+    await expect(page.locator('#traffic-live-connections-nodes')).toHaveText('node-a 9');
+
+    // While pushes come, the poll reads nothing.
+    await page.clock.runFor(10000);
+    await page.evaluate((live) => window.__ws.push(live), pushed);
+    await page.clock.runFor(10000);
+    expect(await page.evaluate(() => window.__calls.live)).toBe(1);
+
+    // No push for longer than that (the socket dropped): the poll reads again.
+    await page.clock.runFor(20000);
+    await expect.poll(() => page.evaluate(() => window.__calls.live)).toBeGreaterThan(1);
+
+    // Leaving the tab unsubscribes, and a late push changes nothing.
+    await page.evaluate(() => showSettingsTab('theme'));
+    expect(await page.evaluate(() => window.__ws.sent)).toEqual([
+      ['subscribe', 'traffic.live'],
+      ['unsubscribe', 'traffic.live'],
+    ]);
+    expect(await page.evaluate(() => (window.__ws.handlers['traffic.live'] || []).length)).toBe(0);
+  });
+
+  test('without the permission nothing is subscribed', async ({ page }) => {
+    await prepareTraffic(page, { perms: false, socket: true });
+    await page.evaluate(() => showSettingsTab('traffic'));
+    expect(await page.evaluate(() => window.__ws.sent)).toEqual([]);
+  });
+
+  test('a push adds its minute to each chart', async ({ page }) => {
+    await prepareTraffic(page, { socket: true });
+    await openTrafficTab(page);
+    await expect.poll(() => page.evaluate(() => Object.keys(trafficState.charts).length)).toBe(4);
+
+    const lastPoints = () =>
+      page.evaluate(() => {
+        const out = {};
+        for (const [id, chart] of Object.entries(trafficState.charts)) {
+          out[id] = Object.fromEntries(
+            chart.series.map((s) => [s.name, { n: s.data.length, last: s.data[s.data.length - 1] }])
+          );
+        }
+        return out;
+      });
+    const before = await lastPoints();
+
+    const end = await page.evaluate(() => {
+      const end = new Date(Math.floor(Date.now() / 10000) * 10000 - 10000).toISOString();
+      window.__lastPush = {
+        ...window.__live,
+        end,
+        window_seconds: 60,
+        requests_by_status_class: { '2xx': 120, '4xx': 6 },
+        latency_ms_avg: 30,
+        latency_ms_max: 90,
+        bytes_in_per_second: 100,
+        bytes_out_per_second: 200,
+        connections_live_by_node: { 'node-a': 5 },
+      };
+      window.__ws.push(window.__lastPush);
+      return end;
+    });
+    const t = Date.parse(end);
+    const after = await lastPoints();
+
+    const requests = after['traffic-chart-requests'];
+    expect(requests['2xx'].last).toEqual([t, 2]);
+    expect(requests['4xx']).toEqual({ n: 1, last: [t, 0.1] });
+    // A class with no requests in the minute gets a zero, as in the history.
+    expect(requests['5xx'].last).toEqual([t, 0]);
+    expect(after['traffic-chart-latency'].avg.last).toEqual([t, 30]);
+    expect(after['traffic-chart-latency'].max.last).toEqual([t, 90]);
+    expect(after['traffic-chart-bytes'].in.last).toEqual([t, 100]);
+    expect(after['traffic-chart-bytes'].out.last).toEqual([t, 200]);
+    expect(after['traffic-chart-connections']['node-a'].last).toEqual([t, 5]);
+    // A gauge with no reading in the minute gets no point.
+    expect(after['traffic-chart-connections']['node-b']).toEqual(before['traffic-chart-connections']['node-b']);
+
+    // The same minute pushed again adds nothing.
+    await page.evaluate(() => window.__ws.push(window.__lastPush));
+    expect(await lastPoints()).toEqual(after);
   });
 });

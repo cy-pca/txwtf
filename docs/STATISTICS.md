@@ -249,6 +249,12 @@ log flushes. Only complete buckets are written, except at shutdown.
 | `logins` | `method` (`password`, `2fa`, `oidc`, `oauth`), `result` (`ok`, `fail`) | 1 per login attempt |
 | `refusals` | `reason` (`rate_limit`, `country`, `auth`) | 1 per refused request |
 | `sessions.active` | | logged-in sessions, sampled each minute by the rollup job |
+| `ws.messages` | `direction` (`in`, `out`), `kind` | 1 per `/ws/events` message |
+
+`ws.messages` is counted by `txwtf/api/websocket.py`, not from the request log. `kind` is the
+message's `type`: `ping`, `subscribe` or `unsubscribe` from the client, and `connected`, `event`
+(an event bus event), `pong`, `subscribed`, `unsubscribed`, `error` or `traffic.live` to it.
+Anything else counts as `other`, so a client can't make up labels.
 
 `group` is the first path segment when it is a router prefix, `other` for paths no router owns,
 and `root` for `/`, so label sets stay bounded. A failed login is a 4xx from a login route; a
@@ -296,6 +302,28 @@ All three need `StatsTrafficView` (held by the admin and site admin groups).
 
 The Python SDK has them as `client.traffic.live()`, `.series(...)` and `.top(...)`, with
 `.get_country_policy()` and `.set_country_policy(...)` for the country policy.
+
+### Live push
+
+A `/ws/events` socket whose user holds `StatsTrafficView` may hold the `traffic.live` channel,
+from the `channels` query or with `{"type": "subscribe", "channel": "traffic.live"}`. It then gets
+
+```json
+{"type": "traffic.live", "data": {...}}
+```
+
+at once and every 10 seconds, where `data` is what `GET /admin/traffic/live` returns. Each socket
+has its own task for this, not an event bus channel, and the task stops on unsubscribe or close.
+The permission is checked again on every read: once it is gone the socket gets
+`{"type": "unsubscribed", "channel": "traffic.live", "reason": "permission"}` and no more
+pushes. Without the permission the channel is refused like any other (close 4003 at connect, an
+`error` message on subscribe), including through a ticket bound to it.
+
+The SPA's Traffic tab subscribes while it is open over the socket it already holds. Each push
+updates the tiles and adds the minute to the charts, as a point at the minute's end (requests and
+bytes as per-second rates over the minute, latency as its average and peak, connections per
+node). The tab still polls `/admin/traffic/live` every 10 s, but only when no push has come in
+the last 15 s, e.g. while the socket is reconnecting.
 
 ### Public stats
 

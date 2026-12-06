@@ -175,6 +175,12 @@ class TxwtfWebSocket {
                     return;
                 }
                 
+                // The server dropped a channel (e.g. traffic.live once the
+                // permission is gone): don't ask for it again on reconnect.
+                if (data.type === 'unsubscribed' && data.channel) {
+                    this._channels = this._channels.filter(c => c !== data.channel);
+                }
+                
                 // Dispatch to listeners
                 this.dispatch(data);
             };
@@ -280,7 +286,9 @@ class TxwtfWebSocket {
      * @private
      */
     dispatch(event) {
-        const eventType = event.event_type || '';
+        // Bus events carry event_type; server messages such as traffic.live
+        // only a type.
+        const eventType = event.event_type || event.type || '';
         const category = event.category || '';
         const channel = event.channel || '';
         
@@ -370,6 +378,41 @@ class TxwtfWebSocket {
         if (listeners) {
             listeners.delete(callback);
         }
+    }
+
+    /**
+     * Subscribe to a channel on the open socket, and on every reconnect.
+     * Without an open socket it is only remembered for the next connect.
+     * @param {string} channel - Channel, e.g. 'traffic.live'
+     */
+    subscribe(channel) {
+        if (!this._channels.includes(channel)) {
+            this._channels = [...this._channels, channel];
+        }
+        this._sendMessage({ type: 'subscribe', channel });
+    }
+
+    /**
+     * Unsubscribe from a channel, now and on later reconnects.
+     * @param {string} channel - Channel
+     */
+    unsubscribe(channel) {
+        this._channels = this._channels.filter(c => c !== channel);
+        this._sendMessage({ type: 'unsubscribe', channel });
+    }
+
+    /**
+     * Send a message if the socket is open.
+     * @param {Object} message - Message object
+     * @returns {boolean} Whether it was sent
+     * @private
+     */
+    _sendMessage(message) {
+        if (this.ws && this.connected && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify(message));
+            return true;
+        }
+        return false;
     }
 
     /**

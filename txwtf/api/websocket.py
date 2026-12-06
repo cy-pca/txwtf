@@ -22,6 +22,11 @@ Example usage:
     Either way the socket stays tied to the session it authenticated with:
     when that session is revoked or expires, or its user is disabled, the
     server closes the socket with 4001 (see :class:`SessionWatcher`).
+
+    A socket whose user holds ``StatsTrafficView`` may also hold the
+    ``traffic.live`` channel: it then gets ``{"type": "traffic.live", "data":
+    ...}`` every 10 seconds, with the figures of ``GET /admin/traffic/live``
+    (docs/STATISTICS.md#live-push).
 """
 
 import asyncio
@@ -54,7 +59,8 @@ from txwtf.core import (
 from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.codes import PermissionCode
 from txwtf.core.defaults import DEFAULT_JWT_ALGORITHM
-from txwtf.core.errors import TXWTFError
+from txwtf.core.errors import TXWTFError, PermissionError as TxPermissionError
+from txwtf.core import traffic as traffic_core
 from txwtf.core.ws_ticket import WsTicketStore, WsTicketStoreFull, WsTicketGrant
 from txwtf.api.ratelimit import WS_CLOSE_RATE_LIMITED, WebSocketGuard
 
@@ -71,6 +77,44 @@ WS_CLOSE_UNAUTHORIZED = 4001
 # event keeps a socket open. Revocations are normally seen within moments,
 # through SESSION_REVOCATION_CHANNEL.
 WS_SESSION_CHECK_SECONDS = 60.0
+
+# The live traffic channel (docs/roadmap/TRAFFIC_ANALYTICS.md, TA3/TA4). It
+# is not an event bus channel: each socket holding it has its own task, which
+# reads txwtf.core.traffic.live() and sends it every TRAFFIC_LIVE_PUSH_SECONDS
+# (the 10 s bucket the figures move by), starting at once.
+TRAFFIC_LIVE_CHANNEL = "traffic.live"
+TRAFFIC_LIVE_PUSH_SECONDS = 10.0
+
+# The ``kind`` label of the ws.messages series: a message's ``type``, kept to
+# the types the protocol has so a client can't make up labels.
+WS_MESSAGE_KINDS_IN = frozenset({"ping", "subscribe", "unsubscribe"})
+WS_MESSAGE_KINDS_OUT = frozenset(
+    {
+        "connected",
+        "event",
+        "pong",
+        "subscribed",
+        "unsubscribed",
+        "error",
+        TRAFFIC_LIVE_CHANNEL,
+    }
+)
+
+
+def count_ws_message(direction: str, kind: Any) -> None:
+    """Count one /ws/events message in ``ws.messages{direction, kind}``.
+
+    ``direction`` is ``in`` (from the client) or ``out``; a ``kind`` outside
+    the direction's known types counts as ``other``. Nothing is counted when
+    the process has no traffic counters.
+    """
+    counters = traffic_core.get_traffic_counters()
+    if counters is None:
+        return
+    known = WS_MESSAGE_KINDS_IN if direction == "in" else WS_MESSAGE_KINDS_OUT
+    if not isinstance(kind, str) or kind not in known:
+        kind = "other"
+    counters.observe("ws.messages", {"direction": direction, "kind": kind})
 
 
 class ConnectionManager:
@@ -128,6 +172,7 @@ class ConnectionManager:
         try:
             if websocket.client_state == WebSocketState.CONNECTED:
                 await websocket.send_json(event.to_dict())
+                count_ws_message("out", "event")
                 return True
         except Exception as e:
             logger.debug(f"Error sending event to websocket: {e}")
@@ -142,6 +187,7 @@ class ConnectionManager:
         try:
             if websocket.client_state == WebSocketState.CONNECTED:
                 await websocket.send_json(data)
+                count_ws_message("out", data.get("type"))
                 return True
         except Exception as e:
             logger.debug(f"Error sending JSON to websocket: {e}")
@@ -613,6 +659,9 @@ def get_allowed_channels(
     # Admin notification read permission
     if "NotificationRead" in user_permissions:
         allowed.add("notifications")  # All notification channels
+    # Live traffic figures, pushed every 10 s (not from the event bus)
+    if PermissionCode.StatsTrafficView.name in user_permissions:
+        allowed.add(TRAFFIC_LIVE_CHANNEL)
 
     return allowed
 
@@ -858,6 +907,7 @@ def get_websocket_router(
         Messages from server:
             - {"type": "connected", "channels": [...], "user_id": ...}
             - {"type": "event", ...event data...}
+            - {"type": "traffic.live", "data": {...}} (on traffic.live)
             - {"type": "pong"}
             - {"type": "error", "message": "..."}
 
@@ -971,7 +1021,11 @@ def get_websocket_router(
                 existing = channel_tasks.get(channel)
                 if existing is not None and not existing.done():
                     return
-                channel_tasks[channel] = asyncio.create_task(stream_channel(channel))
+                if channel == TRAFFIC_LIVE_CHANNEL:
+                    coro = push_traffic_live()
+                else:
+                    coro = stream_channel(channel)
+                channel_tasks[channel] = asyncio.create_task(coro)
 
             def cancel_channel_task(channel: str) -> None:
                 task = channel_tasks.pop(channel, None)
@@ -1012,6 +1066,50 @@ def get_websocket_router(
                 except Exception as e:
                     logger.debug(f"Error streaming channel {channel}: {e}")
 
+            async def push_traffic_live():
+                """Send the live traffic figures now and every 10 s.
+
+                The permission is checked again on every read, so a socket
+                whose user loses StatsTrafficView stops getting them: the
+                channel is dropped and the client told so.
+                """
+                try:
+                    while True:
+                        try:
+                            async with get_session(
+                                engine,
+                                user_id=user_id,
+                                required_perms=[PermissionCode.StatsTrafficView],
+                            ) as session:
+                                data = await traffic_core.live(session)
+                        except TxPermissionError:
+                            await manager.remove_channel(
+                                websocket, TRAFFIC_LIVE_CHANNEL
+                            )
+                            channel_tasks.pop(TRAFFIC_LIVE_CHANNEL, None)
+                            await manager.send_json(
+                                websocket,
+                                {
+                                    "type": "unsubscribed",
+                                    "channel": TRAFFIC_LIVE_CHANNEL,
+                                    "reason": "permission",
+                                },
+                            )
+                            return
+                        except Exception as e:
+                            # A failed read skips one push, not the channel.
+                            logger.debug(f"Error reading live traffic: {e}")
+                        else:
+                            sent = await manager.send_json(
+                                websocket,
+                                {"type": TRAFFIC_LIVE_CHANNEL, "data": data},
+                            )
+                            if not sent:
+                                return
+                        await asyncio.sleep(TRAFFIC_LIVE_PUSH_SECONDS)
+                except asyncio.CancelledError:
+                    pass
+
             async def handle_client_messages():
                 """Handle incoming messages from client."""
                 try:
@@ -1021,6 +1119,9 @@ def get_websocket_router(
                         except Exception:
                             # Connection closed or invalid JSON
                             return
+                        count_ws_message(
+                            "in", data.get("type") if isinstance(data, dict) else None
+                        )
 
                         # Charge the message budget before acting on it: the
                         # subscribe branch below spawns an asyncio task per

@@ -74,7 +74,7 @@ labels in braces:
 | `requests` | `group`, `method`, `status_class` (`2xx`...`5xx`) | txwtf only |
 | `requests.geo` | `country`, `region` | txwtf only (sublevels could use it for connections) |
 | `latency_ms` (histogram: p50, p95, p99) | `group` | txwtf only |
-| `ws.messages` | `direction`, `channel` | txwtf only |
+| `ws.messages` | `direction`, `kind` (the message type; channels are unbounded) | txwtf only |
 | `federation.peers.live` (gauge), `federation.activities` | `direction`, `peer` | txwtf only |
 
 - `group` is the router prefix (`auth`, `social`, `federation`, `ws`, `admin`, `mail`, `oidc`,
@@ -294,8 +294,11 @@ Addresses and locations are personal data. Before this ships:
    groups hold it), typed responses, and `client.traffic` in the SDK (with the country policy).
    Reads stitch the tiers at the rollup watermarks. `connections.live` carries a `node` label,
    so live shows it per node and summed; rates are summed only, since the other series have no
-   node label. Still open: the live push over `/ws/events` (with TA4), `top?by=client` (no clients series yet), and tests on PostgreSQL (SQLite only so
-   far).
+   node label. The live push is the `traffic.live` channel on `/ws/events`: the live figures
+   every 10 s to sockets whose user holds `StatsTrafficView`, from a task per socket, with
+   `ws.messages{direction, kind}` counted there too
+   ([STATISTICS.md](../STATISTICS.md#live-push)). Still open: `top?by=client` (no clients series
+   yet), and tests on PostgreSQL (SQLite only so far).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
    *Done in part (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
    accounts holding `StatsTrafficView`. Live tiles from `/admin/traffic/live` polled every 10 s
@@ -303,9 +306,10 @@ Addresses and locations are personal data. Before this ships:
    and peak), `bytes.in`/`bytes.out` (per second) and `connections.live` per node over 1 h, 24 h,
    7 d or 30 d, with the ApexCharts setup of the /stats pages; top tables by country, group,
    refusal reason and login method over the same range. `frontend/playwright/traffic-admin.spec.js`
-   covers it against a stubbed API. Still open: the live push over `/ws/events` (the tiles poll),
-   and the charts read through the series API and are not refreshed until the range changes or
-   Refresh is pressed.
+   covers it against a stubbed API. While the tab is open it subscribes to `traffic.live` over
+   the events socket: each push updates the tiles and adds its minute to the charts, and the
+   10 s poll reads only when no push has come for 15 s. Still open: nothing for TA4; a range
+   change or Refresh still rereads the whole history.
 5. **TA5, nicotina admin document**, after nicotina's admin screens exist
    ([ARIADNE_CLIENT.md](ARIADNE_CLIENT.md)).
 6. **TA6, country policy** (section 7). Needs TA1's per-request geolocation only, so it can ship
