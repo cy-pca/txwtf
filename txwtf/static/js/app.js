@@ -1937,7 +1937,7 @@ function migrateHashToPath() {
         if (tagName) newPath = `/app/tag/${tagName}`;
     } else if (hash.startsWith('feed/')) {
         const feedTab = hash.split('/')[1];
-        if (feedTab === 'public' || feedTab === 'home' || feedTab === 'friends') newPath = `/app/feed/${feedTab}`;
+        if (feedTab === 'public' || feedTab === 'home' || feedTab === 'friends' || feedTab === 'federated') newPath = `/app/feed/${feedTab}`;
     } else if (hash === 'feed') {
         newPath = '/app/feed/public';
     }
@@ -18709,7 +18709,9 @@ const feedState = {
     seenIds: new Set(),  // dedup guard against double-appends from races / cache
     hasMore: false,
     nextBeforeId: null,
+    nextCursor: null,  // federated tab pages by cursor, not post id
     loading: false,
+    resetPending: false,  // a reset requested while a load was in flight
     currentPostId: null,
     attachmentFiles: [],  // Array to support multiple files
     existingAttachmentIds: [],  // Array of pre-uploaded file IDs (from media picker)
@@ -18814,6 +18816,8 @@ function handleNewPostEvent(event) {
     // belongs in either feed. Skip live-queueing on both (a manual refresh /
     // tab switch will load the correct posts from the server).
     if (feedState.currentTab === 'friends' || feedState.currentTab === 'home') return;
+    // The Network tab lists posts from peer servers, never local broadcasts.
+    if (feedState.currentTab === 'federated') return;
     
     // Skip replies (they don't appear in main feeds)
     if (post.reply_to_id) return;
@@ -18989,7 +18993,8 @@ function setFeedMode(mode) {
 function syncFeedModeUI() {
     const box = document.getElementById('feed-mode');
     if (!box) return;
-    box.classList.remove('is-hidden');
+    // Peer posts are listed newest first; the ranking modes don't apply.
+    box.classList.toggle('is-hidden', feedState.currentTab === 'federated');
     document.querySelectorAll('.feed-mode-btn').forEach(btn => {
         btn.classList.toggle('is-active', btn.dataset.mode === feedState.feedMode);
     });
@@ -19000,6 +19005,9 @@ function syncFeedModeUI() {
 // nobody yet.
 function feedEmptyMessage(tab) {
     if (tab === 'friends') return 'Error: what, you dont have any friends??';
+    if (tab === 'federated') {
+        return 'No posts from other servers yet. Public posts from peered servers show up here.';
+    }
     if (tab === 'home') {
         return "You're not following anyone yet. Posts from accounts you follow will show up here.";
     }
@@ -19007,7 +19015,13 @@ function feedEmptyMessage(tab) {
 }
 
 async function loadFeed(reset = true) {
-    if (feedState.loading) return;
+    if (feedState.loading) {
+        // A tab switch (e.g. a deep link to /app/feed/friends, which opens the
+        // feed and then switches tab) arrived while the first load was still
+        // running: reload for the new tab once that load ends.
+        if (reset) feedState.resetPending = true;
+        return;
+    }
     feedState.loading = true;
     
     const feedPosts = document.getElementById('feed-posts');
@@ -19020,6 +19034,7 @@ async function loadFeed(reset = true) {
         feedState.posts = [];
         feedState.seenIds = new Set();
         feedState.nextBeforeId = null;
+        feedState.nextCursor = null;
         feedState.newPostsQueue = [];  // Clear pending new posts on reset
         updateNewPostsButton();
         feedPosts.innerHTML = '';
@@ -19028,6 +19043,19 @@ async function loadFeed(reset = true) {
         feedLoadMore.classList.add('is-hidden');
     }
     
+    if (feedState.currentTab === 'federated') {
+        try {
+            await loadFederatedFeedPage(feedPosts, feedEmpty, feedLoadMore);
+        } catch (error) {
+            handleApiError(error);
+        } finally {
+            feedLoading.classList.add('is-hidden');
+            feedState.loading = false;
+            runPendingFeedReset();
+        }
+        return;
+    }
+
     try {
         let response;
         const params = { limit: feedPageSize };
@@ -19095,7 +19123,40 @@ async function loadFeed(reset = true) {
         handleApiError(error);
     } finally {
         feedState.loading = false;
+        runPendingFeedReset();
     }
+}
+
+function runPendingFeedReset() {
+    if (!feedState.resetPending) return;
+    feedState.resetPending = false;
+    loadFeed(true);
+}
+
+// One page of the Network tab: public posts from peer servers
+// (GET /social/timeline/federated), drawn by static/js/federated-feed.js.
+async function loadFederatedFeedPage(feedPosts, feedEmpty, feedLoadMore) {
+    const params = { limit: feedPageSize };
+    if (feedState.nextCursor) params.cursor = feedState.nextCursor;
+    const response = await api.request('GET', '/social/timeline/federated', params);
+    const posts = (response && response.posts) || [];
+    feedState.hasMore = !!(response && response.has_more);
+    feedState.nextCursor = (response && response.next_cursor) || null;
+    if (posts.length === 0 && feedState.posts.length === 0) {
+        const emptyMessage = document.getElementById('feed-empty-message');
+        if (emptyMessage) emptyMessage.textContent = feedEmptyMessage('federated');
+        feedEmpty.classList.remove('is-hidden');
+    } else {
+        feedEmpty.classList.add('is-hidden');
+        posts.forEach(post => {
+            if (feedState.seenIds.has(post.object_id)) return;
+            feedState.seenIds.add(post.object_id);
+            feedState.posts.push(post);
+            feedPosts.appendChild(window.TxwtfFederatedFeed.createFederatedPostCard(post));
+        });
+    }
+    setupFeedInfiniteScroll(feedLoadMore);
+    feedLoadMore.classList.toggle('is-hidden', !feedState.hasMore);
 }
 
 function loadMorePosts() {
@@ -19135,6 +19196,7 @@ function switchFeedTab(tab, updateUrl = true) {
         public: document.getElementById('tab-public'),
         home: document.getElementById('tab-home'),
         friends: document.getElementById('tab-friends'),
+        federated: document.getElementById('tab-federated'),
     };
     Object.keys(tabButtons).forEach((key) => {
         const btn = tabButtons[key];

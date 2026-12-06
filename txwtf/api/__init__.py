@@ -7340,6 +7340,8 @@ def create_app(
         stop_monetization_payout_job,
         start_federation_outbox_job,
         stop_federation_outbox_job,
+        start_federation_sync_job,
+        stop_federation_sync_job,
         start_federation_reconcile_job,
         stop_federation_reconcile_job,
         EmojiImageCopyJobManager,
@@ -7744,6 +7746,16 @@ def create_app(
                 )
             )
 
+            # Start federation feed sync job (subscriptions + anti-entropy pull)
+            fed_sync_interval = int(
+                config("TXWTF_FEDERATION_SYNC_JOB_INTERVAL", default="300")
+            )
+            _gate(
+                await start_federation_sync_job(
+                    engine, interval_seconds=fed_sync_interval
+                )
+            )
+
             # Start federation reserve reconciliation job (drift detection)
             fed_reconcile_interval = int(
                 config("TXWTF_FEDERATION_RECONCILE_JOB_INTERVAL", default="3600")
@@ -7854,6 +7866,7 @@ def create_app(
 
             # Stop federation outbox drain job
             await stop_federation_outbox_job()
+            await stop_federation_sync_job()
 
             # Stop federation reserve reconciliation job
             await stop_federation_reconcile_job()
