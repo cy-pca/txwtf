@@ -4,8 +4,8 @@
 histogram (``latency_ms``), so p50/p95/p99 survive downsampling. Null for the
 others and for points written before this revision.
 
-Revision ID: c1a0ee
-Revises: c1a0ed
+Revision ID: c1a0ef
+Revises: c1a0ee
 Create Date: 2026-12-05
 """
 
@@ -15,8 +15,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "c1a0ee"
-down_revision: Union[str, None] = "c1a0ed"
+revision: str = "c1a0ef"
+down_revision: Union[str, None] = "c1a0ee"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
