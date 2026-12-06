@@ -289,8 +289,18 @@
                                 </button>
                             </div>
                         </div>
+                        <p class="has-text-centered is-size-7 mt-3">
+                            <a class="has-text-grey-light" href="/app/public-stats" onclick="event.preventDefault(); showScreen('public-stats')">Site traffic</a>
+                        </p>
                     </div>
                 </div>
+            </div>
+        </section>
+
+        <!-- Public traffic figures (drawn by static/js/public-stats.js) -->
+        <section id="screen-public-stats" class="section screen is-hidden">
+            <div class="container">
+                <div id="public-stats-root"></div>
             </div>
         </section>
 
@@ -1327,6 +1337,10 @@
                                 <button class="button is-fullwidth is-medium mb-3 is-menu-7" onclick="showScreen('media')" data-icon="fa-images" data-label="Media">
                                     <span class="icon"><i class="fas fa-images"></i></span>
                                     <span>Media</span>
+                                </button>
+                                <button class="button is-fullwidth is-medium mb-3 is-menu-7" onclick="showScreen('public-stats')" data-icon="fa-chart-line" data-label="Site Traffic">
+                                    <span class="icon"><i class="fas fa-chart-line"></i></span>
+                                    <span>Site Traffic</span>
                                 </button>
                                 <button id="menu-invites-btn" class="button is-fullwidth is-medium mb-3 is-menu-6" onclick="showScreen('invites')" data-icon="fa-ticket-alt" data-label="Invite Codes">
                                     <span class="icon"><i class="fas fa-ticket-alt"></i></span>
@@ -10602,6 +10616,7 @@
     <script src="/static/js/mailbox.js"></script>
     <script src="/static/js/federation-admin.js"></script>
     <script src="/static/js/topup.js"></script>
+    <script src="/static/js/public-stats.js"></script>
     
     <!-- Background Manager (ES Module) -->
     <script type="module">

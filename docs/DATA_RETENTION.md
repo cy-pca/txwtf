@@ -35,6 +35,11 @@ The following data types are managed by the retention system:
 - **Default Enabled State**: Enabled for all data types
 - **Background Job Interval**: Every 24 hours
 
+The public figures' distinct-client counts (`txwtf:traffic:clients:<country>:<hour>` in Valkey,
+or in process without it; see [STATISTICS.md](STATISTICS.md#public-stats)) are not a retention
+data type: each expires 8 days after its hour, and holds keyed hashes of addresses (in Valkey,
+only HyperLogLog registers), never the addresses.
+
 ## Permissions
 
 Access to retention features requires specific admin permissions:

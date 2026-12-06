@@ -297,6 +297,41 @@ All three need `StatsTrafficView` (held by the admin and site admin groups).
 The Python SDK has them as `client.traffic.live()`, `.series(...)` and `.top(...)`, with
 `.get_country_policy()` and `.set_country_policy(...)` for the country policy.
 
+### Public stats
+
+`GET /stats/public` (TA7, `txwtf.core.public_stats`) serves general figures to anyone, without a
+login. It is on the `public_stats` rate-limit tier (30 a minute, 10 in 10 s, per client) and is
+computed at most once a minute per node (`Cache-Control: public, max-age` says how long is left).
+Sections:
+
+- `rates`: requests per second averaged over the last minute, hour and day (windows ending one
+  10 s bucket ago, as in live), and today's busiest minute (`peak_minute`, since midnight UTC);
+- `live`: live WebSocket connections across nodes, and users online (accounts with a request in
+  the last 5 minutes, from the request log);
+- `countries`: for the last `day` and `week` (the current hour and the 23 or 167 before it), the
+  countries with the most requests, each with its requests and share of the total, and `other`;
+- `daily`: requests per UTC day over the last 30 days.
+
+A country is listed only if at least `min_clients` (10 by default) distinct clients reached the
+site from it in the window. The rest, countries past `max_countries` (10), and `ZZ` are in
+`other`. Distinct clients are counted per country and hour: when the cluster has Valkey, a
+HyperLogLog per country and hour (`txwtf:traffic:clients:<country>:<hour>`, added to with
+`PFADD` whenever the traffic counters flush, kept 8 days, counted with `PFCOUNT` over the
+window's keys); without it, in-process sets per node (capped at 1000 members per country and
+hour, which decides any allowed threshold exactly). A client is its address as the request log
+records it, hashed with a key derived from the JWT secret, so neither Valkey nor memory holds
+addresses. Regions are not listed yet: `requests.geo` has no region label.
+
+`GET/PUT /admin/traffic/public` (`TrafficPublicStatsGet`/`TrafficPublicStatsSet`, held by the
+admin group) reads and sets the setting `traffic.public_stats`: `enabled` (true by default; off,
+`/stats/public` is a 404), `hidden_sections` (`rates`, `live`, `countries`, `daily`; hidden ones
+are `null`), `min_clients` (2 to 1000) and `max_countries` (1 to 50). The response adds
+`distinct_clients`: `valkey` or `local`. The SDK has `client.traffic.public()`,
+`.get_public_config()` and `.set_public_config(...)`.
+
+The web app draws them at `/app/public-stats` ("Site traffic" under the login form, and
+**Site Traffic** in the main menu), refreshed every minute.
+
 ## Frontend Usage
 
 1. Navigate to **Main Menu → Statistics**

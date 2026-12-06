@@ -294,8 +294,7 @@ Addresses and locations are personal data. Before this ships:
    groups hold it), typed responses, and `client.traffic` in the SDK (with the country policy).
    Reads stitch the tiers at the rollup watermarks. `connections.live` carries a `node` label,
    so live shows it per node and summed; rates are summed only, since the other series have no
-   node label. Still open: the live push over `/ws/events` (with TA4), `/admin/traffic/public`
-   (with TA7), `top?by=client` (no clients series yet), and tests on PostgreSQL (SQLite only so
+   node label. Still open: the live push over `/ws/events` (with TA4), `top?by=client` (no clients series yet), and tests on PostgreSQL (SQLite only so
    far).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
    *Done in part (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
@@ -315,6 +314,16 @@ Addresses and locations are personal data. Before this ships:
    the SPA settings tab, as section 7 describes.
 7. **TA7, public stats** (section 8): `/stats/public`, the HyperLogLog counts and the public page.
    Needs TA2.
+   *Done in part (2026-12):* `GET /stats/public` (rates, live connections and users online,
+   countries over the last day and week with shares, requests per day for 30 days), on its own
+   rate-limit tier and cached 60 s; the distinct-client rule with a Valkey HyperLogLog per
+   country and hour, or in-process sets without Valkey, and the threshold as a setting
+   (`min_clients`, 10 by default, at least 2); `GET/PUT /admin/traffic/public`
+   (`TrafficPublicStatsGet`/`Set`): off, hidden sections, threshold, how many countries; the
+   public page at `/app/public-stats`; SDK methods. See
+   [STATISTICS.md](../STATISTICS.md#public-stats). "Users online" is accounts with a request in
+   the last 5 minutes. Still open: regions (needs `requests.geo` by region, open under TA2),
+   field names shared with sublevels' public live count (D14), and nicotina showing the figures.
 
 TA1 is useful on its own. TA2 and the series names are the part to settle with sublevels' M2
 analytics work (its D14).
