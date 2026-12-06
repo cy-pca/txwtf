@@ -768,11 +768,15 @@ class TrafficLiveResponse(SQLModel):
     requests_by_status_class: Dict[str, int] = {}
     latency_ms_avg: Optional[float] = None
     latency_ms_max: Optional[float] = None
+    latency_ms_p50: Optional[float] = None
+    latency_ms_p95: Optional[float] = None
+    latency_ms_p99: Optional[float] = None
     bytes_in_per_second: float
     bytes_out_per_second: float
     logins: Dict[str, int] = {}
     refusals: Dict[str, int] = {}
     ws_sessions: Dict[str, int] = {}
+    clients: Dict[str, int] = {}
     connections_live: float
     connections_live_by_node: Dict[str, float] = {}
     sessions_active: Optional[float] = None
@@ -790,6 +794,10 @@ class TrafficSeriesPoint(SQLModel):
     sum: Optional[float] = None
     min: Optional[float] = None
     max: Optional[float] = None
+    p50: Optional[float] = None
+    p95: Optional[float] = None
+    p99: Optional[float] = None
+    hist: Optional[List[int]] = None
 
 
 class TrafficSeriesResponse(SQLModel):

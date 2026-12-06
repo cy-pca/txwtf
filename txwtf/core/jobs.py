@@ -1502,8 +1502,11 @@ class TrafficRollupJobManager(BaseJobManager):
     Every minute, on the leader only: folds complete minutes of
     ``traffic_point_10s`` into ``traffic_point_1m`` and complete hours of
     ``traffic_point_1m`` into ``traffic_point_1h``, and samples
-    ``sessions.active`` (live, unexpired sessions) as a 10 s point. Each
-    rollup keeps a watermark, so a bucket is folded once even across restarts.
+    ``sessions.active`` (live, unexpired sessions) and
+    ``federation.peers.live`` as 10 s points. Each rollup keeps a watermark,
+    so a bucket is folded once even across restarts. Until it is done, each
+    run first folds a chunk of the request log from before the series began
+    into the minute and hour tiers (:func:`txwtf.core.traffic.backfill_from_request_logs`).
     Once an hour it also purges each tier by its retention setting
     (``traffic_10s``, ``traffic_1m``, ``traffic_1h``); the general retention
     job isn't started by the app, and the 10 s tier must not grow unbounded.
@@ -1527,6 +1530,7 @@ class TrafficRollupJobManager(BaseJobManager):
         )
         self.purge_interval_seconds = 3600
         self._last_purge: Optional[datetime] = None
+        self._backfill_done = False
 
     async def _purge(self) -> Dict[str, Any]:
         from txwtf.core.retention import purge_old_data
@@ -1548,15 +1552,26 @@ class TrafficRollupJobManager(BaseJobManager):
     async def _execute_job(self) -> Dict[str, Any]:
         from txwtf.core import traffic
 
+        backfill: Dict[str, Any] = {"rows": 0, "done": True}
+        if not self._backfill_done:
+            counters = traffic.get_traffic_counters()
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+                backfill = await traffic.backfill_from_request_logs(
+                    session, groups=counters.groups if counters else ()
+                )
+            self._backfill_done = backfill["done"]
         async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             minutes = await traffic.rollup(session, "10s", "1m")
             hours = await traffic.rollup(
                 session, "1m", "1h", margin=timedelta(minutes=2)
             )
             active = await traffic.sample_active_sessions(session)
+            peers = await traffic.sample_federation_peers(session)
         return {
+            "backfill": backfill,
             "minute_points": minutes,
             "hour_points": hours,
             "sessions_active": active,
+            "federation_peers_live": peers,
             "purged": await self._purge(),
         }

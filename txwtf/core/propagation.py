@@ -372,6 +372,39 @@ async def process_inbound(
     local_domain: str,
     do_commit: bool = True,
 ) -> Dict[str, Any]:
+    """Run the full inbound pipeline (:func:`_process_inbound`) and count it.
+
+    Each envelope is one ``federation.activities{direction=in}`` event in the
+    traffic series, with its ``status`` (``accepted``, ``duplicate``,
+    ``loop``) or ``refused`` as the result and the signing peer's domain.
+    """
+    peer_domain = None
+    try:
+        sig = envelope.get("signature") if isinstance(envelope, dict) else None
+        if isinstance(sig, dict) and "key_id" in sig:
+            peer_domain = fed.signer_domain_from_key_id(sig["key_id"])
+    except Exception:
+        peer_domain = None
+    from txwtf.core.traffic import observe_federation
+
+    try:
+        result = await _process_inbound(
+            session, envelope, local_domain=local_domain, do_commit=do_commit
+        )
+    except Exception:
+        observe_federation("in", "refused", peer_domain)
+        raise
+    observe_federation("in", str(result.get("status") or "accepted"), peer_domain)
+    return result
+
+
+async def _process_inbound(
+    session: AsyncSession,
+    envelope: Dict[str, Any],
+    *,
+    local_domain: str,
+    do_commit: bool = True,
+) -> Dict[str, Any]:
     """Run the full inbound pipeline for a received envelope.
 
     Returns a result dict with a ``status`` of ``accepted``/``duplicate``/

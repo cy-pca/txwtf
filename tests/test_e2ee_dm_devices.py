@@ -21,6 +21,7 @@ Run CI-style with file-backed SQLite:
     pytest -p no:cacheprovider -q tests/test_e2ee_dm_devices.py
 """
 
+import asyncio
 import base64
 import os
 import tempfile
@@ -640,6 +641,9 @@ class TestListing(_DeviceDMTest):
         async with LifespanManager(self._app, startup_timeout=30) as manager:
             alice, bob, conv_id, keys, msg_id = await self._setup(manager)
             before = {d["device_id"]: d["last_seen_at"] for d in bob["devices"]}
+            # MySQL keeps DATETIME to the second: let the clock pass one so
+            # the listing's touch is later than the setup's.
+            await asyncio.sleep(1.1)
             await self._list(manager, bob, conv_id, 2)
             after = {
                 d["device_id"]: d["last_seen_at"]

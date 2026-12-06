@@ -24,8 +24,11 @@ node without it. A client is its address, as the request log records it,
 hashed with a key derived from the JWT secret, so neither Valkey nor memory
 holds addresses and every node hashes alike.
 
-Regions (states, provinces) are not listed yet: ``requests.geo`` has no
-region label (an open item of TA2).
+Regions (states, provinces; ISO 3166-2 codes such as ``US-TX``) are listed
+the same way, from ``requests.geo``'s ``region`` label, each needing
+``min_clients`` distinct clients of its own; the rest fold into ``other``.
+Distinct clients are counted per region and hour alongside the country (a
+region code always has a ``-``, so the keys don't collide).
 
 The configuration is one setting, ``traffic.public_stats``, a JSON object
 with ``enabled`` (true by default), ``hidden_sections``, ``min_clients`` and
@@ -276,13 +279,19 @@ class DistinctClients:
         country: Optional[str],
         addr: Optional[str],
         when: Optional[datetime] = None,
+        region: Optional[str] = None,
     ) -> None:
+        """Count ``addr`` for its country (and its region, when known)."""
         if not addr:
             return
         when = when or datetime.now(timezone.utc)
-        bucket = self._pending[(hour_of(when), country or UNKNOWN_COUNTRY)]
-        if len(bucket) < MAX_MIN_CLIENTS:
-            bucket.add(self._member(addr))
+        member = self._member(addr)
+        for place in (country or UNKNOWN_COUNTRY, region):
+            if not place:
+                continue
+            bucket = self._pending[(hour_of(when), place)]
+            if len(bucket) < MAX_MIN_CLIENTS:
+                bucket.add(member)
 
     @staticmethod
     def redis_key(country: str, hour: int) -> str:
@@ -458,6 +467,17 @@ async def _countries(
         def share(count):
             return count / total if total else 0.0
 
+        regional = await traffic.top(session, "region", start, now, limit=10_000)
+        region_candidates = [e for e in regional["entries"] if e["count"]]
+        region_distinct = await clients.counts(
+            [e["value"] for e in region_candidates], span
+        )
+        regions = [
+            e
+            for e in region_candidates
+            if region_distinct.get(e["value"], 0) >= config.min_clients
+        ][: config.max_countries]
+
         out[name] = {
             "start": start.isoformat(),
             "end": now.isoformat(),
@@ -471,6 +491,15 @@ async def _countries(
                 for e in listed
             ],
             "other": {"requests": other, "share": share(other)},
+            "regions": [
+                {
+                    "region": e["value"],
+                    "country": e["value"].split("-", 1)[0],
+                    "requests": e["count"],
+                    "share": share(e["count"]),
+                }
+                for e in regions
+            ],
         }
     return out
 
