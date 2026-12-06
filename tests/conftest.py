@@ -32,6 +32,18 @@ os.environ.setdefault("TXWTF_DISABLE_BG_JOBS", "1")
 
 
 # =============================================================================
+# A stub web directory in place of the SPA
+# =============================================================================
+# The backend serves the SPA from TXWTF_WEB_DIR. Its tests use a minimal stand-in
+# (tests/fixtures/web: index.html with the branding IDs, one JS and one CSS
+# file), so they don't depend on the SPA's files (docs/roadmap/SPA_SPLIT.md).
+os.environ.setdefault(
+    "TXWTF_WEB_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "web"),
+)
+
+
+# =============================================================================
 # Per-worker isolation for parallel runs (pytest-xdist)
 # =============================================================================
 # The suite shares one database, and reset_test_database() truncates it between

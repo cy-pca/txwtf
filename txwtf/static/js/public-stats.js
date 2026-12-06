@@ -232,10 +232,19 @@
         if (draw) draw();
     }
 
+    // The backend's URL for a path: config.json's api_base once api.js has
+    // loaded it (docs/FRONTEND.md#runtime-config), else this origin.
+    async function backendUrl(path) {
+        const api = window.txwtfApi;
+        if (!api) return path;
+        if (api.configReady) await api.configReady;
+        return api.url(path);
+    }
+
     async function load() {
         let response;
         try {
-            response = await fetch('/stats/public', { headers: { Accept: 'application/json' } });
+            response = await fetch(await backendUrl('/stats/public'), { headers: { Accept: 'application/json' } });
         } catch (e) {
             render(null, 'Could not reach the server.');
             return;
