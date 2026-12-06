@@ -72,6 +72,7 @@ from txwtf.core.model import (
     SystemLog,
     Notification,
     PostGoneReason,
+    GroupAssociation,
 )
 from txwtf.core.events import (
     TxEvent,
@@ -904,6 +905,100 @@ def _post_federates(post: Post) -> bool:
     )
 
 
+async def _group_may_receive(
+    session: AsyncSession,
+    shared_group_id: int,
+    author_id: int,
+    group_id: Optional[int],
+    conversation_id: Optional[int],
+) -> bool:
+    """Whether a file shared with ``shared_group_id`` may be attached by
+    ``author_id`` to a post for ``group_id`` or a message in
+    ``conversation_id``: the author is a member, and the post or conversation
+    stays inside the group."""
+    members = select(GroupAssociation.user_id).where(
+        GroupAssociation.group_id == shared_group_id
+    )
+    is_member = (
+        await session.exec(members.where(GroupAssociation.user_id == author_id))
+    ).first()
+    if is_member is None:
+        return False
+    if group_id is not None:
+        return group_id == shared_group_id
+    if conversation_id is not None:
+        outsider = (
+            await session.exec(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conversation_id,
+                    ConversationParticipant.left_at == None,  # noqa: E711
+                    col(ConversationParticipant.user_id).not_in(members),
+                )
+            )
+        ).first()
+        return outsider is None
+    return False
+
+
+async def _check_attachment_ids(
+    session: AsyncSession,
+    file_ids: Optional[List[int]],
+    author_id: int,
+    group_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
+) -> List[int]:
+    """Check that ``author_id`` may attach each file, and return the ids in
+    order without duplicates.
+
+    A post or message hands its viewers a URL for every attachment, signed
+    when the file is private, so attaching a file shares it. A file that is
+    not deleted may be attached when:
+
+    - ``author_id`` owns it;
+    - it is not private and is global (a site asset every user can read); or
+    - it is not private, is shared with a group the author belongs to, and
+      the post or conversation stays inside that group: a GROUP post for that
+      group (``group_id``), or a conversation (``conversation_id``) whose
+      current participants are all members.
+
+    Private files are owner-only, as for reads (``_viewer_can_read_file`` in
+    txwtf.api.social). Another user's non-private file is refused too: it is
+    not public, only unlisted. A missing id gets the same error as a refused
+    one, so ids can't be probed.
+    """
+    if not file_ids:
+        return []
+    ids = list(dict.fromkeys(file_ids))
+    rows = await session.exec(
+        select(UserFile).where(
+            col(UserFile.id).in_(ids),
+            UserFile.deleted == False,  # noqa: E712
+        )
+    )
+    files = {f.id: f for f in rows.all()}
+    group_ok: Dict[int, bool] = {}
+    for file_id in ids:
+        f = files.get(file_id)
+        allowed = f is not None and f.user_id == author_id
+        if f is not None and not allowed and not f.is_private:
+            if f.is_global:
+                allowed = True
+            elif f.shared_with_group_id is not None:
+                gid = f.shared_with_group_id
+                if gid not in group_ok:
+                    group_ok[gid] = await _group_may_receive(
+                        session, gid, author_id, group_id, conversation_id
+                    )
+                allowed = group_ok[gid]
+        if not allowed:
+            raise SocialError(
+                ErrorCode.InvalidInput,
+                f"Cannot attach file {file_id}: it does not exist or you "
+                "may not share it here",
+            )
+    return ids
+
+
 async def create_post(
     session: AsyncSession,
     user_id: int,
@@ -1014,6 +1109,13 @@ async def create_post(
         thread_root_id = parent_post.thread_root_id or parent_post.id
     if repost_id:
         await _get_post_visible_to(session, repost_id, user_id)
+
+    attachment_ids = await _check_attachment_ids(
+        session,
+        attachment_ids,
+        user_id,
+        group_id=(visible_to_group_id if visibility == PostVisibility.GROUP else None),
+    )
 
     # Render content to HTML
     emoji_mapping = await build_emoji_mapping(session, content)
@@ -1630,12 +1732,18 @@ async def _hard_delete_posts(session: AsyncSession, post_ids: List[int]) -> None
         return
 
     # Collect attachment file storage keys so we can remove the actual files
-    # after the DB rows are gone.
+    # after the DB rows are gone. Only the author's own files go: a shared
+    # (global or group) file, or one attached before ownership was checked,
+    # belongs to someone else and stays.
     att_rows = (
         await session.exec(
             select(PostAttachment, UserFile)
             .join(UserFile, PostAttachment.user_file_id == UserFile.id)
-            .where(col(PostAttachment.post_id).in_(post_ids))
+            .join(Post, Post.id == PostAttachment.post_id)
+            .where(
+                col(PostAttachment.post_id).in_(post_ids),
+                UserFile.user_id == Post.user_id,
+            )
         )
     ).all()
     user_file_ids = [uf.id for _, uf in att_rows]
@@ -3737,6 +3845,14 @@ async def expire_promotions(session: AsyncSession, limit: int = 500) -> int:
     return len(post_ids)
 
 
+def _attachment_withheld(user_file: UserFile, author_id: Optional[int]) -> bool:
+    """Whether a listing must not hand out a URL for an attachment: a private
+    file attached by someone other than its owner. Attaching one is refused
+    (see ``_check_attachment_ids``); this keeps rows made before that check
+    from serving signed URLs."""
+    return bool(user_file.is_private) and user_file.user_id != author_id
+
+
 async def get_post_attachments(
     session: AsyncSession,
     post_id: int,
@@ -3745,6 +3861,7 @@ async def get_post_attachments(
     Get all attachments for a post with their file metadata.
 
     Includes deleted files with a deleted flag so the frontend can render a placeholder.
+    A private file the post's author does not own gets the same placeholder.
 
     For large images (> 1MB), includes a preview_url field with a lower-resolution
     thumbnail that should be displayed in feeds. The full-resolution image is in url.
@@ -3752,8 +3869,9 @@ async def get_post_attachments(
     Returns: List of attachment dicts with file info
     """
     statement = (
-        select(PostAttachment, UserFile)
+        select(PostAttachment, UserFile, Post.user_id)
         .join(UserFile, PostAttachment.user_file_id == UserFile.id)
+        .join(Post, Post.id == PostAttachment.post_id)
         .where(PostAttachment.post_id == post_id)
         .order_by(PostAttachment.display_order)
     )
@@ -3761,14 +3879,23 @@ async def get_post_attachments(
     result = await session.exec(statement)
 
     attachments = []
-    for attachment, user_file in result:
-        if user_file.deleted:
-            # Return a placeholder for deleted files
+    for attachment, user_file, author_id in result:
+        withheld = _attachment_withheld(user_file, author_id)
+        if user_file.deleted or withheld:
+            # Return a placeholder for deleted (or withheld) files
             attachments.append(
                 {
                     "id": user_file.id,
-                    "filename": user_file.original_name or "Deleted file",
-                    "mime_type": user_file.mime_type or "application/octet-stream",
+                    "filename": (
+                        "Unavailable file"
+                        if withheld
+                        else user_file.original_name or "Deleted file"
+                    ),
+                    "mime_type": (
+                        "application/octet-stream"
+                        if withheld
+                        else user_file.mime_type or "application/octet-stream"
+                    ),
                     "file_size": 0,
                     "url": None,
                     "preview_url": None,
@@ -3798,6 +3925,7 @@ async def get_post_attachments(
                         user_file.cached_url or f"/uploads/{user_file.storage_key}",
                         user_file.storage_key,
                         user_file.is_private,
+                        file_id=user_file.id,
                     ),
                     "preview_url": preview_url,
                     "display_order": attachment.display_order,
@@ -3818,12 +3946,14 @@ async def get_dm_attachments(
     Get all attachments for a direct message with their file metadata.
 
     Includes deleted files with a deleted flag so the frontend can render a placeholder.
+    A private file the sender does not own gets the same placeholder.
 
     Returns: List of attachment dicts with file info
     """
     statement = (
-        select(DMAttachment, UserFile)
+        select(DMAttachment, UserFile, DirectMessage.sender_id)
         .join(UserFile, DMAttachment.user_file_id == UserFile.id)
+        .join(DirectMessage, DirectMessage.id == DMAttachment.direct_message_id)
         .where(DMAttachment.direct_message_id == message_id)
         .order_by(DMAttachment.display_order)
     )
@@ -3831,14 +3961,23 @@ async def get_dm_attachments(
     result = await session.exec(statement)
 
     attachments = []
-    for attachment, user_file in result:
-        if user_file.deleted:
-            # Return a placeholder for deleted files
+    for attachment, user_file, sender_id in result:
+        withheld = _attachment_withheld(user_file, sender_id)
+        if user_file.deleted or withheld:
+            # Return a placeholder for deleted (or withheld) files
             attachments.append(
                 {
                     "id": user_file.id,
-                    "original_name": user_file.original_name or "Deleted file",
-                    "mime_type": user_file.mime_type or "application/octet-stream",
+                    "original_name": (
+                        "Unavailable file"
+                        if withheld
+                        else user_file.original_name or "Deleted file"
+                    ),
+                    "mime_type": (
+                        "application/octet-stream"
+                        if withheld
+                        else user_file.mime_type or "application/octet-stream"
+                    ),
                     "file_size": 0,
                     "url": None,
                     "preview_url": None,
@@ -3867,6 +4006,7 @@ async def get_dm_attachments(
                         user_file.cached_url or f"/uploads/{user_file.storage_key}",
                         user_file.storage_key,
                         user_file.is_private,
+                        file_id=user_file.id,
                     ),
                     "preview_url": preview_url,
                     "display_order": attachment.display_order,
@@ -5929,6 +6069,10 @@ async def send_direct_message(
     if not content or not content.strip():
         raise SocialError(ErrorCode.InvalidInput, "Message content cannot be empty")
 
+    attachment_ids = await _check_attachment_ids(
+        session, attachment_ids, sender_id, conversation_id=conversation_id
+    )
+
     # Validate paid-content price
     is_paid_content = False
     price_value: Optional[Decimal] = None
@@ -6513,11 +6657,16 @@ async def _hard_delete_dms(session: AsyncSession, message_ids: List[int]) -> Non
     if not message_ids:
         return
 
+    # Only the sender's own files are deleted (see _hard_delete_posts).
     att_rows = (
         await session.exec(
             select(DMAttachment, UserFile)
             .join(UserFile, DMAttachment.user_file_id == UserFile.id)
-            .where(col(DMAttachment.direct_message_id).in_(message_ids))
+            .join(DirectMessage, DirectMessage.id == DMAttachment.direct_message_id)
+            .where(
+                col(DMAttachment.direct_message_id).in_(message_ids),
+                UserFile.user_id == DirectMessage.sender_id,
+            )
         )
     ).all()
     user_file_ids = [uf.id for _, uf in att_rows]
