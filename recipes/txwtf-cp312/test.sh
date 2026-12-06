@@ -39,7 +39,8 @@ import txwtf.api
 app = txwtf.api.create_app()
 assert type(app).__name__ == "FastAPI", type(app)
 pkg = files("txwtf")
-for asset in ("static/index.html", "static/img/atxcf_logo_small.jpg"):
+for asset in ("static/index.html", "assets/js/embed.js",
+              "assets/js/backgrounds/earth.js", "assets/img/atxcf_logo_small.jpg"):
     assert (pkg / asset).is_file(), asset
 lua = [p.name for p in (pkg / "core" / "registry" / "lua").iterdir()]
 assert lua, "no registry Lua scripts"

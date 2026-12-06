@@ -94,6 +94,7 @@ packages = [
 ]
 include = [
     "txwtf/static/**/*",
+    "txwtf/assets/**/*",
     "txwtf/core/registry/lua/**/*",
 ]
 

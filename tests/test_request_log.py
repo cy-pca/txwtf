@@ -266,7 +266,7 @@ class TestGeoReload(unittest.TestCase):
         self.assertTrue(service.is_available())
         self.assertEqual(len(self.opened), 1)
 
-        service._country_cache["8.8.8.8"] = "XX"
+        service._country_cache["8.8.8.8"] = ("XX", None)
         os.utime(self.path, (1, 1))
         service._maybe_reload()
         self.assertEqual(len(self.opened), 2)

@@ -31,6 +31,7 @@ from txwtf.core import fed_value
 from txwtf.core import fed_messaging
 from txwtf.core import fed_search
 from txwtf.core import fed_routing
+from txwtf.core import fed_feed
 from txwtf.core.codes import ErrorCode, PermissionCode
 from txwtf.core.db import get_session
 from txwtf.core.errors import FederationError
@@ -112,6 +113,11 @@ class PeerOut(BaseModel):
     effective_trust: str
     passes_gate: bool
     behavior: PeerBehavior
+    # Feed sync state (docs/FEDERATION.md#subscriptions-and-the-federated-timeline).
+    subscribed_at: Optional[str] = None
+    last_pulled_at: Optional[str] = None
+    pull_watermark: Optional[str] = None
+    last_sync_error: Optional[str] = None
 
 
 class PeerListResponse(BaseModel):
@@ -146,6 +152,22 @@ class PeerUpdateRequest(BaseModel):
 
 class AbuseReportRequest(BaseModel):
     count: int = Field(default=1, ge=1)
+
+
+class PeerSubscribeResponse(BaseModel):
+    peer: str
+    active: bool
+    ok: bool
+    status_code: Optional[int] = None
+    categories: Optional[str] = None
+    error: Optional[str] = None
+
+
+class PeerSyncResponse(BaseModel):
+    peer: str
+    skipped: Optional[str] = None
+    subscribe: Optional[PeerSubscribeResponse] = None
+    pull: Optional[Dict[str, Any]] = None
 
 
 class ProbeResponse(BaseModel):
@@ -368,7 +390,15 @@ def _peer_out(peer: FederatedPeer) -> PeerOut:
             abuse_reports=int(peer.abuse_reports or 0),
             rate_violations=int(peer.rate_violations or 0),
         ),
+        subscribed_at=_iso(peer.subscribed_at),
+        last_pulled_at=_iso(peer.last_pulled_at),
+        pull_watermark=peer.pull_watermark,
+        last_sync_error=peer.last_sync_error,
     )
+
+
+def _iso(value) -> Optional[str]:
+    return value.isoformat() if value is not None else None
 
 
 def _dec_str(value) -> Optional[str]:
@@ -419,17 +449,12 @@ def _transfer_out(t: FederatedTransfer) -> TransferOut:
 async def _probe_peer(session, peer: FederatedPeer) -> ProbeResponse:
     """Probe a peer's discovery descriptor, recording availability + latency.
 
-    A successful HTTP fetch of ``/.well-known/txwtf`` records uptime + latency;
-    a failure records a downtime sample. Either way the peer's effective trust
-    is recomputed and persisted.
+    A successful HTTP fetch of ``/.well-known/txwtf`` (at the root of the
+    peer's site, see :func:`fed_feed.descriptor_url`) records uptime +
+    latency; a failure records a downtime sample. Either way the peer's
+    effective trust is recomputed and persisted.
     """
-    base = (peer.federation_base_url or "").rstrip("/")
-    if not base:
-        raise FederationError(
-            ErrorCode.FederationInvalidEnvelope,
-            f"Peer {peer.domain} has no federation_base_url to probe",
-        )
-    url = base + "/.well-known/txwtf"
+    url = fed_feed.descriptor_url(peer)
     ok = False
     latency_ms: Optional[int] = None
     error: Optional[str] = None
@@ -598,7 +623,26 @@ def get_admin_federation_router(
                     kwargs["public_key_id"] = body.public_key_id
                 if body.subscribed_categories is not None:
                     kwargs["subscribed_categories"] = body.subscribed_categories
+                # Fill in what the peer's own descriptor says when the admin
+                # left out its federation URL or key.
+                discovery_error = None
+                if body.federation_base_url is None or body.public_key is None:
+                    try:
+                        found = await fed_feed.discover_peer(session, body.domain)
+                        if body.federation_base_url is None:
+                            kwargs["federation_base_url"] = found["federation_base_url"]
+                        if body.public_key is None:
+                            kwargs["public_key"] = found["public_key"]
+                            if body.public_key_id is None:
+                                kwargs["public_key_id"] = found["public_key_id"]
+                    except FederationError as exc:
+                        discovery_error = exc.args[1] if len(exc.args) > 1 else None
                 peer = await fed.add_peer(session, body.domain, **kwargs)
+                if discovery_error:
+                    fed_feed._set_sync_error(peer, "discovery", discovery_error)
+                    session.add(peer)
+                    await session.commit()
+                await fed_feed.on_peer_changed(session, peer, was_active=False)
                 return _peer_out(peer)
 
     @router.get("/peers/{domain}", response_model=Dict[str, Any])
@@ -634,6 +678,9 @@ def get_admin_federation_router(
                     raise FederationError(
                         ErrorCode.FederationPeerNotFound, f"No such peer: {domain}"
                     )
+                was_active = peer.status == FederatedPeerStatus.ACTIVE
+                was_wanted = fed_feed.wants_push(peer)
+                old_categories = peer.subscribed_categories
                 if body.status is not None:
                     peer.status = _parse_status(body.status)
                 if body.peering_policy is not None:
@@ -651,6 +698,14 @@ def get_admin_federation_router(
                 session.add(peer)
                 # Recompute effective trust (also persists the row).
                 await trustmod.recompute_peer_trust(session, peer, do_commit=True)
+                # Subscribe when the peer became one we want pushes from (or
+                # what we ask for changed); withdraw when it stopped being
+                # active.
+                if fed_feed.wants_push(peer) != was_wanted or (
+                    fed_feed.wants_push(peer)
+                    and peer.subscribed_categories != old_categories
+                ):
+                    await fed_feed.on_peer_changed(session, peer, was_active=was_active)
                 return _peer_out(peer)
 
     @router.delete("/peers/{domain}", status_code=204)
@@ -687,6 +742,47 @@ def get_admin_federation_router(
                         ErrorCode.FederationPeerNotFound, f"No such peer: {domain}"
                     )
                 return await _probe_peer(session, peer)
+
+    @router.post("/peers/{domain}/subscribe", response_model=PeerSubscribeResponse)
+    async def subscribe_peer(
+        domain: str,
+        request: Request,
+        token_payload: Annotated[JWTBearer, Depends(jwt)] = None,
+    ) -> PeerSubscribeResponse:
+        """Send (or refresh) our feed subscription to the peer now.
+
+        The sync job does this on its own; this is for checking a new peering
+        without waiting for the next tick. The peer must have registered this
+        domain as an active peer, or it refuses (reported in ``error``).
+        """
+        async with map_txwtf_errors(code_map=_FED_CODE_MAP):
+            async with _session(token_payload) as session:
+                peer = await fed.get_peer(session, domain)
+                if peer is None:
+                    raise FederationError(
+                        ErrorCode.FederationPeerNotFound, f"No such peer: {domain}"
+                    )
+                result = await fed_feed.subscribe_to_peer(session, peer)
+                return PeerSubscribeResponse(**result)
+
+    @router.post("/peers/{domain}/sync", response_model=PeerSyncResponse)
+    async def sync_peer(
+        domain: str,
+        request: Request,
+        token_payload: Annotated[JWTBearer, Depends(jwt)] = None,
+    ) -> PeerSyncResponse:
+        """Run one sync with the peer now: subscribe, then pull the public
+        posts, edits and deletes we are missing (what the sync job does on
+        each tick)."""
+        async with map_txwtf_errors(code_map=_FED_CODE_MAP):
+            async with _session(token_payload) as session:
+                peer = await fed.get_peer(session, domain)
+                if peer is None:
+                    raise FederationError(
+                        ErrorCode.FederationPeerNotFound, f"No such peer: {domain}"
+                    )
+                result = await fed_feed.sync_peer(session, peer, force_subscribe=True)
+                return PeerSyncResponse(**result)
 
     @router.post("/peers/{domain}/abuse", response_model=PeerOut)
     async def report_abuse(

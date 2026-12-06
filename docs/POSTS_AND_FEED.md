@@ -266,16 +266,21 @@ top-rated").
 
 ### Timelines
 
-The SPA's feed screen has three tabs, each backed by its own endpoint. All
-three show top-level posts only (no replies), drop deleted posts and posts
-from blocked users, apply the viewer's read level, and paginate with
-`limit` / `before_id` (`has_more` / `next_before_id` in the response).
+The SPA's feed screen has four tabs, each backed by its own endpoint. The
+first three show top-level posts only (no replies), drop deleted posts and
+posts from blocked users, apply the viewer's read level, and paginate with
+`limit` / `before_id` (`has_more` / `next_before_id` in the response). The
+fourth, **Network**, lists public posts received from peered servers; they are
+not local posts, so it pages by `cursor` / `next_cursor`, has no ranking
+modes, and its cards link to the post on its home server instead of offering
+likes and replies.
 
 | Tab | Endpoint | Authors | Visibilities |
 |-----|----------|---------|--------------|
 | Public | `GET /social/timeline/public` | everyone | `public` |
 | Following | `GET /social/timeline/home` | accounts the viewer follows + the viewer | followed: `public`, `followers`, and `private` when the follow is mutual; own posts: any |
 | Friends | `GET /social/timeline/friends` | mutual follows only | `public`, `followers`, `private` |
+| Network | `GET /social/timeline/federated` | accounts on peered servers | `public` (see [FEDERATION.md](FEDERATION.md#subscriptions-and-the-federated-timeline)) |
 
 The Following feed is **following-only** (issue #10): it never falls back
 to public posts from accounts the viewer does not follow (promoted posts
@@ -667,6 +672,7 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | GET | `/social/timeline/home` | Following timeline: followed users + own posts (`mode=`) |
 | GET | `/social/timeline/friends` | Friends timeline: mutual follows (`mode=`) |
 | GET | `/social/timeline/public/feed` | Public ranked feed (`mode=`) |
+| GET | `/social/timeline/federated` | Public posts from peered servers (`limit`, `cursor`, `include_replies`, `origin`); `/social/timeline/federated/feed` without auth |
 | GET | `/social/hashtags/{hashtag}/feed` | Hashtag feed |
 | GET | `/social/posts/{id}/analytics` | Per-post analytics |
 | GET | `/social/user/{id}/analytics` | Per-author analytics |

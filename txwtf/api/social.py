@@ -520,6 +520,37 @@ class TimelineResponse(BaseModel):
     pinned_post: Optional[PostResponse] = None
 
 
+class FederatedPostResponse(BaseModel):
+    """A public post received from a peer domain (federated timeline).
+
+    Remote posts are not local ``Post`` rows: they have no local id and take
+    no local reactions or replies. ``content_html`` is rendered here from the
+    plain ``content``; the peer's own HTML is never served.
+    """
+
+    object_id: str
+    origin_domain: str
+    actor: Optional[str] = None
+    author_username: Optional[str] = None
+    content: str
+    content_html: str
+    created_at: Optional[datetime] = None
+    received_at: Optional[datetime] = None
+    edited_at: Optional[str] = None
+    is_reply: bool = False
+    remote_post_id: Optional[int] = None
+    remote_reply_to_id: Optional[int] = None
+    url: Optional[str] = None
+
+
+class FederatedTimelineResponse(BaseModel):
+    """Paginated federated timeline. Pass ``next_cursor`` as ``cursor``."""
+
+    posts: List[FederatedPostResponse]
+    has_more: bool
+    next_cursor: Optional[str] = None
+
+
 class PostViewBatchRequest(BaseModel):
     """Batch request to record views for posts rendered in any feed."""
 
@@ -2863,6 +2894,66 @@ def create_social_router(
                     next_before_id=min((p.id for p in posts), default=None),
                     feed_mode=feed_mode,
                 )
+
+    async def _federated_timeline(
+        limit: int, cursor: Optional[str], include_replies: bool, origin: Optional[str]
+    ) -> FederatedTimelineResponse:
+        from txwtf.core import fed_feed
+
+        async with map_txwtf_errors():
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                rows = await fed_feed.list_federated_posts(
+                    session,
+                    limit=limit + 1,
+                    cursor=cursor,
+                    include_replies=include_replies,
+                    origin=origin,
+                )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        return FederatedTimelineResponse(
+            posts=[
+                FederatedPostResponse(**fed_feed.federated_post_view(r)) for r in rows
+            ],
+            has_more=has_more,
+            next_cursor=(fed_feed.encode_cursor(rows[-1]) if has_more else None),
+        )
+
+    @router.get(
+        "/timeline/federated",
+        response_model=FederatedTimelineResponse,
+        summary="Get the federated timeline",
+    )
+    async def get_federated_timeline(
+        token_payload: Annotated[
+            dict, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
+        ] = None,
+        limit: int = Query(default=50, ge=1, le=100),
+        cursor: Optional[str] = None,
+        include_replies: bool = False,
+        origin: Optional[str] = Query(default=None, description="Only this peer"),
+    ) -> FederatedTimelineResponse:
+        """Public posts received from active peer domains, newest first.
+
+        Posts from peers that are not active (pending, suspended, blocked or
+        removed) are hidden, as are deleted ones; edits show the latest body.
+        """
+        return await _federated_timeline(limit, cursor, include_replies, origin)
+
+    @router.get(
+        "/timeline/federated/feed",
+        response_model=FederatedTimelineResponse,
+        summary="Get the federated timeline (no auth required)",
+    )
+    async def get_federated_feed(
+        limit: int = Query(default=50, ge=1, le=100),
+        cursor: Optional[str] = None,
+        include_replies: bool = False,
+        origin: Optional[str] = Query(default=None, description="Only this peer"),
+    ) -> FederatedTimelineResponse:
+        """The federated timeline without authentication, like
+        ``/timeline/public/feed`` for local posts."""
+        return await _federated_timeline(limit, cursor, include_replies, origin)
 
     @router.get(
         "/timeline/public",
