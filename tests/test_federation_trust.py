@@ -18,7 +18,9 @@ breaks bare in-memory SQLite):
 """
 
 from decimal import Decimal
+from unittest import mock
 
+import httpx
 from asgi_lifespan import LifespanManager
 from sqlmodel import select
 
@@ -396,6 +398,51 @@ class TestAdminFederationAPI(_FederationDBTest):
                 self.assertEqual(resolved.status_code, 200, resolved.text)
                 self.assertFalse(resolved.json()["known"])
                 self.assertEqual(len(resolved.json()["transitive_paths"]), 1)
+
+    async def test_probe_fetches_descriptor_at_peer_origin(self):
+        # federation_base_url is ".../federation"; the descriptor is rooted at
+        # the peer's origin. Anything else 404s, which would record downtime.
+        requested = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            if str(request.url) == "https://peer.example/.well-known/txwtf":
+                return httpx.Response(200, json={"domain": "peer.example"})
+            return httpx.Response(404)
+
+        real_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(handler))
+            return real_client(*args, **kwargs)
+
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            token = await self._admin_token(manager.app)
+            headers = {"Authorization": f"Bearer {token}"}
+            async with get_client(manager.app, headers=headers) as ac:
+                created = await ac.post(
+                    "/admin/federation/peers",
+                    json={
+                        "domain": "peer.example",
+                        "status": "active",
+                        "base_trust": "0.8",
+                        "federation_base_url": "https://peer.example/federation",
+                    },
+                )
+                self.assertEqual(created.status_code, 201, created.text)
+                before = (await ac.get("/admin/federation/peers/peer.example")).json()[
+                    "peer"
+                ]["effective_trust"]
+                with mock.patch(
+                    "txwtf.api.admin_federation.httpx.AsyncClient", fake_client
+                ):
+                    probe = await ac.post("/admin/federation/peers/peer.example/probe")
+                self.assertEqual(probe.status_code, 200, probe.text)
+                self.assertEqual(requested, ["https://peer.example/.well-known/txwtf"])
+                self.assertTrue(probe.json()["ok"], probe.json())
+                self.assertGreaterEqual(
+                    Decimal(probe.json()["effective_trust"]), Decimal(before)
+                )
 
     async def test_dashboard(self):
         async with LifespanManager(self._app, startup_timeout=30) as manager:

@@ -421,9 +421,10 @@ async def _probe_peer(session, peer: FederatedPeer) -> ProbeResponse:
 
     A successful HTTP fetch of ``/.well-known/txwtf`` records uptime + latency;
     a failure records a downtime sample. Either way the peer's effective trust
-    is recomputed and persisted.
+    is recomputed and persisted. The descriptor lives at the peer's origin, not
+    under its ``.../federation`` base.
     """
-    base = (peer.federation_base_url or "").rstrip("/")
+    base = fed.peer_origin(peer.federation_base_url)
     if not base:
         raise FederationError(
             ErrorCode.FederationInvalidEnvelope,
