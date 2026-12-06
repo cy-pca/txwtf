@@ -309,6 +309,11 @@ The Python SDK has them as `client.traffic.live()`, `.series(...)` and `.top(...
 
 The frontend automatically refreshes every 30 seconds.
 
+Traffic figures are in **Site Settings → Traffic**, for accounts with `StatsTrafficView`: tiles
+for the last complete minute (refreshed every 10 seconds), charts of requests by status class,
+latency, bytes and live WebSocket connections over the last hour, day, 7 days or 30 days, and the
+top countries, route groups, refusal reasons and login methods over the same range.
+
 ## Permission Groups
 
 Statistics permissions are included in the `site_admin` group by default:

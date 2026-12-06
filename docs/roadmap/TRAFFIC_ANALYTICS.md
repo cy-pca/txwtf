@@ -298,6 +298,15 @@ Addresses and locations are personal data. Before this ships:
    (with TA7), `top?by=client` (no clients series yet), and tests on PostgreSQL (SQLite only so
    far).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
+   *Done in part (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
+   accounts holding `StatsTrafficView`. Live tiles from `/admin/traffic/live` polled every 10 s
+   while the tab is open; charts of `requests` by status class (per second), `latency_ms` (average
+   and peak), `bytes.in`/`bytes.out` (per second) and `connections.live` per node over 1 h, 24 h,
+   7 d or 30 d, with the ApexCharts setup of the /stats pages; top tables by country, group,
+   refusal reason and login method over the same range. `frontend/playwright/traffic-admin.spec.js`
+   covers it against a stubbed API. Still open: the live push over `/ws/events` (the tiles poll),
+   and the charts read through the series API and are not refreshed until the range changes or
+   Refresh is pressed.
 5. **TA5, nicotina admin document**, after nicotina's admin screens exist
    ([ARIADNE_CLIENT.md](ARIADNE_CLIENT.md)).
 6. **TA6, country policy** (section 7). Needs TA1's per-request geolocation only, so it can ship
