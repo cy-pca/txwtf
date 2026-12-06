@@ -29,7 +29,7 @@ from txwtf.core import (
 from txwtf.core import traffic
 from txwtf.core.db import SYSTEM_USER_ID, get_session
 from txwtf.core.errors import GroupError
-from txwtf.core.model import TrafficPoint1m, TrafficPoint10s
+from txwtf.core.model import TrafficPoint1h, TrafficPoint1m, TrafficPoint10s
 
 try:
     from txwtf_client import TxwtfClient
@@ -62,9 +62,24 @@ class _AppCase(unittest.IsolatedAsyncioTestCase):
         self.admin_headers = await self._headers(self.admin)
         # Read only the rows the tests seed: the app's own requests (this
         # login, the API calls) would otherwise be counted and, on a slow
-        # run, written into the windows the tests read.
+        # run, written into the windows the tests read. Where the request log
+        # flushes in the background (PostgreSQL, MySQL), a flush before this
+        # point may already have written gauge samples: clear them too.
+        counters = self._app._request_log_writer.traffic
         self._app._request_log_writer.traffic = None
+        if counters is not None:
+            async with counters._lock:  # let a write in progress finish
+                pass
+        await self._clear_traffic()
         self.now = datetime.now(timezone.utc)
+
+    async def _clear_traffic(self):
+        from sqlalchemy import delete
+
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
+            for model in (TrafficPoint10s, TrafficPoint1m, TrafficPoint1h):
+                await session.exec(delete(model))
+            await session.commit()
 
     async def asyncTearDown(self):
         await self._lifespan.__aexit__(None, None, None)
