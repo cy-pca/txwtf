@@ -395,6 +395,7 @@ def get_federation_router(
         request: Request,
         since: str = Query(None, description="ISO timestamp watermark"),
         limit: int = Query(prop.ANTI_ENTROPY_LIMIT),
+        types: str = Query(None, description="Comma-separated object types"),
     ):
         """Gossip sync: list Object-IDs received since a watermark so a peer can
         pull anything it missed during an outage."""
@@ -406,7 +407,14 @@ def get_federation_router(
             except FederationError as e:
                 raise _http_exc(e)
             since_dt = prop._parse_dt(since) if since else None
-            objects = await prop.list_objects_since(session, since_dt, limit=limit)
+            obj_types = (
+                [t.strip().lower() for t in types.split(",") if t.strip()]
+                if types
+                else None
+            )
+            objects = await prop.list_objects_since(
+                session, since_dt, limit=limit, obj_types=obj_types
+            )
             return {
                 "object_ids": [o.object_id for o in objects],
                 "watermark": (objects[-1].received_at.isoformat() if objects else None),

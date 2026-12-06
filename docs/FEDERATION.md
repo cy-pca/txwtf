@@ -17,6 +17,7 @@ design plan, threat model, and gap analysis are preserved in git history.
 - [Identity & discovery](#identity--discovery)
 - [Peers & the web of trust](#peers--the-web-of-trust)
 - [Content propagation & caching](#content-propagation--caching)
+- [Subscriptions and the federated timeline](#subscriptions-and-the-federated-timeline)
 - [Cross-domain value transfer](#cross-domain-value-transfer)
 - [Currency swaps](#currency-swaps)
 - [Reserve (correspondent) accounts](#reserve-correspondent-accounts)
@@ -65,7 +66,10 @@ curl -sS -X PUT https://tx.wtf/admin/federation/settings \
   -d '{"local_domain":"tx.wtf","enabled":true,"peering_policy":"allowlist"}'
 ```
 
-`peering_policy` is one of `open`, `allowlist`, or `closed`.
+`peering_policy` is one of `open`, `allowlist`, or `closed`. It is advertised
+in the descriptor; it does not register peers by itself. Under every policy a
+domain exchanges content only with peers an admin has registered and made
+`active` (see [Subscriptions and the federated timeline](#subscriptions-and-the-federated-timeline)).
 
 ## Identity & discovery
 
@@ -124,6 +128,85 @@ trust-scaled TTL, served stale within a grace window if the origin is
 unreachable, and evicted when cold. `Update`/`Delete` activities from an
 object's origin invalidate or refresh the cache (with an origin-authority
 guard). See the roadmap for details.
+
+## Subscriptions and the federated timeline
+
+Public posts made on one domain show up in the **federated timeline** of every
+peer that has it as an active peer. Three mechanisms carry them
+([txwtf/core/fed_feed.py](../txwtf/core/fed_feed.py)):
+
+1. **Push to subscribers.** A domain pushes a public post (and its edits and
+   deletes) through the durable outbox to each peer that holds a **feed
+   subscription** with it. Peers subscribe to each other automatically:
+   - when an admin registers a peer as `active` (or activates one, or changes
+     its `subscribed_categories`), this domain signs and sends
+     `POST /federation/subscribe` to the peer at once;
+   - the **sync job** resends it every tick until the peer accepts it, and
+     refreshes it once a day. The first attempt usually fails, because the
+     other side has not registered this domain yet (the peer answers 404); it
+     succeeds on the first tick after both sides have registered each other.
+   - suspending or blocking a peer withdraws the subscription
+     (`active: false`).
+
+   The sync job runs on the cluster leader every 300 seconds
+   (`TXWTF_FEDERATION_SYNC_JOB_INTERVAL`); the outbox drains every 30
+   (`TXWTF_FEDERATION_OUTBOX_JOB_INTERVAL`). The subscription asks for the
+   peer's `subscribed_categories` (all categories when empty). Only `push+pull` peers are subscribed to;
+   `pull-only` peers are only pulled from.
+2. **Pull (anti-entropy).** Each tick, the sync job also asks every active
+   peer above the trust floor for the post and reply Object-IDs it has
+   received since the last watermark (`GET /federation/anti-entropy?types=post,reply`),
+   fetches the ones this domain lacks (`GET /federation/object/{id}`), and
+   applies them through the normal inbound pipeline (signature, trust gate,
+   origin authority). That backfills a new peer and repairs pushes lost to an
+   outage. The watermark is the peer's own; each pull re-reads the 10 seconds
+   before it, because some databases store the timestamp to whole seconds.
+3. **Edits and deletes.** Editing a federated post sends an `Update`, and
+   deleting it sends a `Delete`, each naming the original `Create` by its
+   Object-ID (`ref`). The Object-ID of a post's `Create` is derived from the
+   post's id and creation time, so it can be named later without a lookup
+   table. A delete also stops this domain serving the post's body to peers.
+   A receiver applies them only when they come from the post's origin.
+
+What federates: **public** posts and replies that are not paid, not
+ephemeral and not reposts. Followers-only, group, private, unlisted, paid
+and disappearing posts stay home.
+
+**The federated timeline** (`GET /social/timeline/federated`, or
+`/social/timeline/federated/feed` without authentication) lists the public
+posts this domain has received from its peers, newest first by the origin's
+creation time (a future date is clamped to the time of receipt). It shows
+only posts from peers that are currently `active` and not `suspended`, so
+suspending, blocking or removing a peer hides its posts at once; deleted posts
+are dropped and edited posts show their latest text. Each item carries its
+origin domain, the author's `user@domain` address, `content`, a
+`content_html` rendered and sanitized **by this server** from the plain text
+(the peer's own HTML is never served, and `@mentions` link to the origin),
+and a `url` to the post on its home server. Page with `limit` and the
+response's `next_cursor`; `include_replies=true` adds replies and
+`origin=<domain>` limits it to one peer. In the SPA it is the feed's
+**Network** tab. Remote posts take no local reactions or replies.
+
+Checking a peering by hand:
+
+```bash
+# Subscribe now and pull what is missing (what the sync job does each tick).
+curl -sS -X POST https://tx.wtf/admin/federation/peers/peer.example/sync \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+The peer's row (`GET /admin/federation/peers/{domain}`) shows
+`subscribed_at`, `last_pulled_at`, `pull_watermark` and `last_sync_error`
+(for example `subscribe: HTTP 404: Unknown peer: tx.wtf` until the other side
+registers this domain).
+
+**Registering a peer** needs only its domain: when `federation_base_url` or
+`public_key` is left out of `POST /admin/federation/peers`, they are read
+from the peer's descriptor (`https://<domain>/.well-known/txwtf`) and its
+published key (`https://<domain>/federation/keys/<fingerprint>`, checked
+against the fingerprint). A descriptor for another domain, or one whose API
+base is on another host, is refused; the peer is still registered, with the
+reason in `last_sync_error`.
 
 ## Cross-domain value transfer
 
@@ -349,7 +432,9 @@ All endpoints below are mounted under `/admin/federation` and require the
 | `GET /peers/{domain}` | Peer detail + trust breakdown + behavior. |
 | `PATCH /peers/{domain}` | Update status / base trust / URL. |
 | `DELETE /peers/{domain}` | Remove a peer. |
-| `POST /peers/{domain}/probe` | Run an availability probe. |
+| `POST /peers/{domain}/probe` | Run an availability probe (fetches the peer's `/.well-known/txwtf`). |
+| `POST /peers/{domain}/subscribe` | Send (or refresh) this domain's feed subscription to the peer now. |
+| `POST /peers/{domain}/sync` | Subscribe, then pull the posts, edits and deletes this domain lacks. |
 | `POST /peers/{domain}/abuse` | Record an abuse report (lowers trust). |
 | `POST /peers/{domain}/rate-violation` | Record a rate violation. |
 | `GET`/`PUT /trust/edges` | List / upsert advisory peer-of-peer trust edges. |
@@ -418,7 +503,7 @@ signature from a registered, `active`, above-floor peer.
 | `POST /federation/subscribe` | Establish/refresh a feed subscription. |
 | `GET /federation/object/{id}` | Fetch a single object (pull / lazy cache). |
 | `GET /federation/thread/{id}` | Fetch a thread (root + replies). |
-| `GET /federation/anti-entropy` | Gossip sync since a watermark. |
+| `GET /federation/anti-entropy` | Gossip sync since a watermark (`since`, `limit`, optional `types`). |
 | `POST /federation/transfer` | Receive a signed cross-domain value transfer. |
 | `GET /federation/swap-rates` | List enabled published swap rates. |
 | `GET /federation/search` | Search this domain's local public content (rate-limited per peer). |
@@ -502,6 +587,16 @@ What it verifies:
 - **Authority.** A non-origin domain cannot mutate another domain's authoritative
   object — a foreign `Delete` is rejected with `403 FederationAuthorityViolation`
   while the object's own origin `Delete` tombstones it normally.
+
+[tests/test_federation_feed.py](../tests/test_federation_feed.py) boots two
+domains the same way but registers them as an admin would, with **no**
+pre-made subscriptions: they must subscribe to each other over signed HTTP
+(under both the `allowlist` and `open` policies, and after a first refusal
+while only one side knows the other), a public post made through one
+domain's API must reach the other's federated timeline, an edit must replace
+it and a delete must remove it, both by push and by pull (`pull-only`
+peering), and non-public posts and posts from suspended or blocked peers must
+not show.
 
 The search-plane and propagation primitives also have focused unit suites in
 [tests/test_federation_search.py](../tests/test_federation_search.py) and

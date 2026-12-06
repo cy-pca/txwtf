@@ -3389,6 +3389,21 @@ class FederatedPeer(SystemObject, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
 
+    # Feed sync state (txwtf/core/fed_feed.py). ``subscribed_at`` is when the
+    # peer last accepted our ``POST /federation/subscribe`` (NULL: never, or
+    # withdrawn). ``pull_watermark`` is the peer's own anti-entropy watermark,
+    # kept verbatim and sent back as ``since`` on the next pull.
+    subscribed_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    pull_watermark: Optional[str] = Field(
+        default=None, sa_type=String(64), max_length=64
+    )
+    last_pulled_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_sync_error: Optional[str] = Field(default=None, sa_type=Text())
+
     created_time: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
     )

@@ -859,6 +859,7 @@ async def _federate_local_activity(
     actor_user_id: int,
     payload: dict,
     ref: Optional[str] = None,
+    object_uuid: Optional[str] = None,
 ) -> None:
     """Best-effort: enqueue a locally-originated activity for federated push.
 
@@ -886,9 +887,21 @@ async def _federate_local_activity(
             actor=actor,
             payload=payload,
             ref=ref,
+            object_uuid=object_uuid,
         )
     except Exception as exc:  # noqa: BLE001 - federation must never break local ops
         logger.warning(f"Federation enqueue failed ({obj_type}): {exc}")
+
+
+def _post_federates(post: Post) -> bool:
+    """Whether a post is pushed to peers: public, not paid, not ephemeral and
+    not a repost (docs/FEDERATION.md#subscriptions-and-the-federated-timeline)."""
+    return (
+        post.visibility == PostVisibility.PUBLIC
+        and not post.is_paid_content
+        and not post.is_ephemeral
+        and post.repost_id is None
+    )
 
 
 async def create_post(
@@ -1111,26 +1124,17 @@ async def create_post(
     if emit_event:
         await _emit_post_created_event(session, post, mentioned_users)
 
-    # Federate public, non-paid, non-ephemeral posts to subscribed peers.
-    if (
-        visibility == PostVisibility.PUBLIC
-        and not is_paid_content
-        and not is_ephemeral
-        and repost_id is None
-    ):
+    # Federate public, non-paid, non-ephemeral posts to subscribed peers. The
+    # Object-ID is derived from the post so an edit or delete can name it.
+    if _post_federates(post):
+        from txwtf.core import fed_feed
+
         await _federate_local_activity(
             session,
             obj_type="reply" if reply_to_id else "post",
             actor_user_id=user_id,
-            payload={
-                "post_id": post.id,
-                "content": post.content,
-                "content_html": post.content_html,
-                "reply_to_id": reply_to_id,
-                "created_at": (
-                    post.created_at.isoformat() if post.created_at else None
-                ),
-            },
+            payload=fed_feed.post_payload(post),
+            object_uuid=fed_feed.post_object_uuid(post),
         )
 
     return post
@@ -1499,6 +1503,11 @@ async def update_post(
     if emit_event:
         await _emit_post_updated_event(post)
 
+    if content is not None and _post_federates(post):
+        from txwtf.core import fed_feed
+
+        await fed_feed.federate_post_update(session, post)
+
     return post
 
 
@@ -1566,6 +1575,11 @@ async def delete_post(
 
     if emit_event:
         await _emit_post_deleted_event(post)
+
+    if _post_federates(post):
+        from txwtf.core import fed_feed
+
+        await fed_feed.federate_post_delete(session, post)
 
     return True
 
