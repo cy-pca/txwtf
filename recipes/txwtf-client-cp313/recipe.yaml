@@ -4,7 +4,7 @@ recipe:
   # Released in step with txwtf; tests/test_version_consistency.py keeps this
   # equal to clients/python/pyproject.toml, and build.sh refuses a wheel of
   # any other version.
-  upstream_version: "0.7.0"
+  upstream_version: "0.7.1"
   cvc_revision: 1
 
   maintainer: "CyberPC Angel, LLC"
@@ -13,7 +13,7 @@ recipe:
   license: "MIT"
   tags: [python, source, txwtf]
   description: >-
-    txwtf-client 0.7.0 for CPython 3.13: the async Python client for the txwtf
+    txwtf-client 0.7.1 for CPython 3.13: the async Python client for the txwtf
     API (module txwtf_client), with WebSocket event streams. Built from this
     repository's clients/python with the prefix's own CPython 3.13; the cp313
     column of txwtf-client-cp311/-cp312/-cp313.

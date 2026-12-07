@@ -3728,7 +3728,7 @@ markers = {main = "python_version == \"3.10\"", cvcpkg = "<empty>", dev = "pytho
 
 [[package]]
 name = "txwtf-client"
-version = "0.7.0"
+version = "0.7.1"
 description = "Async Python client for the txwtf API"
 optional = false
 python-versions = ">=3.10,<3.14"

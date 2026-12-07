@@ -39,8 +39,8 @@ You need:
   [install guide](https://github.com/cy-pca/cvcpkg/blob/master/docs/pypi-install.md).
 
 ```bash
-cvcpkg install cy-pca/txwtf-cp312==0.7.0 --org cy-pca --prefix ./txwtf-0.7.0
-./txwtf-0.7.0/bin/python3.12 -I -m txwtf version
+cvcpkg install cy-pca/txwtf-cp312==0.7.1 --org cy-pca --prefix ./txwtf-0.7.1
+./txwtf-0.7.1/bin/python3.12 -I -m txwtf version
 ```
 
 The prefix holds CPython 3.12, every runtime dependency and txwtf itself. Under
@@ -60,7 +60,7 @@ These are not in the bundle and must be provided by the operator:
   allow it to be redistributed.
 
 Other projects get the client the same way. For example,
-`cvcpkg install cy-pca/txwtf-client-cp312==0.7.0 --org cy-pca --prefix ./deps`
+`cvcpkg install cy-pca/txwtf-client-cp312==0.7.1 --org cy-pca --prefix ./deps`
 installs it with httpx and websockets.
 
 ## How dependencies are locked
