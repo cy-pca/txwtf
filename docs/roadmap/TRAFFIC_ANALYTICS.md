@@ -1,6 +1,7 @@
 # Traffic Analytics
 
-> **Status: planned, not started.** Requested by the owner on 2026-11-15: traffic analytics
+> **Status: done (2026-12), shipping in v0.7.0.** TA1-TA7 are built; see [Milestones](#milestones).
+> Requested by the owner on 2026-11-15: traffic analytics
 > belong in txwtf itself, and on its roadmap. They will be picked up alongside the analytics of
 > [cy-pca/sublevels](https://github.com/cy-pca/sublevels) (its `docs/ROADMAP.md`, decisions
 > D11-D14, merged as cy-pca/sublevels#4), and the two should share series names, downsampling
@@ -275,28 +276,28 @@ Addresses and locations are personal data. Before this ships:
 2. **TA2, series and rollups.** In-memory counters, the 10 s flush, cross-node merge, the
    `traffic_series` table, the rollup job, the three retention types, and `request_logs` cut to
    30 days. Tested on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2 (section 9).
-   *Done in part (2026-12):* the counters, the 10 s flush, the cross-node merge (insert-only rows
+   *Done (2026-12):* the counters, the 10 s flush, the cross-node merge (insert-only rows
    that readers and the rollup sum, so no shared state), one table per tier, the leader-only
    rollup job with a watermark, the three retention types (purged hourly by the rollup job, as
    the app doesn't start the general retention job), `request_logs` cut to 30 days, and
    `read_series` for TA3. Series: `requests`, `latency_ms`, `bytes.in`/`bytes.out`,
    `requests.geo` (country), `ws.sessions`, `connections.live` (WebSocket), `logins`, `refusals`
    (`rate_limit`, `country`, `auth`) and `sessions.active`; see
-   [STATISTICS.md](../STATISTICS.md#traffic-series). Still open:
-   - `ws.messages` (with the live push);
-   - the series names are the section 2 proposal, not yet settled with sublevels;
-   - tested on SQLite in the unit lane, on Docker's `postgres:16` in the PostgreSQL and SeaweedFS
-     lanes, and on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2 in the traffic lane (section 9).
-     Valkey isn't needed for the series, since nodes merge through the table;
-   *Finished (2026-12):* a latency histogram on every point, with p50, p95 and p99 at any tier;
+   [STATISTICS.md](../STATISTICS.md#traffic-series). Then (cy-pca/txwtf#32, #34): a latency
+   histogram on every point, with p50, p95 and p99 at any tier;
    `requests.geo{country, region}` with ISO 3166-2 regions (kept in the 10 s tier too, whose
    two-day retention bounds it); `clients{family}` from the User-Agent, with the SDK naming
    itself `txwtf-client/<version>`; the `tls` label on requests and WebSocket sessions;
    `federation.activities` and `federation.peers.live`; a country refusal at login counted as
    `country`, and the OIDC provider's sign-in and device pages as logins; and a backfill of
-   the minute and hour tiers from the request log, so its 30-day default loses nothing.
+   the minute and hour tiers from the request log, so its 30-day default loses nothing; and
+   `ws.messages{direction, kind}` (with TA3's live push). The series names are settled as
+   section 2's (see [Decisions](#decisions)). Tested on SQLite in the unit lane, on Docker's
+   `postgres:16` in the PostgreSQL and SeaweedFS lanes, and on cvcpkg's PostgreSQL 18.4 and
+   Valkey 9.1.2 in the traffic lane (section 9, cy-pca/txwtf#33). Valkey isn't needed for the
+   series, since nodes merge through the table.
 3. **TA3, admin API** and SDK methods, with tests on SQLite and PostgreSQL.
-   *Done in part (2026-12):* `GET /admin/traffic/live`, `/series` and `/top` under a new
+   *Done (2026-12):* `GET /admin/traffic/live`, `/series` and `/top` under a new
    `StatsTrafficView` permission (there is no `analytics_admin` group; the admin and site admin
    groups hold it), typed responses, and `client.traffic` in the SDK (with the country policy).
    Reads stitch the tiers at the rollup watermarks. `connections.live` carries a `node` label,
@@ -308,7 +309,7 @@ Addresses and locations are personal data. Before this ships:
    ([STATISTICS.md](../STATISTICS.md#live-push)). Tested on SQLite, on `postgres:16` in the
    integration lanes, and on cvcpkg's PostgreSQL 18.4 in the traffic lane (section 9).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
-   *Done in part (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
+   *Done (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
    accounts holding `StatsTrafficView`. Live tiles from `/admin/traffic/live` polled every 10 s
    while the tab is open; charts of `requests` by status class (per second), `latency_ms` (average
    and peak), `bytes.in`/`bytes.out` (per second) and `connections.live` per node over 1 h, 24 h,
@@ -316,17 +317,21 @@ Addresses and locations are personal data. Before this ships:
    refusal reason and login method over the same range. `frontend/playwright/traffic-admin.spec.js`
    covers it against a stubbed API. While the tab is open it subscribes to `traffic.live` over
    the events socket: each push updates the tiles and adds its minute to the charts, and the
-   10 s poll reads only when no push has come for 15 s. Still open: nothing for TA4; a range
-   change or Refresh still rereads the whole history.
+   10 s poll reads only when no push has come for 15 s. A range change or Refresh still rereads
+   the whole history.
 5. **TA5, nicotina admin document**, after nicotina's admin screens exist
    ([ARIADNE_CLIENT.md](ARIADNE_CLIENT.md)).
+   *Done (2026-12):* a Traffic part in nicotina's admin screens (cy-pca/nicotina#65) reading
+   `/admin/traffic/live`, `/series` and `/top`; a Stats view of `/stats/public` for anyone
+   signed in (cy-pca/nicotina#68), and the same figures from the sign-in form before signing in
+   (cy-pca/nicotina#71).
 6. **TA6, country policy** (section 7). Needs TA1's per-request geolocation only, so it can ship
    before TA2.
    *Done (2026-12):* the policy, its middleware, the login rule, the exemptions, the admin API and
    the SPA settings tab, as section 7 describes.
 7. **TA7, public stats** (section 8): `/stats/public`, the HyperLogLog counts and the public page.
    Needs TA2.
-   *Done in part (2026-12):* `GET /stats/public` (rates, live connections and users online,
+   *Done (2026-12):* `GET /stats/public` (rates, live connections and users online,
    countries over the last day and week with shares, requests per day for 30 days), on its own
    rate-limit tier and cached 60 s; the distinct-client rule with a Valkey HyperLogLog per
    country and hour, or in-process sets without Valkey, and the threshold as a setting
@@ -334,20 +339,23 @@ Addresses and locations are personal data. Before this ships:
    (`TrafficPublicStatsGet`/`Set`): off, hidden sections, threshold, how many countries; the
    public page at `/app/public-stats`; SDK methods. See
    [STATISTICS.md](../STATISTICS.md#public-stats). "Users online" is accounts with a request in
-   the last 5 minutes. Regions are listed too (2026-12), each needing `min_clients` distinct
-   clients of its own. Still open: field names shared with sublevels' public live count (D14),
-   and nicotina showing the figures.
+   the last 5 minutes. Regions are listed too, each needing `min_clients` distinct clients of
+   its own. sublevels' public live count (`GET /stats/live`, D14) uses the same field names
+   where they mean the same (`generated_at`, `live.connections`, `live.users_online`, and
+   per-country `share` as a fraction; cy-pca/sublevels#146); it lists every country, as its P11
+   decided, counting users rather than requests. nicotina shows the figures (TA5).
 
-TA1 is useful on its own. TA2 and the series names are the part to settle with sublevels' M2
-analytics work (its D14).
+All seven milestones are done as of 2026-12 and ship in v0.7.0. Possible next steps, none
+planned: the time-series extension (see Decisions), and charts that append instead of rereading
+on a range change.
 
 ## Decisions
 
 The owner's answers of 2026-11-15:
 
-- **Series names: txwtf's** (owner, 2026-12-05). Section 2 is the shared list. sublevels renames
-  its P11 series where they overlap, keeping protocol-only series of its own, and its specs cite
-  this section.
+- **Series names: txwtf's** (owner, 2026-12-05). Section 2 is the shared list. sublevels renamed
+  its P11 series where they overlap (cy-pca/sublevels#146), keeping protocol-only series of its
+  own, and its specs cite this section.
 - **Storage: a plain table.** A PostgreSQL time-series extension (TimescaleDB) is welcome if it
   doesn't make the deploy much more complex. With the databases from cvcpkg (section 9), it is a
   `timescaledb` recipe in cy-pca/cvcpkg, built against `postgresql-server` 18.4 with its
