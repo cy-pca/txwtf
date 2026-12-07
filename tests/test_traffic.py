@@ -65,6 +65,7 @@ class TestCounting(unittest.TestCase):
                 ("bytes.in", "group=social,proto=http"),
                 ("bytes.out", "group=social,proto=http"),
                 ("requests.geo", "country=NL"),
+                ("clients", "family=other"),
             },
         )
         out = c._buckets[(T0, "bytes.out", "group=social,proto=http")]

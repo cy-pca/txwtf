@@ -1252,6 +1252,90 @@ def get_federation_outbox_job_manager() -> Optional[FederationOutboxJobManager]:
     return _federation_outbox_job_manager
 
 
+# ==================== Federation Feed Sync Job ====================
+
+
+class FederationSyncJobManager(BaseJobManager):
+    """Keeps feed subscriptions with peers and pulls what pushes missed.
+
+    Each tick, for every active peer above the trust floor: (re)sends our
+    subscription when the peer has not accepted one yet or it is a day old,
+    then pulls the public posts, edits and deletes we lack from the peer's
+    anti-entropy listing (:mod:`txwtf.core.fed_feed`). Runs only on the
+    leader.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 300,
+        initial_delay_seconds: int = 30,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="federation_sync",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core import federation as fed
+        from txwtf.core import fed_feed
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            if not await fed.is_federation_enabled(session):
+                return {"ran": False, "reason": "federation_disabled"}
+            summary = await fed_feed.sync_all_peers(session)
+
+        if summary.get("subscribed") or summary.get("accepted"):
+            logger.info(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"peers={summary.get('peers')} "
+                f"subscribed={summary.get('subscribed')} "
+                f"accepted={summary.get('accepted')}"
+            )
+        summary.pop("results", None)
+        return {"ran": True, **summary}
+
+
+_federation_sync_job_manager: Optional[FederationSyncJobManager] = None
+
+
+async def start_federation_sync_job(
+    engine: AsyncEngine,
+    interval_seconds: int = 300,
+    initial_delay_seconds: int = 30,
+) -> FederationSyncJobManager:
+    """Start the global federation feed sync job."""
+    global _federation_sync_job_manager
+    if _federation_sync_job_manager is not None:
+        await _federation_sync_job_manager.stop()
+    _federation_sync_job_manager = FederationSyncJobManager(
+        engine,
+        interval_seconds=interval_seconds,
+        initial_delay_seconds=initial_delay_seconds,
+    )
+    await _federation_sync_job_manager.start()
+    return _federation_sync_job_manager
+
+
+async def stop_federation_sync_job() -> None:
+    """Stop the global federation feed sync job."""
+    global _federation_sync_job_manager
+    if _federation_sync_job_manager is not None:
+        await _federation_sync_job_manager.stop()
+        _federation_sync_job_manager = None
+
+
+def get_federation_sync_job_manager() -> Optional[FederationSyncJobManager]:
+    return _federation_sync_job_manager
+
+
 # ==================== Federation Reserve Reconciliation Job ====================
 
 
@@ -1418,8 +1502,11 @@ class TrafficRollupJobManager(BaseJobManager):
     Every minute, on the leader only: folds complete minutes of
     ``traffic_point_10s`` into ``traffic_point_1m`` and complete hours of
     ``traffic_point_1m`` into ``traffic_point_1h``, and samples
-    ``sessions.active`` (live, unexpired sessions) as a 10 s point. Each
-    rollup keeps a watermark, so a bucket is folded once even across restarts.
+    ``sessions.active`` (live, unexpired sessions) and
+    ``federation.peers.live`` as 10 s points. Each rollup keeps a watermark,
+    so a bucket is folded once even across restarts. Until it is done, each
+    run first folds a chunk of the request log from before the series began
+    into the minute and hour tiers (:func:`txwtf.core.traffic.backfill_from_request_logs`).
     Once an hour it also purges each tier by its retention setting
     (``traffic_10s``, ``traffic_1m``, ``traffic_1h``); the general retention
     job isn't started by the app, and the 10 s tier must not grow unbounded.
@@ -1443,6 +1530,7 @@ class TrafficRollupJobManager(BaseJobManager):
         )
         self.purge_interval_seconds = 3600
         self._last_purge: Optional[datetime] = None
+        self._backfill_done = False
 
     async def _purge(self) -> Dict[str, Any]:
         from txwtf.core.retention import purge_old_data
@@ -1464,15 +1552,26 @@ class TrafficRollupJobManager(BaseJobManager):
     async def _execute_job(self) -> Dict[str, Any]:
         from txwtf.core import traffic
 
+        backfill: Dict[str, Any] = {"rows": 0, "done": True}
+        if not self._backfill_done:
+            counters = traffic.get_traffic_counters()
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+                backfill = await traffic.backfill_from_request_logs(
+                    session, groups=counters.groups if counters else ()
+                )
+            self._backfill_done = backfill["done"]
         async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
             minutes = await traffic.rollup(session, "10s", "1m")
             hours = await traffic.rollup(
                 session, "1m", "1h", margin=timedelta(minutes=2)
             )
             active = await traffic.sample_active_sessions(session)
+            peers = await traffic.sample_federation_peers(session)
         return {
+            "backfill": backfill,
             "minute_points": minutes,
             "hour_points": hours,
             "sessions_active": active,
+            "federation_peers_live": peers,
             "purged": await self._purge(),
         }

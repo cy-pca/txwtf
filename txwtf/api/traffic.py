@@ -211,7 +211,10 @@ def get_traffic_router(
     async def get_traffic_top(
         by: str = Query(
             ...,
-            description="group, country, status_class, refusal_reason or login_method",
+            description=(
+                "group, country, region, client, status_class, refusal_reason "
+                "or login_method"
+            ),
         ),
         hours: int = Query(24, ge=1, le=MAX_TOP_HOURS),
         limit: int = Query(10, ge=1, le=100),
@@ -223,8 +226,6 @@ def get_traffic_router(
         """
         if by not in traffic.TOP_BY:
             detail = f"by must be one of {', '.join(traffic.TOP_BY)}"
-            if by == "client":
-                detail += " (the clients series isn't collected yet)"
             raise HTTPException(status_code=400, detail=detail)
         to = datetime.now(timezone.utc)
         frm = to - timedelta(hours=hours)

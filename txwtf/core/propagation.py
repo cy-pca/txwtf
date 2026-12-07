@@ -71,6 +71,10 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _aware(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
@@ -226,12 +230,16 @@ async def list_objects_since(
     since: Optional[datetime] = None,
     *,
     limit: int = ANTI_ENTROPY_LIMIT,
+    obj_types: Optional[List[str]] = None,
 ) -> List[FederatedObject]:
-    """List recently-received objects for anti-entropy gossip catch-up."""
+    """List recently-received objects for anti-entropy gossip catch-up,
+    optionally only those of ``obj_types``."""
     limit = max(1, min(int(limit), ANTI_ENTROPY_LIMIT))
     stmt = select(FederatedObject)
     if since is not None:
         stmt = stmt.where(FederatedObject.received_at > since)
+    if obj_types:
+        stmt = stmt.where(FederatedObject.obj_type.in_(list(obj_types)))
     stmt = stmt.order_by(FederatedObject.received_at).limit(limit)
     return list((await session.exec(stmt)).all())
 
@@ -364,6 +372,39 @@ async def process_inbound(
     local_domain: str,
     do_commit: bool = True,
 ) -> Dict[str, Any]:
+    """Run the full inbound pipeline (:func:`_process_inbound`) and count it.
+
+    Each envelope is one ``federation.activities{direction=in}`` event in the
+    traffic series, with its ``status`` (``accepted``, ``duplicate``,
+    ``loop``) or ``refused`` as the result and the signing peer's domain.
+    """
+    peer_domain = None
+    try:
+        sig = envelope.get("signature") if isinstance(envelope, dict) else None
+        if isinstance(sig, dict) and "key_id" in sig:
+            peer_domain = fed.signer_domain_from_key_id(sig["key_id"])
+    except Exception:
+        peer_domain = None
+    from txwtf.core.traffic import observe_federation
+
+    try:
+        result = await _process_inbound(
+            session, envelope, local_domain=local_domain, do_commit=do_commit
+        )
+    except Exception:
+        observe_federation("in", "refused", peer_domain)
+        raise
+    observe_federation("in", str(result.get("status") or "accepted"), peer_domain)
+    return result
+
+
+async def _process_inbound(
+    session: AsyncSession,
+    envelope: Dict[str, Any],
+    *,
+    local_domain: str,
+    do_commit: bool = True,
+) -> Dict[str, Any]:
     """Run the full inbound pipeline for a received envelope.
 
     Returns a result dict with a ``status`` of ``accepted``/``duplicate``/
@@ -455,7 +496,18 @@ async def process_inbound(
     stored = await store_object(session, envelope, is_local=False, do_commit=False)
     # Stamp a trust-scaled cache TTL on the freshly-cached remote object.
     fed_cache.apply_cache_metadata(stored, peer.effective_trust)
+    # The federated timeline orders by origin_created_at; a date in the future
+    # would pin a post to the top.
+    now = _now()
+    if stored.origin_created_at is not None and (
+        _aware(stored.origin_created_at) > now
+    ):
+        stored.origin_created_at = now
     session.add(stored)
+    # A pull can deliver an origin's Delete before the Create it names.
+    from txwtf.core import fed_feed
+
+    await fed_feed.apply_earlier_delete(session, stored)
     peer.last_seen_at = _now()
     session.add(peer)
 

@@ -334,4 +334,50 @@ describe('TxwtfWebSocket ticket authentication', () => {
     expect(text).not.toContain(TOKEN);
     issued.forEach((ticket) => expect(text).not.toContain(ticket));
   });
+
+  // traffic.live (docs/STATISTICS.md#live-push): subscribed on the open
+  // socket, kept across reconnects, and dispatched by its message type.
+  it('subscribes on the open socket and again on every reconnect', async () => {
+    const connecting = ws.connect(['events.public']);
+    await flushPromises();
+    lastSocket().accept();
+    lastSocket().confirm();
+    await connecting;
+
+    ws.subscribe('traffic.live');
+    expect(lastSocket().sent.map((m) => JSON.parse(m))).toEqual([
+      { type: 'subscribe', channel: 'traffic.live' },
+    ]);
+    const pushes = [];
+    ws.on('traffic.live', (message) => pushes.push(message.data));
+    lastSocket().onmessage({
+      data: JSON.stringify({ type: 'traffic.live', data: { requests: 5 } }),
+    });
+    expect(pushes).toEqual([{ requests: 5 }]);
+
+    lastSocket().serverClose(1006);
+    jest.advanceTimersByTime(1000);
+    await flushPromises();
+    expect(queryOf(lastSocket()).get('channels')).toBe('events.public,traffic.live');
+  });
+
+  it('forgets a channel on unsubscribe, or when the server drops it', async () => {
+    ws.subscribe('traffic.live');  // no socket yet: only remembered
+    const connecting = ws.connect(['events.public', 'traffic.live']);
+    await flushPromises();
+    lastSocket().accept();
+    lastSocket().confirm();
+    await connecting;
+
+    ws.unsubscribe('traffic.live');
+    expect(JSON.parse(lastSocket().sent[0])).toEqual({ type: 'unsubscribe', channel: 'traffic.live' });
+    ws.subscribe('traffic.live');
+    lastSocket().onmessage({
+      data: JSON.stringify({ type: 'unsubscribed', channel: 'traffic.live', reason: 'permission' }),
+    });
+    lastSocket().serverClose(1006);
+    jest.advanceTimersByTime(1000);
+    await flushPromises();
+    expect(queryOf(lastSocket()).get('channels')).toBe('events.public');
+  });
 });

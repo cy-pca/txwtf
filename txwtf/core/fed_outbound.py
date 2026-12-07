@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from txwtf.core import federation as fed
 from txwtf.core import propagation as prop
 from txwtf.core.model import FederatedObject, FederationOutbox
+from txwtf.core.traffic import observe_federation
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +214,9 @@ async def drain_outbox(
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
 
+        observe_federation(
+            "out", "delivered" if ok else "failed", getattr(peer, "domain", None)
+        )
         if ok:
             row.status = STATUS_DELIVERED
             row.delivered_time = _now()

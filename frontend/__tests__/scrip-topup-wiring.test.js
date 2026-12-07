@@ -8,7 +8,9 @@
  * - /app/topup must round-trip through urlToScreen/screenToUrl.
  * - The SPA must subscribe to the channel and event type the backend uses
  *   for balance changes (txwtf/core/events.py: emit_bank_event publishes
- *   EventType.BANK_BALANCE_CHANGED on events.bank.<user_id>).
+ *   EventType.BANK_BALANCE_CHANGED on events.bank.<user_id>). Those come
+ *   from frontend/fixtures/events.json, which the backend's
+ *   tests/test_events_fixture.py exports and keeps current.
  * - A balance change while on the top-up screen refreshes its balance.
  */
 
@@ -18,7 +20,8 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
 const APP_JS = fs.readFileSync(path.join(ROOT, 'txwtf', 'static', 'js', 'app.js'), 'utf8');
 const TOPUP_JS = fs.readFileSync(path.join(ROOT, 'txwtf', 'static', 'js', 'topup.js'), 'utf8');
-const EVENTS_PY = fs.readFileSync(path.join(ROOT, 'txwtf', 'core', 'events.py'), 'utf8');
+const EVENTS = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'events.json'), 'utf8'));
 
 /**
  * Return the source of a top-level `function name(...)` in app.js. Top-level
@@ -45,15 +48,14 @@ function loadAppFunctions(names, globals) {
 }
 
 function backendEventType(constName) {
-    const m = new RegExp(`${constName} = "([^"]+)"`).exec(EVENTS_PY);
-    if (!m) throw new Error(`${constName} not found in events.py`);
-    return m[1];
+    const value = EVENTS.event_types[constName];
+    if (!value) throw new Error(`${constName} not found in events.json`);
+    return value;
 }
 
 function backendBankChannelPrefix() {
-    const start = EVENTS_PY.indexOf('async def emit_bank_event(');
-    const m = /channel=f"(events\.bank)\.\{user_id\}"/.exec(EVENTS_PY.slice(start));
-    if (start < 0 || !m) throw new Error('emit_bank_event channel not found in events.py');
+    const m = /^(.+)\.\{user_id\}$/.exec(EVENTS.channels.bank || '');
+    if (!m) throw new Error('bank channel not found in events.json');
     return m[1];
 }
 
