@@ -30,6 +30,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import logging
 
 import httpx
+from sqlalchemy import or_
 from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -174,6 +175,39 @@ def advance_envelope(envelope: Dict[str, Any], local_domain: str) -> Dict[str, A
 # ---------------------------------------------------------------------------
 
 
+# What a peer may read through the pull endpoints (``/federation/anti-entropy``,
+# ``/federation/object`` and ``/federation/thread``): public posts, replies and
+# reactions, including their ``Update``/``Delete`` activities. Everything else
+# in the object store (E2EE DM envelopes, targeted objects, any other type a
+# peer delivered) stays with the peers it was addressed to.
+PULL_OBJECT_TYPES = ("post", "reply", "reaction")
+PUBLIC_AUDIENCE_JSON = json.dumps(["public"])
+
+
+def _pull_servable_clauses(obj_types: Optional[List[str]] = None) -> list:
+    types = [t for t in (obj_types or PULL_OBJECT_TYPES) if t in PULL_OBJECT_TYPES]
+    return [
+        FederatedObject.obj_type.in_(types),
+        or_(
+            FederatedObject.audience.is_(None),
+            FederatedObject.audience == PUBLIC_AUDIENCE_JSON,
+        ),
+        FederatedObject.is_deleted == False,  # noqa: E712
+        FederatedObject.envelope.is_not(None),
+    ]
+
+
+def is_pull_servable(obj: Optional[FederatedObject]) -> bool:
+    """Whether ``obj`` may be served to a peer that pulls it."""
+    return bool(
+        obj is not None
+        and obj.obj_type in PULL_OBJECT_TYPES
+        and obj.audience in (None, PUBLIC_AUDIENCE_JSON)
+        and not obj.is_deleted
+        and obj.envelope
+    )
+
+
 async def get_object(
     session: AsyncSession, object_id: str
 ) -> Optional[FederatedObject]:
@@ -233,13 +267,12 @@ async def list_objects_since(
     obj_types: Optional[List[str]] = None,
 ) -> List[FederatedObject]:
     """List recently-received objects for anti-entropy gossip catch-up,
-    optionally only those of ``obj_types``."""
+    optionally only those of ``obj_types``. Lists only what
+    :func:`is_pull_servable` allows."""
     limit = max(1, min(int(limit), ANTI_ENTROPY_LIMIT))
-    stmt = select(FederatedObject)
+    stmt = select(FederatedObject).where(*_pull_servable_clauses(obj_types))
     if since is not None:
         stmt = stmt.where(FederatedObject.received_at > since)
-    if obj_types:
-        stmt = stmt.where(FederatedObject.obj_type.in_(list(obj_types)))
     stmt = stmt.order_by(FederatedObject.received_at).limit(limit)
     return list((await session.exec(stmt)).all())
 
@@ -247,11 +280,12 @@ async def list_objects_since(
 async def list_thread_replies(
     session: AsyncSession, root_object_id: str, *, limit: int = ANTI_ENTROPY_LIMIT
 ) -> List[FederatedObject]:
-    """List objects that reference ``root_object_id`` as their parent (``ref``)."""
+    """List objects that reference ``root_object_id`` as their parent (``ref``),
+    only those :func:`is_pull_servable` allows."""
     limit = max(1, min(int(limit), ANTI_ENTROPY_LIMIT))
     stmt = (
         select(FederatedObject)
-        .where(FederatedObject.ref == root_object_id)
+        .where(FederatedObject.ref == root_object_id, *_pull_servable_clauses())
         .order_by(FederatedObject.received_at)
         .limit(limit)
     )

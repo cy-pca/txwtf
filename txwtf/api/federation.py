@@ -367,7 +367,8 @@ def get_federation_router(
             except FederationError as e:
                 raise _http_exc(e)
             obj = await prop.get_object(session, object_id)
-            if obj is None or not obj.envelope:
+            # Non-public objects answer exactly like missing ones.
+            if not prop.is_pull_servable(obj):
                 raise HTTPException(status_code=404, detail="Unknown object")
             return JSONResponse(content=json.loads(obj.envelope))
 
@@ -382,12 +383,12 @@ def get_federation_router(
             except FederationError as e:
                 raise _http_exc(e)
             root = await prop.get_object(session, object_id)
-            if root is None:
+            if not prop.is_pull_servable(root):
                 raise HTTPException(status_code=404, detail="Unknown object")
             replies = await prop.list_thread_replies(session, object_id)
             return {
-                "root": json.loads(root.envelope) if root.envelope else None,
-                "replies": [json.loads(r.envelope) for r in replies if r.envelope],
+                "root": json.loads(root.envelope),
+                "replies": [json.loads(r.envelope) for r in replies],
             }
 
     @router.get("/federation/anti-entropy")
@@ -398,7 +399,8 @@ def get_federation_router(
         types: str = Query(None, description="Comma-separated object types"),
     ):
         """Gossip sync: list Object-IDs received since a watermark so a peer can
-        pull anything it missed during an outage."""
+        pull anything it missed during an outage. Lists only public posts,
+        replies and reactions (:data:`propagation.PULL_OBJECT_TYPES`)."""
         path = "/federation/anti-entropy"
         async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
