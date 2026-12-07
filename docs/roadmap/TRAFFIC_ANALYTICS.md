@@ -232,12 +232,16 @@ Packages on cvcpkg.org, checked 2026-11-15 (linux x86_64 and arm64):
 | SQLite (single-node instances, unit tests) | `sqlite` | 3.49.1+cvc.6 |
 | MySQL dialect | `mariadb-server` | 11.4.13+cvc.1 |
 
-- Traffic analytics is built and tested against these versions, not the Docker images. TA2's
-  rollup and retention tests run on cvcpkg's PostgreSQL 18.4 and Valkey, in the systemd rehearsal
-  or a lane like it.
-- CI's integration lanes still start their databases from Docker images (`mysql:8.0` and the
-  Valkey image in `ci.yaml`, and PostgreSQL through compose). Moving them to the cvcpkg packages
-  belongs to the hermetic-deploy work. The traffic lanes start on cvcpkg either way.
+- Traffic analytics is built and tested against these versions, not only the Docker images.
+  The `Integration Tests (traffic, cvcpkg PostgreSQL 18.4)` lane in `ci.yaml` installs
+  `postgresql-server`/`postgresql-client` 18.4 and `valkey` 9.1.2 from cvcpkg.org, starts them as
+  the runner's user (`.github/scripts/cvcpkg-test-services.sh`), and runs `tests/test_traffic.py`,
+  `tests/test_traffic_api.py` and `tests/test_public_stats.py` on them, with the same trigger as the
+  other integration lanes (master pushes, or a PR labelled `run-integration`).
+- CI's other integration lanes still start their databases from Docker images (`mysql:8.0` and
+  the Valkey image in `ci.yaml`, and `postgres:16` through compose); the PostgreSQL and SeaweedFS
+  lanes run the whole suite there, the traffic tests included. Moving them to the cvcpkg packages
+  belongs to the hermetic-deploy work.
 - Prod still runs `postgres:16-alpine` until the cutover. Going from 16 to 18.4 needs a dump and
   restore (or `pg_upgrade`) in a downtime window, already an open item in the txwtf workstream.
   Nothing here depends on 18-only features, so TA1 can ship before the cutover.
@@ -281,8 +285,9 @@ Addresses and locations are personal data. Before this ships:
    [STATISTICS.md](../STATISTICS.md#traffic-series). Still open:
    - `ws.messages` (with the live push);
    - the series names are the section 2 proposal, not yet settled with sublevels;
-   - tested on SQLite only; the PostgreSQL 18.4 lane is not run yet. Valkey isn't needed, since
-     nodes merge through the table;
+   - tested on SQLite in the unit lane, on Docker's `postgres:16` in the PostgreSQL and SeaweedFS
+     lanes, and on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2 in the traffic lane (section 9).
+     Valkey isn't needed for the series, since nodes merge through the table;
    *Finished (2026-12):* a latency histogram on every point, with p50, p95 and p99 at any tier;
    `requests.geo{country, region}` with ISO 3166-2 regions (kept in the 10 s tier too, whose
    two-day retention bounds it); `clients{family}` from the User-Agent, with the SDK naming
@@ -300,8 +305,8 @@ Addresses and locations are personal data. Before this ships:
    the client mix. The live push is the `traffic.live` channel on `/ws/events`: the live figures
    every 10 s to sockets whose user holds `StatsTrafficView`, from a task per socket, with
    `ws.messages{direction, kind}` counted there too
-   ([STATISTICS.md](../STATISTICS.md#live-push)). Still open: tests on PostgreSQL (SQLite only so
-   far).
+   ([STATISTICS.md](../STATISTICS.md#live-push)). Tested on SQLite, on `postgres:16` in the
+   integration lanes, and on cvcpkg's PostgreSQL 18.4 in the traffic lane (section 9).
 4. **TA4, SPA Traffic tab** with Playwright coverage.
    *Done in part (2026-12):* a Traffic tab in Site Settings, next to Country Policy, shown to
    accounts holding `StatsTrafficView`. Live tiles from `/admin/traffic/live` polled every 10 s
