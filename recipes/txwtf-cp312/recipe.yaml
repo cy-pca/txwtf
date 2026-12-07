@@ -3,7 +3,7 @@ recipe:
   name: txwtf-cp312
   # tests/test_version_consistency.py keeps this equal to pyproject.toml, and
   # build.sh refuses a wheel of any other version.
-  upstream_version: "0.6.0"
+  upstream_version: "0.7.0"
   cvc_revision: 1
 
   maintainer: "CyberPC Angel, LLC"
@@ -12,7 +12,7 @@ recipe:
   license: "MIT"
   tags: [python, source, txwtf, server]
   description: >-
-    txwtf 0.6.0 for CPython 3.12: the atx crypto club web application (FastAPI
+    txwtf 0.7.0 for CPython 3.12: the atx crypto club web application (FastAPI
     backend, `txwtf` CLI, alembic migrations), with the optional features the
     production image installs (postgres, s3, mail, geo, perf). Built from this
     repository with the prefix's own CPython 3.12; every Python dependency is
