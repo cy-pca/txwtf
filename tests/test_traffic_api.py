@@ -29,7 +29,7 @@ from txwtf.core import (
 from txwtf.core import traffic
 from txwtf.core.db import SYSTEM_USER_ID, get_session
 from txwtf.core.errors import GroupError
-from txwtf.core.model import TrafficPoint1h, TrafficPoint1m, TrafficPoint10s
+from txwtf.core.model import TrafficPoint1m, TrafficPoint10s
 
 try:
     from txwtf_client import TxwtfClient
@@ -54,32 +54,23 @@ class _AppCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_test_database()
         self._app = create_app()
+        # Read only the rows the tests seed. The app's own requests (the
+        # login below, the API calls) would otherwise be counted, and every
+        # request-log flush samples connections.live; where the log flushes
+        # in the background (every 2 s on PostgreSQL and MySQL), a flush
+        # that crossed a 10 s boundary during setup wrote those rows into
+        # the windows the tests read. Detached before the lifespan starts,
+        # the counters are never flushed, so no write can be in flight.
+        # (Background jobs, the rollup's sessions.active sample included,
+        # are off in tests: TXWTF_DISABLE_BG_JOBS in conftest.py.)
+        self._app._request_log_writer.traffic = None
         self._lifespan = LifespanManager(self._app, startup_timeout=30)
         await self._lifespan.__aenter__()
         self.engine = self._app._engine
         # The first account registered is made an admin.
         self.admin = await self._account(admin=True)
         self.admin_headers = await self._headers(self.admin)
-        # Read only the rows the tests seed: the app's own requests (this
-        # login, the API calls) would otherwise be counted and, on a slow
-        # run, written into the windows the tests read. Where the request log
-        # flushes in the background (PostgreSQL, MySQL), a flush before this
-        # point may already have written gauge samples: clear them too.
-        counters = self._app._request_log_writer.traffic
-        self._app._request_log_writer.traffic = None
-        if counters is not None:
-            async with counters._lock:  # let a write in progress finish
-                pass
-        await self._clear_traffic()
         self.now = datetime.now(timezone.utc)
-
-    async def _clear_traffic(self):
-        from sqlalchemy import delete
-
-        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
-            for model in (TrafficPoint10s, TrafficPoint1m, TrafficPoint1h):
-                await session.exec(delete(model))
-            await session.commit()
 
     async def asyncTearDown(self):
         await self._lifespan.__aexit__(None, None, None)
