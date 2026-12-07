@@ -64,13 +64,19 @@ class RequestLogWriter:
         ``_refusal`` (not a column) names why the request was refused, for the
         traffic series' ``refusals{reason}``: ``rate_limit``, ``country``.
         ``_route`` (not a column) is the matched route's path template, which
-        the series' ``group`` label comes from.
+        the series' ``group`` label comes from. ``_region`` (the client's ISO
+        3166-2 region) and ``_tls`` (whether its connection was TLS) are
+        labels of the series only.
         """
         refusal = fields.pop("_refusal", None)
         route = fields.pop("_route", None)
+        region = fields.pop("_region", None)
+        tls = fields.pop("_tls", None)
         if self.traffic is not None:
             try:
-                self.traffic.observe_request(fields, refusal, route=route)
+                self.traffic.observe_request(
+                    fields, refusal, route=route, region=region, tls=tls
+                )
             except Exception as e:  # counting must never fail a request
                 logger.debug("Could not count a request: %s", e)
         if len(self._queue) >= self.max_queue:

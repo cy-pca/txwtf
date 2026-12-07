@@ -294,6 +294,7 @@ events                          # All events (requires admin)
 | `events.market.trades` | Auth required | Trade notifications |
 | `events.admin` | `EventsReadAdmin` | Admin-only events |
 | `streams.{stream_id}` | Stream subscriber OR owner | User-created streams |
+| `traffic.live` | `StatsTrafficView` | Live traffic figures every 10 s, not from the bus ([STATISTICS.md](STATISTICS.md#live-push)) |
 
 ## Permission Codes
 

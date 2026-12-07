@@ -6988,11 +6988,11 @@ async def create_default_global_avatar(
     from pathlib import Path
 
     package_root = Path(__file__).resolve().parent.parent
-    static_dir = package_root / "static"
+    assets_dir = package_root / "assets"
     logo_candidates = [
-        static_dir / "img" / "atxcf_logo_small.jpg",
-        static_dir / "img" / "cropped-atxcf_logo_small-32x32.jpg",
-        static_dir / "img" / "20200126_atxcf_bg_sq-1.png",
+        assets_dir / "img" / "atxcf_logo_small.jpg",
+        assets_dir / "img" / "cropped-atxcf_logo_small-32x32.jpg",
+        assets_dir / "img" / "20200126_atxcf_bg_sq-1.png",
     ]
 
     logo_path = None

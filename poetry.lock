@@ -3728,7 +3728,7 @@ markers = {main = "python_version == \"3.10\"", cvcpkg = "<empty>", dev = "pytho
 
 [[package]]
 name = "txwtf-client"
-version = "0.6.0"
+version = "0.7.0"
 description = "Async Python client for the txwtf API"
 optional = false
 python-versions = ">=3.10,<3.14"
@@ -4469,4 +4469,4 @@ tui = ["urwid"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.14"
-content-hash = "a8ea7bccdf7470d894715adf8c7e4be726f3a35c88a51c1524d46809395ee897"
+content-hash = "0c6a020048162ccca5b34b930b3e39cf15a79eaf8213cc86237de79a5826a342"

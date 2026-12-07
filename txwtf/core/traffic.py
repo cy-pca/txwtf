@@ -16,17 +16,29 @@ country policy's refusals are counted where they're logged:
 ========================  =======================================  ==========
 series                    labels                                   value
 ========================  =======================================  ==========
-``requests``              ``group``, ``method``, ``status_class``  1
-``latency_ms``            ``group``                                ms
+``requests``              ``group``, ``method``, ``status_class``, 1
+                          ``tls``
+``latency_ms``            ``group``                                ms (with a
+                                                                   histogram)
 ``bytes.in``              ``proto``, ``group``                     bytes
 ``bytes.out``             ``proto``, ``group``                     bytes
-``requests.geo``          ``country`` (``ZZ`` when unknown)        1
+``requests.geo``          ``country`` (``ZZ`` when unknown),       1
+                          ``region`` (ISO 3166-2, when known)
+``clients``               ``family`` (see :func:`client_family`)   1
 ``logins``                ``method``, ``result``                   1
 ``refusals``              ``reason``                               1
-``ws.sessions``           ``result`` (``accepted``, ``refused``)   1
+``ws.sessions``           ``result`` (``accepted``, ``refused``),  1
+                          ``tls``
 ``connections.live``      ``proto`` (``ws``), ``node``             gauge
 ``sessions.active``       (none; the rollup job samples it)        gauge
+``federation.activities`` ``direction`` (``in``, ``out``),         1
+                          ``result``, ``peer``
+``federation.peers.live`` (none; the rollup job samples it)        gauge
 ========================  =======================================  ==========
+
+``latency_ms`` points also keep a histogram over :data:`HISTOGRAMS`' fixed
+bucket edges, summed like the counts, so reads give p50, p95 and p99 at any
+tier (:func:`quantile`).
 
 ``group`` is a path's first segment when the app routes it (the matched
 route's, or a known group's), else ``other``, so label cardinality stays
@@ -41,6 +53,7 @@ so the latest minutes are included before the rollup reaches them.
 """
 
 import asyncio
+import bisect
 import logging
 import time
 from collections import defaultdict
@@ -70,13 +83,50 @@ TIERS: Dict[str, Type[TrafficPointBase]] = {
 }
 TIER_SECONDS = {"10s": 10, "1m": 60, "1h": 3600}
 
-# Login routes, and the login method each one is.
+# Login routes, and the login method each one is. The OIDC provider's own
+# sign-in pages (/oauth/authorize/...) answer a success with a redirect.
 _LOGIN_ROUTES = {
     "/user/login": "password",
     "/user/login/2fa": "2fa",
     "/user/login/oidc": "oidc",
     "/oauth/token": "oauth",
+    "/oauth/authorize/login": "password",
+    "/oauth/authorize/2fa": "2fa",
+    "/oauth/device": "device",
 }
+
+# Fixed histogram bucket edges per series (upper bounds; one more bucket for
+# everything above the last edge).
+HISTOGRAMS: Dict[str, Tuple[float, ...]] = {
+    "latency_ms": (5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000),
+}
+QUANTILES = (0.5, 0.95, 0.99)
+
+# Client families by User-Agent, checked in order (see client_family).
+_CLIENT_FAMILIES = (
+    ("nicotina", ("nicotina", "cvc-net/", "cvc-ari", "cvc-data/")),
+    ("sdk", ("txwtf-client/", "python-httpx/", "websockets/", "aiohttp/")),
+    (
+        "bot",
+        (
+            "bot",
+            "crawl",
+            "spider",
+            "slurp",
+            "preview",
+            "curl/",
+            "wget/",
+            "python-requests/",
+            "python-urllib/",
+            "go-http-client/",
+            "okhttp/",
+            "java/",
+            "monitor",
+            "uptime",
+            "facebookexternalhit",
+        ),
+    ),
+)
 
 _counters: Optional["TrafficCounters"] = None
 
@@ -114,18 +164,120 @@ def _aware(when: datetime) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
+def parse_hist(text: Optional[str]) -> Optional[List[int]]:
+    if not text:
+        return None
+    try:
+        return [int(x) for x in text.split(",")]
+    except ValueError:
+        return None
+
+
+def _add_hist(into: Optional[List[int]], other: Optional[List[int]]):
+    if not other:
+        return into
+    if into is None:
+        return list(other)
+    if len(into) < len(other):
+        into.extend([0] * (len(other) - len(into)))
+    for i, c in enumerate(other):
+        into[i] += c
+    return into
+
+
+def quantile(
+    hist: Optional[Sequence[int]],
+    edges: Sequence[float],
+    q: float,
+    peak: Optional[float] = None,
+) -> Optional[float]:
+    """The ``q`` quantile of a histogram over ``edges``, interpolated in its bucket.
+
+    The overflow bucket's upper bound is ``peak`` (the points' max) when known.
+    """
+    if not hist:
+        return None
+    total = sum(hist)
+    if total <= 0:
+        return None
+    target = q * total
+    seen = 0
+    for i, c in enumerate(hist):
+        if c and seen + c >= target:
+            lower = edges[i - 1] if 0 < i <= len(edges) else 0.0
+            if i < len(edges):
+                upper = edges[i]
+            else:
+                upper = max(peak or lower, lower)
+            value = lower + (upper - lower) * (target - seen) / c
+            return min(value, peak) if peak is not None else value
+        seen += c
+    return peak
+
+
+def quantiles(
+    series: str, hist: Optional[Sequence[int]], peak: Optional[float] = None
+) -> Dict[str, Optional[float]]:
+    """``{"p50", "p95", "p99"}`` for a series with a histogram, else {}."""
+    edges = HISTOGRAMS.get(series)
+    if edges is None:
+        return {}
+    return {f"p{round(q * 100)}": quantile(hist, edges, q, peak) for q in QUANTILES}
+
+
+def client_family(user_agent: Optional[str]) -> str:
+    """``browser``, ``nicotina``, ``sdk``, ``bot`` or ``other`` from a User-Agent.
+
+    nicotina's libcvc host sends ``cvc-net/1`` (HTTP) and ``cvc-ari``
+    (WebSocket); the Python SDK sends ``txwtf-client/<version>``.
+    """
+    ua = (user_agent or "").lower()
+    if not ua:
+        return "other"
+    for family, needles in _CLIENT_FAMILIES:
+        if any(n in ua for n in needles):
+            return family
+    if ua.startswith("mozilla/") or ua.startswith("opera/"):
+        return "browser"
+    return "other"
+
+
 @dataclass
 class _Agg:
     count: int = 0
     sum: float = 0.0
     min: Optional[float] = None
     max: Optional[float] = None
+    hist: Optional[List[int]] = None
 
-    def add(self, value: float) -> None:
+    def add(self, value: float, edges: Optional[Sequence[float]] = None) -> None:
         self.count += 1
         self.sum += value
         self.min = value if self.min is None else min(self.min, value)
         self.max = value if self.max is None else max(self.max, value)
+        if edges is not None:
+            if self.hist is None:
+                self.hist = [0] * (len(edges) + 1)
+            self.hist[bisect.bisect_left(edges, value)] += 1
+
+    def merge(
+        self,
+        count: int,
+        total: float,
+        lo: Optional[float],
+        hi: Optional[float],
+        hist: Optional[str] = None,
+    ) -> None:
+        self.count += count
+        self.sum += total
+        if lo is not None:
+            self.min = lo if self.min is None else min(self.min, lo)
+        if hi is not None:
+            self.max = hi if self.max is None else max(self.max, hi)
+        self.hist = _add_hist(self.hist, parse_hist(hist))
+
+    def hist_text(self) -> Optional[str]:
+        return ",".join(str(c) for c in self.hist) if self.hist else None
 
 
 class TrafficCounters:
@@ -169,7 +321,7 @@ class TrafficCounters:
         agg = self._buckets.get(key)
         if agg is None:
             agg = self._buckets[key] = _Agg()
-        agg.add(float(value))
+        agg.add(float(value), HISTOGRAMS.get(series))
 
     def group_of(self, path: Optional[str], route: Optional[str] = None) -> str:
         """The ``group`` label: the path's first segment if the app routes it.
@@ -195,17 +347,25 @@ class TrafficCounters:
         row: Dict[str, Any],
         refusal: Optional[str] = None,
         route: Optional[str] = None,
+        region: Optional[str] = None,
+        tls: Optional[bool] = None,
     ) -> None:
-        """Count one request-log row (see the module docstring's table)."""
+        """Count one request-log row (see the module docstring's table).
+
+        ``region`` is the client's ISO 3166-2 region and ``tls`` whether the
+        client's connection was TLS; each label is left out when unknown.
+        """
         path = row.get("endpoint") or "/"
         method = row.get("method") or "GET"
         status = int(row.get("status_code") or 0)
         group = self.group_of(path, route)
         proto = "ws" if method == "WS" else "http"
+        tls_label = {} if tls is None else {"tls": "yes" if tls else "no"}
 
         if proto == "ws":
             self.observe(
-                "ws.sessions", {"result": "accepted" if status == 101 else "refused"}
+                "ws.sessions",
+                {"result": "accepted" if status == 101 else "refused", **tls_label},
             )
         else:
             self.observe(
@@ -214,6 +374,7 @@ class TrafficCounters:
                     "group": group,
                     "method": method,
                     "status_class": f"{status // 100}xx",
+                    **tls_label,
                 },
             )
             self.observe(
@@ -225,17 +386,24 @@ class TrafficCounters:
         self.observe(
             "bytes.out", {"proto": proto, "group": group}, row.get("response_size") or 0
         )
-        self.observe("requests.geo", {"country": row.get("geo_country_code") or "ZZ"})
+        geo = {"country": row.get("geo_country_code") or "ZZ"}
+        if region:
+            geo["region"] = region
+        self.observe("requests.geo", geo)
+        self.observe("clients", {"family": client_family(row.get("user_agent"))})
         if self.clients is not None:
             self.clients.observe(
-                row.get("geo_country_code"), row.get("remote_addr"), self._now()
+                row.get("geo_country_code"),
+                row.get("remote_addr"),
+                self._now(),
+                region=region,
             )
 
         login_method = _LOGIN_ROUTES.get(path) if method == "POST" else None
         if login_method and refusal is None:
             self.observe(
                 "logins",
-                {"method": login_method, "result": "ok" if status == 200 else "fail"},
+                {"method": login_method, "result": "ok" if status < 400 else "fail"},
             )
             if status in (400, 401, 403):
                 refusal = refusal or "auth"
@@ -274,6 +442,7 @@ class TrafficCounters:
                     sum=agg.sum,
                     min=agg.min,
                     max=agg.max,
+                    hist=agg.hist_text(),
                 )
             )
         return rows
@@ -334,13 +503,7 @@ def _fold(rows: Sequence[TrafficPointBase], seconds: int) -> Dict[Tuple, _Agg]:
     out: Dict[Tuple, _Agg] = defaultdict(_Agg)
     for r in rows:
         key = (floor_time(_aware(r.bucket_start), seconds), r.series, r.labels)
-        agg = out[key]
-        agg.count += r.count
-        agg.sum += r.sum
-        if r.min is not None:
-            agg.min = r.min if agg.min is None else min(agg.min, r.min)
-        if r.max is not None:
-            agg.max = r.max if agg.max is None else max(agg.max, r.max)
+        out[key].merge(r.count, r.sum, r.min, r.max, r.hist)
     return out
 
 
@@ -415,6 +578,7 @@ async def rollup(
             sum=agg.sum,
             min=agg.min,
             max=agg.max,
+            hist=agg.hist_text(),
         )
         for (bucket, series, labels), agg in folded.items()
     )
@@ -455,6 +619,213 @@ async def sample_active_sessions(session, now: Optional[datetime] = None) -> int
     return int(count)
 
 
+FEDERATION_LIVE_MINUTES = 15
+
+
+def observe_federation(direction: str, result: str, peer: Optional[str]) -> None:
+    """Count one federation activity (``direction`` ``in`` or ``out``).
+
+    ``peer`` is the peer's domain; the number of peers bounds the labels.
+    A no-op until the app has counters.
+    """
+    counters = get_traffic_counters()
+    if counters is None:
+        return
+    try:
+        counters.observe(
+            "federation.activities",
+            {"direction": direction, "result": result, "peer": peer or "unknown"},
+        )
+    except Exception as e:  # counting must never fail federation
+        logger.debug("Could not count a federation activity: %s", e)
+
+
+async def sample_federation_peers(session, now: Optional[datetime] = None) -> int:
+    """Write ``federation.peers.live``: active peers seen in the last 15 minutes."""
+    from sqlalchemy import func
+
+    from txwtf.core.model import FederatedPeer, FederatedPeerStatus
+
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(minutes=FEDERATION_LIVE_MINUTES)
+    count = (
+        await session.exec(
+            select(func.count(FederatedPeer.id))
+            .where(FederatedPeer.status == FederatedPeerStatus.ACTIVE)
+            .where(FederatedPeer.last_seen_at >= since)
+        )
+    ).one()
+    session.add(
+        TrafficPoint10s(
+            series="federation.peers.live",
+            labels="",
+            bucket_start=floor_time(now, BUCKET_SECONDS),
+            count=1,
+            sum=float(count),
+            min=float(count),
+            max=float(count),
+        )
+    )
+    await session.commit()
+    return int(count)
+
+
+# ---- backfill from the request log -----------------------------------------
+
+BACKFILL_CHUNK = 5000
+BACKFILL_MINUTES_DAYS = 31
+
+
+class _BackfillCounters(TrafficCounters):
+    """Counts request-log rows at their own time, without writing anything."""
+
+    def __init__(self, groups):
+        super().__init__(None, groups=groups, node="backfill")
+        self.at = datetime.now(timezone.utc)
+
+    def _now(self) -> datetime:
+        return self.at
+
+
+async def _backfill_setting(session, name: str) -> Optional[str]:
+    from txwtf.core import get_setting
+
+    try:
+        return await get_setting(session, "traffic", "backfill", name)
+    except Exception:
+        return None
+
+
+async def _set_backfill_setting(session, name: str, value: str) -> None:
+    from txwtf.core import set_setting
+
+    await set_setting(session, "traffic", "backfill", name, value, do_commit=False)
+
+
+async def backfill_from_request_logs(
+    session,
+    now: Optional[datetime] = None,
+    limit: int = BACKFILL_CHUNK,
+    groups: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Fold request-log rows from before the series began into the series.
+
+    Run in chunks (the rollup job calls it each tick until it says done), so
+    ``request_logs`` can be cut to 30 days without losing the history the
+    series hold. The series begin at the first 10 s point, ``first``; with
+    ``H0`` its hour:
+
+    - rows before ``H0`` go to the hour tier, and to the minute tier when in
+      the last 31 days (older minutes would be purged anyway);
+    - the seam, rows in ``[H0, first)``, goes to the minute tier first, where
+      the rollup folds it into ``H0``'s hour (the hour watermark is set to
+      ``H0`` when there is none). If the rollup already passed ``H0``, the seam
+      goes to the hour tier too.
+
+    Requests, latency, bytes, countries, clients, logins and refusals are
+    counted as :meth:`TrafficCounters.observe_request` does; the group comes
+    from ``groups`` (the app's known groups), and regions and TLS are unknown
+    for old rows. Progress is kept in settings ``traffic.backfill.*`` (the
+    cut-off, the last row id, done), so it's idempotent. Returns
+    ``{"rows", "done"}``.
+    """
+    from txwtf.core.model import RequestLog
+
+    if await _backfill_setting(session, "done") == "1":
+        return {"rows": 0, "done": True}
+    now = _aware(now or datetime.now(timezone.utc))
+
+    until_text = await _backfill_setting(session, "until")
+    seam_hour_tier = await _backfill_setting(session, "seam_hours") == "1"
+    if until_text:
+        until = _aware(datetime.fromisoformat(until_text))
+    else:
+        first = (
+            await session.exec(
+                select(TrafficPoint10s.bucket_start)
+                .order_by(TrafficPoint10s.bucket_start)
+                .limit(1)
+            )
+        ).first()
+        if first is None:
+            return {"rows": 0, "done": False}  # nothing to line up with yet
+        until = _aware(first)
+        h0 = floor_time(until, 3600)
+        mark = await _watermark(session, "1h")
+        if mark is None:
+            await _set_watermark(session, "1h", h0)
+        seam_hour_tier = mark is not None and mark > h0
+        await _set_backfill_setting(session, "until", until.isoformat())
+        await _set_backfill_setting(
+            session, "seam_hours", "1" if seam_hour_tier else "0"
+        )
+        await _set_backfill_setting(session, "cursor", "0")
+        await session.commit()
+
+    h0 = floor_time(until, 3600)
+    minutes_from = now - timedelta(days=BACKFILL_MINUTES_DAYS)
+    cursor = int(await _backfill_setting(session, "cursor") or 0)
+    rows = (
+        await session.exec(
+            select(RequestLog)
+            .where(RequestLog.id > cursor)
+            .where(RequestLog.timestamp < until)
+            .order_by(RequestLog.id)
+            .limit(limit)
+        )
+    ).all()
+    if not rows:
+        await _set_backfill_setting(session, "done", "1")
+        await session.commit()
+        return {"rows": 0, "done": True}
+
+    counters = _BackfillCounters(groups or ())
+    for r in rows:
+        counters.at = _aware(r.timestamp)
+        counters.observe_request(
+            {
+                "endpoint": r.endpoint,
+                "method": r.method,
+                "status_code": r.status_code,
+                "response_time_ms": r.response_time_ms,
+                "request_size": r.request_size,
+                "response_size": r.response_size,
+                "geo_country_code": r.geo_country_code,
+                "user_agent": r.user_agent,
+            }
+        )
+    hours: Dict[Tuple, _Agg] = defaultdict(_Agg)
+    minutes: Dict[Tuple, _Agg] = defaultdict(_Agg)
+    for (bucket, series, labels), agg in counters._buckets.items():
+        seam = bucket >= h0
+        text = agg.hist_text()
+        if not seam or seam_hour_tier:
+            hours[(floor_time(bucket, 3600), series, labels)].merge(
+                agg.count, agg.sum, agg.min, agg.max, text
+            )
+        if seam or bucket >= minutes_from:
+            minutes[(floor_time(bucket, 60), series, labels)].merge(
+                agg.count, agg.sum, agg.min, agg.max, text
+            )
+    for model, folded in ((TrafficPoint1h, hours), (TrafficPoint1m, minutes)):
+        session.add_all(
+            model(
+                series=series,
+                labels=labels,
+                bucket_start=bucket,
+                count=agg.count,
+                sum=agg.sum,
+                min=agg.min,
+                max=agg.max,
+                hist=agg.hist_text(),
+            )
+            for (bucket, series, labels), agg in folded.items()
+        )
+    await _set_backfill_setting(session, "cursor", str(rows[-1].id))
+    await session.commit()
+    return {"rows": len(rows), "done": False}
+
+
 # ---- reading -------------------------------------------------------------
 
 
@@ -475,7 +846,9 @@ async def _stitched_rows(
     end: datetime,
     tier: str,
     step: Optional[int] = None,
-) -> List[Tuple[datetime, str, int, float, Optional[float], Optional[float]]]:
+) -> List[
+    Tuple[datetime, str, int, float, Optional[float], Optional[float], Optional[str]]
+]:
     """Rows of ``series`` in ``[start, end)``, each bucket floored to ``step``.
 
     ``tier`` is read up to its rollup watermark (everything for ``10s``),
@@ -507,6 +880,7 @@ async def _stitched_rows(
                 r.sum,
                 r.min,
                 r.max,
+                r.hist,
             )
             for r in rows
         )
@@ -533,28 +907,24 @@ async def read_series(
     ``labels`` keeps only label sets with those values; ``group_by`` names the
     labels to keep apart (the others are summed over). Returns
     ``[{"t": iso, "labels": {...}, "count", "sum", "min", "max"}]`` sorted by
-    time.
+    time; a series with a histogram adds ``hist`` and ``p50``, ``p95`` and
+    ``p99``.
     """
     start, end = _aware(start), _aware(end)
     tier = tier or pick_tier(start, end)
     keep = list(group_by or [])
     out: Dict[Tuple, _Agg] = defaultdict(_Agg)
-    for bucket, label_text, count, total, lo, hi in await _stitched_rows(
+    for bucket, label_text, count, total, lo, hi, hist in await _stitched_rows(
         session, series, start, end, tier
     ):
         parsed = parse_labels(label_text)
         if not _matches(parsed, labels):
             continue
         key_labels = tuple((k, parsed.get(k, "")) for k in keep)
-        agg = out[(bucket, key_labels)]
-        agg.count += count
-        agg.sum += total
-        if lo is not None:
-            agg.min = lo if agg.min is None else min(agg.min, lo)
-        if hi is not None:
-            agg.max = hi if agg.max is None else max(agg.max, hi)
-    return [
-        {
+        out[(bucket, key_labels)].merge(count, total, lo, hi, hist)
+    points = []
+    for (t, key_labels), agg in sorted(out.items(), key=lambda kv: kv[0][0]):
+        point = {
             "t": t.isoformat(),
             "labels": dict(key_labels),
             "count": agg.count,
@@ -562,8 +932,11 @@ async def read_series(
             "min": agg.min,
             "max": agg.max,
         }
-        for (t, key_labels), agg in sorted(out.items(), key=lambda kv: kv[0][0])
-    ]
+        if series in HISTOGRAMS:
+            point["hist"] = agg.hist
+            point.update(quantiles(series, agg.hist, agg.max))
+        points.append(point)
+    return points
 
 
 async def read_gauge(
@@ -584,7 +957,7 @@ async def read_gauge(
     start, end = _aware(start), _aware(end)
     tier = tier or pick_tier(start, end)
     per_node: Dict[Tuple[datetime, str], _Agg] = defaultdict(_Agg)
-    for bucket, label_text, count, total, _lo, hi in await _stitched_rows(
+    for bucket, label_text, count, total, _lo, hi, _hist in await _stitched_rows(
         session, series, start, end, tier
     ):
         parsed = parse_labels(label_text)
@@ -618,7 +991,11 @@ SERIES = {
     "bytes.in": "sum",
     "bytes.out": "sum",
     "latency_ms": "mean",
+    "clients": "count",
+    "federation.activities": "count",
+    "ws.messages": "count",
     "sessions.active": "gauge",
+    "federation.peers.live": "gauge",
     "connections.live": "node_gauge",
 }
 
@@ -637,6 +1014,8 @@ TOP_BY = {
     "group": ("requests", "group"),
     "status_class": ("requests", "status_class"),
     "country": ("requests.geo", "country"),
+    "region": ("requests.geo", "region"),
+    "client": ("clients", "family"),
     "refusal_reason": ("refusals", "reason"),
     "login_method": ("logins", "method"),
 }
@@ -657,12 +1036,14 @@ async def top(
     """
     series, label = TOP_BY[by]
     counts: Dict[str, int] = defaultdict(int)
-    for _bucket, label_text, count, _sum, _lo, _hi in await _stitched_rows(
+    for _bucket, label_text, count, _sum, _lo, _hi, _hist in await _stitched_rows(
         session, series, _aware(start), _aware(end), pick_tier(start, end)
     ):
         parsed = parse_labels(label_text)
         if _matches(parsed, labels):
-            counts[parsed.get(label, "")] += count
+            value = parsed.get(label, "")
+            if value or label != "region":  # a region is only known for some
+                counts[value] += count
     total = sum(counts.values())
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
     return {
@@ -696,20 +1077,19 @@ async def live(session, now: Optional[datetime] = None) -> Dict[str, Any]:
             out[p["labels"][label]] += p["count"]
         return dict(out)
 
-    async def summed(series: str) -> Tuple[int, float, Optional[float]]:
-        count, total, peak = 0, 0.0, None
+    async def summed(series: str) -> _Agg:
+        agg = _Agg()
         for p in await read_series(session, series, start, end, tier="10s"):
-            count += p["count"]
-            total += p["sum"]
-            if p["max"] is not None:
-                peak = p["max"] if peak is None else max(peak, p["max"])
-        return count, total, peak
+            agg.merge(p["count"], p["sum"], p["min"], p["max"])
+            agg.hist = _add_hist(agg.hist, p.get("hist"))
+        return agg
 
     status = await by("requests", "status_class")
     requests = sum(status.values())
-    latency_count, latency_sum, latency_max = await summed("latency_ms")
-    _, bytes_in, _ = await summed("bytes.in")
-    _, bytes_out, _ = await summed("bytes.out")
+    latency = await summed("latency_ms")
+    bytes_in = (await summed("bytes.in")).sum
+    bytes_out = (await summed("bytes.out")).sum
+    latency_q = quantiles("latency_ms", latency.hist, latency.max)
     ws = await read_gauge(session, "connections.live", start, end, tier="10s")
     sessions = await read_series(
         session,
@@ -725,13 +1105,17 @@ async def live(session, now: Optional[datetime] = None) -> Dict[str, Any]:
         "requests": requests,
         "requests_per_second": requests / seconds,
         "requests_by_status_class": status,
-        "latency_ms_avg": (latency_sum / latency_count) if latency_count else None,
-        "latency_ms_max": latency_max,
+        "latency_ms_avg": (latency.sum / latency.count) if latency.count else None,
+        "latency_ms_max": latency.max,
+        "latency_ms_p50": latency_q.get("p50"),
+        "latency_ms_p95": latency_q.get("p95"),
+        "latency_ms_p99": latency_q.get("p99"),
         "bytes_in_per_second": bytes_in / seconds,
         "bytes_out_per_second": bytes_out / seconds,
         "logins": await by("logins", "result"),
         "refusals": await by("refusals", "reason"),
         "ws_sessions": await by("ws.sessions", "result"),
+        "clients": await by("clients", "family"),
         "connections_live": ws[-1]["total"] if ws else 0.0,
         "connections_live_by_node": ws[-1]["nodes"] if ws else {},
         "sessions_active": sessions[-1]["max"] if sessions else None,

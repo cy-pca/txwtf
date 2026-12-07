@@ -144,10 +144,16 @@
             if (win.other && win.other.requests) {
                 body.appendChild(countryRow('Other', win.other.requests, win.other.share));
             }
+            if (win.regions && win.regions.length) {
+                body.appendChild(el('h3', { class: 'title is-6 mt-4 mb-2', text: 'Regions' }));
+                for (const r of win.regions) {
+                    body.appendChild(countryRow(r.region + ' (' + countryName(r.country) + ')', r.requests, r.share));
+                }
+            }
         }
         body.appendChild(el('p', {
             class: 'is-size-7 has-text-grey mt-3',
-            text: 'A country is listed only when at least ' + countries.min_clients +
+            text: 'A country or region is listed only when at least ' + countries.min_clients +
                 ' different clients reached the site from it in the window; the rest are in Other.',
         }));
         return section('Where requests come from', 'fa-globe', body);
@@ -232,10 +238,19 @@
         if (draw) draw();
     }
 
+    // The backend's URL for a path: config.json's api_base once api.js has
+    // loaded it (docs/FRONTEND.md#runtime-config), else this origin.
+    async function backendUrl(path) {
+        const api = window.txwtfApi;
+        if (!api) return path;
+        if (api.configReady) await api.configReady;
+        return api.url(path);
+    }
+
     async function load() {
         let response;
         try {
-            response = await fetch('/stats/public', { headers: { Accept: 'application/json' } });
+            response = await fetch(await backendUrl('/stats/public'), { headers: { Accept: 'application/json' } });
         } catch (e) {
             render(null, 'Could not reach the server.');
             return;

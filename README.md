@@ -16,7 +16,7 @@ Any instance can federate with any other over a signed, trust-gated protocol.
 
 TX.WTF is a FastAPI application that runs on PostgreSQL (or SQLite) and Valkey.
 Releases are built and shipped as [cvcpkg](https://github.com/cy-pca/cvcpkg)
-packages. The current version is 0.6.0.
+packages. The current version is 0.7.0.
 
 ## Features
 
@@ -71,8 +71,8 @@ cvcpkg changes three things about working on txwtf:
 To install a release, you need linux-x86_64 and the cvcpkg CLI (no token):
 
 ```bash
-cvcpkg install cy-pca/txwtf-cp312==0.6.0 --org cy-pca --prefix ./txwtf-0.6.0
-./txwtf-0.6.0/bin/python3.12 -I -m txwtf version
+cvcpkg install cy-pca/txwtf-cp312==0.7.0 --org cy-pca --prefix ./txwtf-0.7.0
+./txwtf-0.7.0/bin/python3.12 -I -m txwtf version
 ```
 
 [docs/CVCPKG.md](docs/CVCPKG.md) explains how to add a dependency, cut a release

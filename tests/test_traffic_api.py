@@ -54,16 +54,22 @@ class _AppCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_test_database()
         self._app = create_app()
+        # Read only the rows the tests seed. The app's own requests (the
+        # login below, the API calls) would otherwise be counted, and every
+        # request-log flush samples connections.live; where the log flushes
+        # in the background (every 2 s on PostgreSQL and MySQL), a flush
+        # that crossed a 10 s boundary during setup wrote those rows into
+        # the windows the tests read. Detached before the lifespan starts,
+        # the counters are never flushed, so no write can be in flight.
+        # (Background jobs, the rollup's sessions.active sample included,
+        # are off in tests: TXWTF_DISABLE_BG_JOBS in conftest.py.)
+        self._app._request_log_writer.traffic = None
         self._lifespan = LifespanManager(self._app, startup_timeout=30)
         await self._lifespan.__aenter__()
         self.engine = self._app._engine
         # The first account registered is made an admin.
         self.admin = await self._account(admin=True)
         self.admin_headers = await self._headers(self.admin)
-        # Read only the rows the tests seed: the app's own requests (this
-        # login, the API calls) would otherwise be counted and, on a slow
-        # run, written into the windows the tests read.
-        self._app._request_log_writer.traffic = None
         self.now = datetime.now(timezone.utc)
 
     async def asyncTearDown(self):
@@ -386,9 +392,9 @@ class TestTop(_AppCase):
         )
 
     async def test_unknown_dimension(self):
-        resp = await self._get("/admin/traffic/top", by="client")
+        resp = await self._get("/admin/traffic/top", by="browser")
         self.assertEqual(resp.status_code, 400)
-        self.assertIn("clients series", resp.json()["detail"])
+        self.assertIn("client", resp.json()["detail"])
 
 
 @unittest.skipIf(TxwtfClient is None, "txwtf_client isn't installed")

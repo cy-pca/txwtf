@@ -951,6 +951,100 @@ jobs:
           docker compose -f docker-compose.test-suite.yml -f docker-compose.test-suite-seaweedfs.yml down -v --remove-orphans
 
   # =============================================================================
+  # Traffic analytics on cvcpkg's PostgreSQL 18.4 and Valkey 9.1.2
+  # =============================================================================
+  # The other lanes run the traffic tests on Docker's postgres:16; prod moves
+  # to cvcpkg's packages (docs/roadmap/TRAFFIC_ANALYTICS.md, section 9), so
+  # this lane runs them on those, started from cvcpkg.org as the runner's
+  # user by .github/scripts/cvcpkg-test-services.sh: no Docker, no systemd.
+  integration-traffic-cvcpkg:
+    name: Integration Tests (traffic, cvcpkg PostgreSQL 18.4)
+    timeout-minutes: 60
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
+    # Not behind unit-tests, unlike the whole-suite lanes: three test files
+    # take minutes, so waiting hours for the unit suite would only delay them.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration')
+    env:
+      # cy-pca/cvcpkg master, 2026-10-12, as in systemd-rehearsal.yml.
+      CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+      # xdist workers, each with its own database on the cluster and its own
+      # Valkey database number (tests/conftest.py).
+      PYTEST_WORKERS: "2"
+    steps:
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: cvcpkg CLI
+        run: |
+          python3 -m venv "$CI_SCRATCH/cvcpkg-cli"
+          .github/scripts/retry.sh "$CI_SCRATCH/cvcpkg-cli/bin/pip" install --quiet \
+            "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}"
+          "$CI_SCRATCH/cvcpkg-cli/bin/cvcpkg" --version
+          echo "CVCPKG=$CI_SCRATCH/cvcpkg-cli/bin/cvcpkg" >> "$GITHUB_ENV"
+
+      - name: Create virtual environment
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
+          # The app's PostgreSQL driver, without the rest of the "postgres"
+          # extra (psycopg2 needs libpq-dev; see TEST_EXTRAS), at the locked
+          # version.
+          ASYNCPG_VERSION="$(sed -n '/^name = "asyncpg"$/{n;s/^version = "\(.*\)"$/\1/p;}' poetry.lock)"
+          [ -n "${ASYNCPG_VERSION}" ] || { echo "::error::poetry.lock has no asyncpg package"; exit 1; }
+          .github/scripts/retry.sh pip install "asyncpg==${ASYNCPG_VERSION}"
+
+      - name: Start PostgreSQL 18.4 and Valkey 9.1.2 from cvcpkg
+        run: |
+          .github/scripts/cvcpkg-test-services.sh start "$CI_SCRATCH/services" > "$CI_SCRATCH/services.env"
+          # The cluster's password is random per run; keep it out of the log.
+          pw="$(sed -n 's#^TXWTF_PG_URL=[^:]*://[^:]*:\([^@]*\)@.*#\1#p' "$CI_SCRATCH/services.env")"
+          [ -n "$pw" ] && echo "::add-mask::$pw"
+          cat "$CI_SCRATCH/services.env" >> "$GITHUB_ENV"
+
+      - name: Run traffic tests on PostgreSQL 18.4 and Valkey
+        env:
+          # Per-run uploads, as in the other host-venv lanes.
+          TXWTF_STORAGE_PATH: ${{ env.CI_SCRATCH }}/uploads
+        run: |
+          source .venv/bin/activate
+          # create_app() reads TXWTF_API_DB_URL, get_engine() reads
+          # TXWTF_API_DATABASE_URL, test fixtures TXWTF_TEST_DB_URL.
+          export TXWTF_API_DB_URL="$TXWTF_PG_URL"
+          export TXWTF_API_DATABASE_URL="$TXWTF_PG_URL"
+          export TXWTF_TEST_DB_URL="$TXWTF_PG_URL"
+          export TXWTF_TEST_MODE=1
+          pytest tests/test_traffic.py tests/test_traffic_api.py tests/test_public_stats.py \
+            -v --color=yes --tb=short \
+            -n "${PYTEST_WORKERS}" --dist load
+
+      - name: Server logs on failure
+        if: failure()
+        run: |
+          tail -n 100 "$CI_SCRATCH/services/postgres.log" || true
+          tail -n 50 "$CI_SCRATCH/services/valkey.log" || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "${CI_SCRATCH:-}" ] && .github/scripts/cvcpkg-test-services.sh stop "$CI_SCRATCH/services" || true
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          rm -rf .venv
+
+  # =============================================================================
   # Frontend Tests (Optional - if Playwright is configured)
   # =============================================================================
   frontend-tests:
@@ -1186,6 +1280,7 @@ jobs:
       - integration-sqlite
       - integration-mysql
       - integration-seaweedfs-s3
+      - integration-traffic-cvcpkg
       - frontend-tests
     if: always()
     steps:
@@ -1200,6 +1295,7 @@ jobs:
           SQLITE: ${{ needs.integration-sqlite.result }}
           MYSQL: ${{ needs.integration-mysql.result }}
           SEAWEEDFS: ${{ needs.integration-seaweedfs-s3.result }}
+          TRAFFIC_PG18: ${{ needs.integration-traffic-cvcpkg.result }}
           FRONTEND: ${{ needs.frontend-tests.result }}
           IS_MASTER_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: |
@@ -1214,6 +1310,7 @@ jobs:
           echo "Integration (SQLite):     $SQLITE"
           echo "Integration (MySQL):      $MYSQL"
           echo "Integration (SeaweedFS):  $SEAWEEDFS"
+          echo "Traffic (cvcpkg PG 18.4): $TRAFFIC_PG18"
           echo "Frontend Tests:           $FRONTEND"
           echo ""
 
@@ -1251,6 +1348,7 @@ jobs:
           require_pass "Build test image" "$BUILD_IMAGE"
 
           require_pass_or_skip "Integration (PostgreSQL)" "$PG"
+          require_pass_or_skip "Traffic (cvcpkg PostgreSQL 18.4)" "$TRAFFIC_PG18"
 
           # Extended lanes run only on master, where a failure matters.
           if [ "$IS_MASTER_PUSH" == "true" ]; then

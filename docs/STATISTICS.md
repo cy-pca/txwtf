@@ -240,30 +240,71 @@ log flushes. Only complete buckets are written, except at shutdown.
 
 | Series | Labels | Value |
 |---|---|---|
-| `requests` | `group`, `method`, `status_class` | 1 per request |
-| `latency_ms` | `group` | response time (a WebSocket session's duration) |
+| `requests` | `group`, `method`, `status_class`, `tls` | 1 per request |
+| `latency_ms` | `group` | response time (a WebSocket session's duration), with a histogram |
 | `bytes.in`, `bytes.out` | `proto` (`http`, `ws`), `group` | request and response sizes |
-| `requests.geo` | `country` (`ZZ` when unknown) | 1 per request |
-| `ws.sessions` | `result` (`accepted`, `refused`) | 1 per WebSocket session |
+| `requests.geo` | `country` (`ZZ` when unknown), `region` (ISO 3166-2, when known) | 1 per request |
+| `clients` | `family` (`browser`, `nicotina`, `sdk`, `bot`, `other`) | 1 per request |
+| `ws.sessions` | `result` (`accepted`, `refused`), `tls` | 1 per WebSocket session |
 | `connections.live` | `proto=ws`, `node` | this node's open WebSocket sessions, sampled at each flush (a gauge) |
-| `logins` | `method` (`password`, `2fa`, `oidc`, `oauth`), `result` (`ok`, `fail`) | 1 per login attempt |
+| `logins` | `method` (`password`, `2fa`, `oidc`, `oauth`, `device`), `result` (`ok`, `fail`) | 1 per login attempt |
 | `refusals` | `reason` (`rate_limit`, `country`, `auth`) | 1 per refused request |
 | `sessions.active` | | logged-in sessions, sampled each minute by the rollup job |
+| `ws.messages` | `direction` (`in`, `out`), `kind` | 1 per `/ws/events` message |
+| `federation.activities` | `direction` (`in`, `out`), `result`, `peer` | 1 per envelope received or delivery tried |
+| `federation.peers.live` | | active peers seen in the last 15 minutes, sampled each minute |
+
+`ws.messages` is counted by `txwtf/api/websocket.py`, not from the request log. `kind` is the
+message's `type`: `ping`, `subscribe` or `unsubscribe` from the client, and `connected`, `event`
+(an event bus event), `pong`, `subscribed`, `unsubscribed`, `error` or `traffic.live` to it.
+Anything else counts as `other`, so a client can't make up labels.
+
+- **`tls`** is `yes` when the client's connection was TLS: the request's own scheme, or
+  `X-Forwarded-Proto` from a trusted proxy (`TXWTF_TRUSTED_PROXIES`, as for the address).
+- **`region`** is GeoLite2's most specific subdivision as an ISO 3166-2 code (`US-TX`), looked up
+  and cached with the country.
+- **`family`** comes from the User-Agent:
+  - nicotina's libcvc host sends `cvc-net/1` and `cvc-ari`;
+  - the Python SDK sends `txwtf-client/<version>`;
+  - crawlers, previewers and command-line tools are `bot`.
+- **Logins:**
+  - The OIDC provider's own sign-in pages (`/oauth/authorize/login`, `/oauth/authorize/2fa`) and
+    device approval (`/oauth/device`) count as logins.
+  - A redirect counts as success.
+- **Federation results:**
+  - inbound: `accepted`, `duplicate`, `loop` or `refused`, from the signing peer;
+  - outbound: `delivered` or `failed`.
 
 `group` is the first path segment when it is a router prefix, `other` for paths no router owns,
 and `root` for `/`, so label sets stay bounded. A failed login is a 4xx from a login route; a
 login the rate limiter or country policy refused counts as that refusal instead.
 
-Each point holds count, sum, min and max, so averages and rates survive downsampling. There are
-three tables, `traffic_point_10s`, `traffic_point_1m` and `traffic_point_1h`. Rows are only ever
-inserted: several nodes (or several flushes) can write the same bucket, and readers and the
-rollup add them up, so no node needs to coordinate with another.
+Each point holds count, sum, min and max, so averages and rates survive downsampling.
+`latency_ms` points also keep a histogram over fixed bucket edges (5, 10, 25, 50, 100, 250, 500,
+1000, 2500, 5000 and 10000 ms, and above), summed like the counts. Reads give p50, p95 and p99
+from it, interpolated within a bucket, at any tier.
+
+There are three tables, `traffic_point_10s`, `traffic_point_1m` and `traffic_point_1h`. Rows are
+only ever inserted: several nodes (or several flushes) can write the same bucket, and readers and
+the rollup add them up, so no node needs to coordinate with another.
 
 `TrafficRollupJobManager` runs on the leader every `TXWTF_TRAFFIC_ROLLUP_INTERVAL` seconds
 (default 60). It folds 10 s points into minutes and minutes into hours, waiting 20 s (2 min for
 hours) after a bucket ends so late flushes land first. Its progress is a watermark in the settings
 (`traffic.rollup.tier_1m`, `traffic.rollup.tier_1h`), so each bucket is folded once. The same job
-samples `sessions.active`.
+samples `sessions.active` and `federation.peers.live`.
+
+**Backfill:** until it's done, each run of the job first folds a chunk (5000 rows) of the request
+log from before the series began into the minute and hour tiers. That way `request_logs` can keep
+its 30-day default without losing history the series need.
+- The cut-off is the first 10 s point.
+- Rows from before that point's hour go to the hour tier, and also to the minute tier when they're
+  less than 31 days old.
+- Rows in the same hour as the first point go to the minute tier. The rollup folds them into that
+  hour. If the rollup is already past that hour, they go to the hour tier too.
+- The group comes from the app's known groups. Old rows have no region or TLS.
+- Progress is kept in the `traffic.backfill.*` settings (cut-off, cursor, done), so the backfill
+  runs once.
 
 `read_series(session, series, start, end, tier=None, labels=None, group_by=None)` returns one
 point per bucket, summed across nodes, filtered by labels and split by the labels in `group_by`.
@@ -282,20 +323,45 @@ only when an admin runs a purge, as before.
 All three need `StatsTrafficView` (held by the admin and site admin groups).
 
 - `GET /admin/traffic/live`: the minute that ended one 10 s bucket ago, summed across nodes:
-  requests and requests per second, by status class, average and peak latency, bytes in and out
-  per second, logins by result, refusals by reason, WebSocket sessions by result, live WebSocket
-  connections (total and per node) and logged-in sessions.
+  requests and requests per second, by status class, average, peak, p50, p95 and p99 latency,
+  bytes in and out per second, logins by result, refusals by reason, WebSocket sessions by result,
+  requests by client family, live WebSocket connections (total and per node) and logged-in
+  sessions.
 - `GET /admin/traffic/series?name=&from=&to=&step=&labels=&group_by=`: one series. `from` and
   `to` are ISO 8601 (default the last hour), `step` is `10s`, `1m`, `1h` or `auto`, `labels`
   filters (`group=user,status_class=5xx`) and `group_by` keeps labels apart (comma separated). A
   point's `value` is what the series measures, given as `kind`: events (`count`), bytes (`sum`),
   the average (`mean`, `gauge`) or the nodes added up (`node_gauge`; `group_by=node` gives each
-  node). At most 5000 buckets per read.
-- `GET /admin/traffic/top?by=&hours=24&limit=10`: the `group`, `country`, `status_class`,
-  `refusal_reason` or `login_method` values with the most events, with their share of the total.
+  node). `latency_ms` points add `p50`, `p95`, `p99` and the histogram (`hist`). At most 5000
+  buckets per read.
+- `GET /admin/traffic/top?by=&hours=24&limit=10`: the `group`, `country`, `region`, `client`,
+  `status_class`, `refusal_reason` or `login_method` values with the most events, with their
+  share of the total.
 
 The Python SDK has them as `client.traffic.live()`, `.series(...)` and `.top(...)`, with
 `.get_country_policy()` and `.set_country_policy(...)` for the country policy.
+
+### Live push
+
+A `/ws/events` socket whose user holds `StatsTrafficView` may hold the `traffic.live` channel,
+from the `channels` query or with `{"type": "subscribe", "channel": "traffic.live"}`. It then gets
+
+```json
+{"type": "traffic.live", "data": {...}}
+```
+
+at once and every 10 seconds, where `data` is what `GET /admin/traffic/live` returns. Each socket
+has its own task for this, not an event bus channel, and the task stops on unsubscribe or close.
+The permission is checked again on every read: once it is gone the socket gets
+`{"type": "unsubscribed", "channel": "traffic.live", "reason": "permission"}` and no more
+pushes. Without the permission the channel is refused like any other (close 4003 at connect, an
+`error` message on subscribe), including through a ticket bound to it.
+
+The SPA's Traffic tab subscribes while it is open over the socket it already holds. Each push
+updates the tiles and adds the minute to the charts, as a point at the minute's end (requests and
+bytes as per-second rates over the minute, latency as its average and peak, connections per
+node). The tab still polls `/admin/traffic/live` every 10 s, but only when no push has come in
+the last 15 s, e.g. while the socket is reconnecting.
 
 ### Public stats
 
@@ -309,7 +375,8 @@ Sections:
 - `live`: live WebSocket connections across nodes, and users online (accounts with a request in
   the last 5 minutes, from the request log);
 - `countries`: for the last `day` and `week` (the current hour and the 23 or 167 before it), the
-  countries with the most requests, each with its requests and share of the total, and `other`;
+  countries with the most requests, each with its requests and share of the total, `other`, and
+  `regions` (ISO 3166-2 codes such as `US-TX`, with their country, requests and share);
 - `daily`: requests per UTC day over the last 30 days.
 
 A country is listed only if at least `min_clients` (10 by default) distinct clients reached the
@@ -320,7 +387,8 @@ HyperLogLog per country and hour (`txwtf:traffic:clients:<country>:<hour>`, adde
 window's keys); without it, in-process sets per node (capped at 1000 members per country and
 hour, which decides any allowed threshold exactly). A client is its address as the request log
 records it, hashed with a key derived from the JWT secret, so neither Valkey nor memory holds
-addresses. Regions are not listed yet: `requests.geo` has no region label.
+addresses. A region is listed by the same rule, with distinct clients counted per region and
+hour alongside the country, and at most `max_countries` regions.
 
 `GET/PUT /admin/traffic/public` (`TrafficPublicStatsGet`/`TrafficPublicStatsSet`, held by the
 admin group) reads and sets the setting `traffic.public_stats`: `enabled` (true by default; off,
