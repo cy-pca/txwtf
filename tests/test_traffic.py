@@ -139,6 +139,35 @@ class TestCounting(unittest.TestCase):
         fails = c._buckets[(T0, "logins", "method=password,result=fail")]
         self.assertEqual(fails.count, 1, "a rate-limited login isn't a failed password")
 
+    def test_refusals_are_not_timed(self):
+        c = _Counters()
+        c.observe_request(
+            {
+                "endpoint": "/user/x",
+                "method": "GET",
+                "status_code": 200,
+                "response_time_ms": 80.0,
+            }
+        )
+        for refusal, status in (("rate_limit", 429), ("country", 403)):
+            c.observe_request(
+                {
+                    "endpoint": "/user/x",
+                    "method": "GET",
+                    "status_code": status,
+                    "response_time_ms": 0.0,
+                },
+                refusal,
+            )
+        latency = c._buckets[(T0, "latency_ms", "group=user")]
+        self.assertEqual((latency.count, latency.min), (1, 80.0))
+        requests = sum(
+            agg.count for (_, s, _l), agg in c._buckets.items() if s == "requests"
+        )
+        self.assertEqual(requests, 3, "refusals are still requests")
+        geo = c._buckets[(T0, "requests.geo", "country=ZZ")]
+        self.assertEqual(geo.count, 3)
+
     def test_websocket_rows_and_live_gauge(self):
         c = _Counters()
         c.observe_request(
@@ -155,6 +184,12 @@ class TestCounting(unittest.TestCase):
         self.assertIn(("ws.sessions", "result=accepted"), keys)
         self.assertIn(("ws.sessions", "result=refused"), keys)
         self.assertIn(("bytes.in", "group=ws,proto=ws"), keys)
+        # requests, latency, countries and clients are per HTTP request
+        self.assertEqual(
+            {s for s, _l in keys}
+            & {"requests", "latency_ms", "requests.geo", "clients"},
+            set(),
+        )
         live = c._buckets[(T0, "connections.live", "node=n1,proto=ws")]
         self.assertEqual(live.max, 1.0)
 
@@ -277,6 +312,29 @@ class TestRollup(_DB):
         rows = await self._all(TrafficPoint10s, "sessions.active")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].max, float(count))
+
+    async def test_job_flushes_a_write_through_writer(self):
+        # On SQLite the request log flushes only after a request; the rollup
+        # job flushes it too, so an idle node writes its gauge samples.
+        from txwtf.core import request_log
+        from txwtf.core.jobs import TrafficRollupJobManager
+
+        counters = traffic.TrafficCounters(self.engine, node="idle")
+        counters.ws_opened()
+        writer = request_log.RequestLogWriter(self.engine, flush_seconds=0)
+        writer.traffic = counters
+        previous = request_log.get_request_log_writer()
+        request_log.set_request_log_writer(writer)
+        try:
+            await TrafficRollupJobManager(self.engine)._execute_job()
+        finally:
+            request_log.set_request_log_writer(previous)
+        rows = [
+            r
+            for r in await self._all(TrafficPoint10s, "connections.live")
+            if "node=idle" in r.labels
+        ]
+        self.assertEqual([(r.count, r.max) for r in rows], [(1, 1.0)])
 
     async def test_job_purges_old_points(self):
         from txwtf.core.jobs import TrafficRollupJobManager

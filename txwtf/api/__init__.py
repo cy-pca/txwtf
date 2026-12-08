@@ -617,6 +617,7 @@ class RequestLoggingMiddleware:
     def _client(self, scope) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         from txwtf.core import geo
         from txwtf.core.ratelimit import client_identity
+        from txwtf.core.request_log import client_region
 
         peer = (scope.get("client") or (None,))[0]
         addr = client_identity(peer, self._header(scope, b"x-forwarded-for"))
@@ -626,34 +627,13 @@ class RequestLoggingMiddleware:
             country = geo.country_code(addr)
         except Exception:
             country = None
-        try:
-            region = geo.get_geo_service().region_code(addr)
-        except Exception:
-            region = None
-        return addr[:256], country, region
-
-    def _tls(self, scope) -> bool:
-        """Whether the client's connection was TLS.
-
-        Behind a proxy that terminates TLS, ``X-Forwarded-Proto`` counts only
-        from a trusted proxy (the rate limiter's rule, as for the address).
-        """
-        if scope.get("scheme") in ("https", "wss"):
-            return True
-        forwarded = self._header(scope, b"x-forwarded-proto")
-        if not forwarded:
-            return False
-        from txwtf.core.ratelimit import _is_trusted, _trusted_networks
-
-        peer = (scope.get("client") or (None,))[0]
-        if not peer or not _is_trusted(peer, _trusted_networks()):
-            return False
-        return forwarded.split(",")[0].strip().lower() in ("https", "wss")
+        return addr[:256], country, client_region(addr)
 
     def _record(self, scope, **fields) -> None:
         if self.writer is None:
             return
         from txwtf.core import country_policy as cp
+        from txwtf.core.request_log import connection_tls
 
         path = scope.get("path", "") or ""
         addr, country, region = self._client(scope)
@@ -675,7 +655,7 @@ class RequestLoggingMiddleware:
         self.writer.record(
             _route=route if isinstance(route, str) else None,
             _region=region,
-            _tls=self._tls(scope),
+            _tls=connection_tls(scope),
             endpoint=path[:256] or None,
             user_id=scope.get("user_id"),
             user_agent=user_agent[:512] if user_agent else None,

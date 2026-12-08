@@ -1130,6 +1130,18 @@ def get_websocket_router(
                         if not await guard.check_message():
                             return
 
+                        if not isinstance(data, dict):
+                            # Valid JSON but not a message (a list, a
+                            # string): say so rather than fail the handler.
+                            await manager.send_json(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "message": "A message must be a JSON object",
+                                },
+                            )
+                            continue
+
                         msg_type = data.get("type")
 
                         if msg_type == "ping":
@@ -1137,7 +1149,15 @@ def get_websocket_router(
 
                         elif msg_type == "subscribe":
                             channel = data.get("channel")
-                            if channel:
+                            if channel and not isinstance(channel, str):
+                                await manager.send_json(
+                                    websocket,
+                                    {
+                                        "type": "error",
+                                        "message": "channel must be a string",
+                                    },
+                                )
+                            elif channel:
                                 # Check if channel is allowed
                                 if filter_channels({channel}, allowed_channels):
                                     success = await manager.add_channel(
@@ -1169,7 +1189,7 @@ def get_websocket_router(
 
                         elif msg_type == "unsubscribe":
                             channel = data.get("channel")
-                            if channel:
+                            if channel and isinstance(channel, str):
                                 await manager.remove_channel(websocket, channel)
                                 # Stop streaming it as well; leaving the task
                                 # running would keep a bus subscriber alive for

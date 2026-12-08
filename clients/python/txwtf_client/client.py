@@ -2302,9 +2302,10 @@ class TrafficAPI:
         The last complete minute of traffic, summed across nodes.
 
         Returns:
-            Rates per second, requests by status class, latency, logins,
-            refusals, WebSocket sessions, live connections (total and per
-            node) and logged-in sessions.
+            Rates per second, requests by status class, latency (average,
+            peak, p50, p95, p99), logins, refusals, WebSocket sessions,
+            requests by client family, live connections (total and per node)
+            and logged-in sessions.
         """
         return await self.client.request("GET", "/admin/traffic/live")
 
@@ -2321,18 +2322,21 @@ class TrafficAPI:
         One traffic series over a range, summed across nodes.
 
         Args:
-            name: Series name (requests, requests.geo, logins, refusals,
-                ws.sessions, bytes.in, bytes.out, latency_ms,
-                sessions.active, connections.live)
+            name: Series name (requests, requests.geo, clients, logins,
+                refusals, ws.sessions, ws.messages, bytes.in, bytes.out,
+                latency_ms, federation.activities, sessions.active,
+                federation.peers.live, connections.live)
             start: ISO 8601 start (default an hour before end)
             end: ISO 8601 end (default now)
-            step: 10s, 1m, 1h, or auto (the tier that fits the range)
+            step: 10s, 1m, 1h, 1d, or auto (the tier that fits the range;
+                at most 5000 points)
             labels: Keep only points with these label values
             group_by: Labels to keep apart; the others are summed
 
         Returns:
             {name, kind, step, start, end, points: [{t, labels, value,
-            count, sum, min, max}]}
+            count, sum, min, max}]}; latency_ms points add p50, p95, p99
+            and hist, and a connections.live point's max is its peak.
         """
         params: Dict[str, Any] = {"name": name, "step": step}
         if start is not None:
@@ -2345,7 +2349,13 @@ class TrafficAPI:
             params["group_by"] = ",".join(group_by)
         return await self.client.request("GET", "/admin/traffic/series", params=params)
 
-    async def top(self, by: str, hours: int = 24, limit: int = 10) -> Dict[str, Any]:
+    async def top(
+        self,
+        by: str,
+        hours: int = 24,
+        limit: int = 10,
+        labels: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """
         The label values with the most events over the last hours.
 
@@ -2354,15 +2364,16 @@ class TrafficAPI:
                 login_method
             hours: How far back to look (default 24)
             limit: How many entries (default 10, at most 100)
+            labels: Count only events with these values of the ranked
+                series' other labels (e.g. {"country": "US"} for region)
 
         Returns:
             {by, hours, start, end, total, entries: [{value, count, share}]}
         """
-        return await self.client.request(
-            "GET",
-            "/admin/traffic/top",
-            params={"by": by, "hours": hours, "limit": limit},
-        )
+        params: Dict[str, Any] = {"by": by, "hours": hours, "limit": limit}
+        if labels:
+            params["labels"] = ",".join(f"{k}={v}" for k, v in labels.items())
+        return await self.client.request("GET", "/admin/traffic/top", params=params)
 
     async def get_country_policy(self) -> Dict[str, Any]:
         """The country deny/allow policy."""

@@ -16,25 +16,33 @@ country policy's refusals are counted where they're logged:
 ========================  =======================================  ==========
 series                    labels                                   value
 ========================  =======================================  ==========
-``requests``              ``group``, ``method``, ``status_class``, 1
-                          ``tls``
+``requests``              ``group``, ``method``, ``status_class``, 1 per HTTP
+                          ``tls``                                  request
 ``latency_ms``            ``group``                                ms (with a
                                                                    histogram)
 ``bytes.in``              ``proto``, ``group``                     bytes
 ``bytes.out``             ``proto``, ``group``                     bytes
-``requests.geo``          ``country`` (``ZZ`` when unknown),       1
-                          ``region`` (ISO 3166-2, when known)
-``clients``               ``family`` (see :func:`client_family`)   1
+``requests.geo``          ``country`` (``ZZ`` when unknown),       1 per HTTP
+                          ``region`` (ISO 3166-2, when known)      request
+``clients``               ``family`` (see :func:`client_family`)   1 per HTTP
+                                                                   request
 ``logins``                ``method``, ``result``                   1
 ``refusals``              ``reason``                               1
 ``ws.sessions``           ``result`` (``accepted``, ``refused``),  1
                           ``tls``
+``ws.messages``           ``direction`` (``in``, ``out``),         1 (counted
+                          ``kind``                                 by the
+                                                                   socket)
 ``connections.live``      ``proto`` (``ws``), ``node``             gauge
 ``sessions.active``       (none; the rollup job samples it)        gauge
 ``federation.activities`` ``direction`` (``in``, ``out``),         1
                           ``result``, ``peer``
 ``federation.peers.live`` (none; the rollup job samples it)        gauge
 ========================  =======================================  ==========
+
+``latency_ms`` is the response time of HTTP requests the app answered:
+refusals by the rate limiter or the country policy aren't timed, and
+WebSocket sessions' durations aren't in it.
 
 ``latency_ms`` points also keep a histogram over :data:`HISTOGRAMS`' fixed
 bucket edges, summed like the counts, so reads give p50, p95 and p99 at any
@@ -82,6 +90,14 @@ TIERS: Dict[str, Type[TrafficPointBase]] = {
     "1h": TrafficPoint1h,
 }
 TIER_SECONDS = {"10s": 10, "1m": 60, "1h": 3600}
+# The steps a read can give, and the tier each is read from: a day is the
+# hour tier's buckets folded by UTC day.
+STEPS: Dict[str, Tuple[str, int]] = {
+    "10s": ("10s", 10),
+    "1m": ("1m", 60),
+    "1h": ("1h", 3600),
+    "1d": ("1h", 86400),
+}
 
 # Login routes, and the login method each one is. The OIDC provider's own
 # sign-in pages (/oauth/authorize/...) answer a success with a redirect.
@@ -352,8 +368,14 @@ class TrafficCounters:
     ) -> None:
         """Count one request-log row (see the module docstring's table).
 
-        ``region`` is the client's ISO 3166-2 region and ``tls`` whether the
-        client's connection was TLS; each label is left out when unknown.
+        ``refusal`` names why the rate limiter or country policy refused the
+        request (``rate_limit``, ``country``); a refused request counts in
+        ``requests`` and ``refusals`` but not in ``latency_ms``, nor as a
+        login. A WebSocket session (method ``WS``) counts in ``ws.sessions``
+        and the byte series only: ``requests``, ``latency_ms``,
+        ``requests.geo`` and ``clients`` are per HTTP request. ``region`` is
+        the client's ISO 3166-2 region and ``tls`` whether the client's
+        connection was TLS; each label is left out when unknown.
         """
         path = row.get("endpoint") or "/"
         method = row.get("method") or "GET"
@@ -362,6 +384,12 @@ class TrafficCounters:
         proto = "ws" if method == "WS" else "http"
         tls_label = {} if tls is None else {"tls": "yes" if tls else "no"}
 
+        self.observe(
+            "bytes.in", {"proto": proto, "group": group}, row.get("request_size") or 0
+        )
+        self.observe(
+            "bytes.out", {"proto": proto, "group": group}, row.get("response_size") or 0
+        )
         if proto == "ws":
             self.observe(
                 "ws.sessions",
@@ -377,27 +405,27 @@ class TrafficCounters:
                     **tls_label,
                 },
             )
-            self.observe(
-                "latency_ms", {"group": group}, row.get("response_time_ms") or 0.0
-            )
-        self.observe(
-            "bytes.in", {"proto": proto, "group": group}, row.get("request_size") or 0
-        )
-        self.observe(
-            "bytes.out", {"proto": proto, "group": group}, row.get("response_size") or 0
-        )
-        geo = {"country": row.get("geo_country_code") or "ZZ"}
-        if region:
-            geo["region"] = region
-        self.observe("requests.geo", geo)
-        self.observe("clients", {"family": client_family(row.get("user_agent"))})
-        if self.clients is not None:
-            self.clients.observe(
-                row.get("geo_country_code"),
-                row.get("remote_addr"),
-                self._now(),
-                region=region,
-            )
+            # A refusal is answered before the app runs, so it has no
+            # response time of its own; timing it as 0 ms would pull the
+            # averages and percentiles down during a flood.
+            if refusal is None:
+                self.observe(
+                    "latency_ms", {"group": group}, row.get("response_time_ms") or 0.0
+                )
+            # Countries and clients are per HTTP request, like ``requests``,
+            # so their totals and shares match it.
+            geo = {"country": row.get("geo_country_code") or "ZZ"}
+            if region:
+                geo["region"] = region
+            self.observe("requests.geo", geo)
+            self.observe("clients", {"family": client_family(row.get("user_agent"))})
+            if self.clients is not None:
+                self.clients.observe(
+                    row.get("geo_country_code"),
+                    row.get("remote_addr"),
+                    self._now(),
+                    region=region,
+                )
 
         login_method = _LOGIN_ROUTES.get(path) if method == "POST" else None
         if login_method and refusal is None:
@@ -687,6 +715,29 @@ class _BackfillCounters(TrafficCounters):
         return self.at
 
 
+def backfill_refusal(
+    method: Optional[str], status: Optional[int], response_time_ms: Optional[float]
+) -> Optional[str]:
+    """The refusal an old request-log row was, for the backfill.
+
+    The rate limiter and the country policy log their refusals with a
+    response time of exactly 0 ms (they answer before anything is timed), and
+    nothing else does: a 429 or 403 the app answered itself (a federation
+    limit, a permission check) has its real time. So a 0 ms 429 is
+    ``rate_limit`` and a 0 ms 403 is ``country``; for a WebSocket session the
+    duration is 0 only when the policy closed the handshake. A login the
+    country policy refused inside the login route was timed, and can't be
+    told from a failed login; it counts as one.
+    """
+    if response_time_ms is None or response_time_ms != 0:
+        return None
+    if status == 429 and method != "WS":
+        return "rate_limit"
+    if status == 403:
+        return "country"
+    return None
+
+
 async def _backfill_setting(session, name: str) -> Optional[str]:
     from txwtf.core import get_setting
 
@@ -725,7 +776,9 @@ async def backfill_from_request_logs(
     Requests, latency, bytes, countries, clients, logins and refusals are
     counted as :meth:`TrafficCounters.observe_request` does; the group comes
     from ``groups`` (the app's known groups), and regions and TLS are unknown
-    for old rows. Progress is kept in settings ``traffic.backfill.*`` (the
+    for old rows. The log has no refusal column, so a refusal is inferred
+    (:func:`backfill_refusal`): a rate-limited login counts as a refusal, not
+    a failed login, and refusals aren't timed. Progress is kept in settings ``traffic.backfill.*`` (the
     cut-off, the last row id, done), so it's idempotent. Returns
     ``{"rows", "done"}``.
     """
@@ -792,7 +845,8 @@ async def backfill_from_request_logs(
                 "response_size": r.response_size,
                 "geo_country_code": r.geo_country_code,
                 "user_agent": r.user_agent,
-            }
+            },
+            backfill_refusal(r.method, r.status_code, r.response_time_ms),
         )
     hours: Dict[Tuple, _Agg] = defaultdict(_Agg)
     minutes: Dict[Tuple, _Agg] = defaultdict(_Agg)
@@ -901,11 +955,14 @@ async def read_series(
     tier: Optional[str] = None,
     labels: Optional[Dict[str, str]] = None,
     group_by: Optional[Sequence[str]] = None,
+    step: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Points of ``series`` in ``[start, end)``, summed across nodes.
 
     ``labels`` keeps only label sets with those values; ``group_by`` names the
-    labels to keep apart (the others are summed over). Returns
+    labels to keep apart (the others are summed over). ``step`` (seconds, a
+    multiple of the tier's) folds the tier's buckets into coarser ones, as
+    :data:`STEPS`' ``1d`` does. Returns
     ``[{"t": iso, "labels": {...}, "count", "sum", "min", "max"}]`` sorted by
     time; a series with a histogram adds ``hist`` and ``p50``, ``p95`` and
     ``p99``.
@@ -915,7 +972,7 @@ async def read_series(
     keep = list(group_by or [])
     out: Dict[Tuple, _Agg] = defaultdict(_Agg)
     for bucket, label_text, count, total, lo, hi, hist in await _stitched_rows(
-        session, series, start, end, tier
+        session, series, start, end, tier, step
     ):
         parsed = parse_labels(label_text)
         if not _matches(parsed, labels):
@@ -946,19 +1003,21 @@ async def read_gauge(
     end: datetime,
     tier: Optional[str] = None,
     labels: Optional[Dict[str, str]] = None,
+    step: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """A per-node gauge in ``[start, end)``, added up across nodes.
 
     Each node's average over a bucket is ``sum / count`` of its rows; the
     total is the nodes' averages added, and ``peak`` their peaks added (an
-    upper bound, since the peaks needn't coincide). Returns
-    ``[{"t", "total", "peak", "nodes": {node: average}}]`` sorted by time.
+    upper bound, since the peaks needn't coincide). ``step`` is as for
+    :func:`read_series`. Returns ``[{"t", "total", "peak", "nodes":
+    {node: average}, "node_peaks": {node: peak}}]`` sorted by time.
     """
     start, end = _aware(start), _aware(end)
     tier = tier or pick_tier(start, end)
     per_node: Dict[Tuple[datetime, str], _Agg] = defaultdict(_Agg)
     for bucket, label_text, count, total, _lo, hi, _hist in await _stitched_rows(
-        session, series, start, end, tier
+        session, series, start, end, tier, step
     ):
         parsed = parse_labels(label_text)
         if not _matches(parsed, labels):
@@ -970,9 +1029,12 @@ async def read_gauge(
             agg.max = hi if agg.max is None else max(agg.max, hi)
     buckets: Dict[datetime, Dict[str, Any]] = {}
     for (bucket, node), agg in per_node.items():
-        point = buckets.setdefault(bucket, {"total": 0.0, "peak": 0.0, "nodes": {}})
+        point = buckets.setdefault(
+            bucket, {"total": 0.0, "peak": 0.0, "nodes": {}, "node_peaks": {}}
+        )
         average = agg.sum / agg.count if agg.count else 0.0
         point["nodes"][node] = average
+        point["node_peaks"][node] = agg.max or 0.0
         point["total"] += average
         point["peak"] += agg.max or 0.0
     return [{"t": t.isoformat(), **buckets[t]} for t in sorted(buckets)]

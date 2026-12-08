@@ -29,7 +29,7 @@ from txwtf.core import (
 from txwtf.core import traffic
 from txwtf.core.db import SYSTEM_USER_ID, get_session
 from txwtf.core.errors import GroupError
-from txwtf.core.model import TrafficPoint1m, TrafficPoint10s
+from txwtf.core.model import TrafficPoint1h, TrafficPoint1m, TrafficPoint10s
 
 try:
     from txwtf_client import TxwtfClient
@@ -310,6 +310,103 @@ class TestSeries(_AppCase):
             {"a": 5.0, "b": 3.0},
         )
 
+    async def test_node_gauge_peak(self):
+        t = traffic.floor_time(self.now - timedelta(minutes=5), 10)
+        await self._add(
+            [
+                # node a: samples 2 and 8 (average 5, peak 8); node b: 3
+                _point(
+                    TrafficPoint10s,
+                    "connections.live",
+                    "node=a,proto=ws",
+                    t,
+                    2,
+                    10.0,
+                    2.0,
+                    8.0,
+                ),
+                _point(
+                    TrafficPoint10s, "connections.live", "node=b,proto=ws", t, 1, 3.0
+                ),
+            ]
+        )
+        body = (
+            await self._get("/admin/traffic/series", name="connections.live")
+        ).json()
+        self.assertEqual(
+            [(p["value"], p["max"]) for p in body["points"]], [(8.0, 11.0)]
+        )
+        body = (
+            await self._get(
+                "/admin/traffic/series", name="connections.live", group_by="node"
+            )
+        ).json()
+        self.assertEqual(
+            {p["labels"]["node"]: (p["value"], p["max"]) for p in body["points"]},
+            {"a": (5.0, 8.0), "b": (3.0, 3.0)},
+        )
+
+    async def test_step_1d_folds_hours_by_day(self):
+        day = traffic.floor_time(self.now - timedelta(days=3), 86400)
+        await self._add(
+            [
+                _point(TrafficPoint1h, "requests", "group=user", day, 4),
+                _point(
+                    TrafficPoint1h,
+                    "requests",
+                    "group=user",
+                    day + timedelta(hours=5),
+                    6,
+                ),
+                _point(
+                    TrafficPoint1h,
+                    "requests",
+                    "group=user",
+                    day + timedelta(days=1, hours=2),
+                    1,
+                ),
+            ]
+        )
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
+            mark = traffic.floor_time(self.now, 3600)
+            await set_setting(session, "traffic", "rollup", "tier_1h", mark.isoformat())
+        frm = (day - timedelta(days=1)).isoformat()
+        body = (
+            await self._get(
+                "/admin/traffic/series",
+                name="requests",
+                step="1d",
+                **{"from": frm, "to": mark.isoformat()},
+            )
+        ).json()
+        self.assertEqual(body["step"], "1d")
+        self.assertEqual(
+            [(p["t"], p["value"]) for p in body["points"]],
+            [
+                (day.isoformat(), 10.0),
+                ((day + timedelta(days=1)).isoformat(), 1.0),
+            ],
+        )
+
+    async def test_auto_takes_days_past_the_point_cap(self):
+        to = self.now
+        frm = to - timedelta(days=400)  # 9600 hours
+        resp = await self._get(
+            "/admin/traffic/series",
+            name="requests",
+            **{"from": frm.isoformat(), "to": to.isoformat()},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["step"], "1d")
+        resp = await self._get(
+            "/admin/traffic/series",
+            name="requests",
+            step="1h",
+            **{"from": frm.isoformat(), "to": to.isoformat()},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("1d", resp.json()["detail"])
+
     async def test_coarse_tier_then_finer_after_the_watermark(self):
         mark = traffic.floor_time(self.now - timedelta(minutes=30), 60)
         before = mark - timedelta(minutes=10)
@@ -391,6 +488,32 @@ class TestTop(_AppCase):
             [("US", 9, 0.9), ("NL", 1, 0.1)],
         )
 
+    async def test_labels_filter(self):
+        t = traffic.floor_time(self.now - timedelta(minutes=20), 10)
+        await self._add(
+            [
+                _point(
+                    TrafficPoint10s, "requests.geo", "country=US,region=US-TX", t, 5
+                ),
+                _point(
+                    TrafficPoint10s, "requests.geo", "country=US,region=US-CA", t, 2
+                ),
+                _point(
+                    TrafficPoint10s, "requests.geo", "country=CA,region=CA-ON", t, 9
+                ),
+            ]
+        )
+        body = (
+            await self._get("/admin/traffic/top", by="region", labels="country=US")
+        ).json()
+        self.assertEqual(body["total"], 7)
+        self.assertEqual(
+            [(e["value"], e["count"]) for e in body["entries"]],
+            [("US-TX", 5), ("US-CA", 2)],
+        )
+        resp = await self._get("/admin/traffic/top", by="region", labels="country")
+        self.assertEqual(resp.status_code, 400)
+
     async def test_unknown_dimension(self):
         resp = await self._get("/admin/traffic/top", by="browser")
         self.assertEqual(resp.status_code, 400)
@@ -417,6 +540,10 @@ class TestClient(_AppCase):
             self.assertEqual([p["value"] for p in series["points"]], [4.0])
             top = await client.traffic.top("refusal_reason", hours=1)
             self.assertEqual(top["entries"][0]["value"], "rate_limit")
+            top = await client.traffic.top(
+                "refusal_reason", hours=1, labels={"reason": "country"}
+            )
+            self.assertEqual(top["total"], 0)
             policy = await client.traffic.get_country_policy()
             self.assertEqual(policy["mode"], "off")
         finally:

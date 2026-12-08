@@ -1503,7 +1503,9 @@ class TrafficRollupJobManager(BaseJobManager):
     ``traffic_point_10s`` into ``traffic_point_1m`` and complete hours of
     ``traffic_point_1m`` into ``traffic_point_1h``, and samples
     ``sessions.active`` (live, unexpired sessions) and
-    ``federation.peers.live`` as 10 s points. Each rollup keeps a watermark,
+    ``federation.peers.live`` as 10 s points. With a write-through request
+    log (SQLite) it first flushes the traffic counters, so an idle node still
+    writes its gauge samples once a minute. Each rollup keeps a watermark,
     so a bucket is folded once even across restarts. Until it is done, each
     run first folds a chunk of the request log from before the series began
     into the minute and hour tiers (:func:`txwtf.core.traffic.backfill_from_request_logs`).
@@ -1551,7 +1553,15 @@ class TrafficRollupJobManager(BaseJobManager):
 
     async def _execute_job(self) -> Dict[str, Any]:
         from txwtf.core import traffic
+        from txwtf.core.request_log import get_request_log_writer
 
+        # A write-through writer (SQLite) flushes only after a request, so an
+        # idle node would sample no gauges (connections.live) and keep counts
+        # made outside requests (ws.messages, federation) in memory. Flush it
+        # once a tick, the current bucket included, so they're written.
+        writer = get_request_log_writer()
+        if writer is not None and writer.write_through:
+            await writer.flush(final=True)
         backfill: Dict[str, Any] = {"rows": 0, "done": True}
         if not self._backfill_done:
             counters = traffic.get_traffic_counters()

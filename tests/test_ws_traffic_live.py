@@ -368,6 +368,22 @@ class TestWsMessages:
             ("out", "unsubscribed"): 1,
         }
 
+    async def test_a_message_that_is_not_an_object_is_an_error(self, env, counters):
+        app = _app(env["engine"])
+        _, alice_token, _ = env["alice"]
+        sock = await _socket(app, alice_token, "events.public")
+        await sock.open()
+        for message in (["ping"], "ping", 7, None):
+            _send(sock, message)
+            frame = await sock.frame()
+            assert frame["type"] == "error", frame
+        _send(sock, {"type": "subscribe", "channel": ["events.public"]})
+        assert (await sock.frame())["type"] == "error"
+        # The handler is still there.
+        assert await sock.ping()
+        await sock.hang_up()
+        assert _ws_messages(counters)[("in", "other")] == 4
+
     async def test_pushes_are_counted(self, env, counters):
         app = _app(env["engine"])
         _, admin_token, _ = env["admin"]

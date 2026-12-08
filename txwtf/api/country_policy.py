@@ -216,7 +216,7 @@ class CountryPolicyMiddleware:
             return
 
         await refusal_response(country)(scope, receive, send)
-        _log_refusal(method, path, addr, country, headers, user_id, 403)
+        _log_refusal(scope, method, path, addr, country, headers, user_id, 403)
 
     async def _websocket(self, scope, receive, send, country, path, addr, headers):
         query = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
@@ -225,7 +225,7 @@ class CountryPolicyMiddleware:
             # message first, then close before accepting (a 403 handshake).
             await receive()
             await send({"type": "websocket.close", "code": WS_CLOSE_COUNTRY_REFUSED})
-            _log_refusal("WS", path, addr, country, headers, None, 403)
+            _log_refusal(scope, "WS", path, addr, country, headers, None, 403)
             return
 
         # Authenticated after the handshake is charged; _resolve_auth applies
@@ -276,10 +276,16 @@ class CountryPolicyMiddleware:
             return False
 
 
-def _log_refusal(method, path, addr, country, headers, user_id, status) -> None:
+def _log_refusal(scope, method, path, addr, country, headers, user_id, status) -> None:
     """One request-log row for a refusal; no SystemLog row."""
     try:
-        from txwtf.core.request_log import record_request
+        from txwtf.core.request_log import (
+            client_region,
+            connection_tls,
+            record_request,
+        )
+
+        known = country != cp.UNKNOWN_COUNTRY
 
         user_agent = headers.get("user-agent")
         referrer = headers.get("referer")
@@ -289,9 +295,11 @@ def _log_refusal(method, path, addr, country, headers, user_id, status) -> None:
             status_code=status,
             response_time_ms=0.0,
             _refusal="country",
+            _region=client_region(addr) if known else None,
+            _tls=connection_tls(scope),
             user_id=user_id,
             remote_addr=addr[:256] if addr else None,
-            geo_country_code=None if country == cp.UNKNOWN_COUNTRY else country,
+            geo_country_code=country if known else None,
             user_agent=user_agent[:512] if user_agent else None,
             referrer=referrer[:512] if referrer else None,
         )

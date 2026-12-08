@@ -175,6 +175,41 @@ def record_request(**fields: Any) -> None:
         _writer.record(**fields)
 
 
+def connection_tls(scope) -> bool:
+    """Whether the client's connection was TLS, for the series' ``tls`` label.
+
+    Behind a proxy that terminates TLS, ``X-Forwarded-Proto`` counts only
+    from a trusted proxy (the rate limiter's rule, as for the address).
+    """
+    if scope.get("scheme") in ("https", "wss"):
+        return True
+    forwarded = None
+    for key, value in scope.get("headers") or ():
+        if key == b"x-forwarded-proto":
+            forwarded = value.decode("latin-1")
+            break
+    if not forwarded:
+        return False
+    from txwtf.core.ratelimit import _is_trusted, _trusted_networks
+
+    peer = (scope.get("client") or (None,))[0]
+    if not peer or not _is_trusted(peer, _trusted_networks()):
+        return False
+    return forwarded.split(",")[0].strip().lower() in ("https", "wss")
+
+
+def client_region(addr: Optional[str]) -> Optional[str]:
+    """The ISO 3166-2 region of a client address, or None when unknown."""
+    if not addr:
+        return None
+    from txwtf.core import geo
+
+    try:
+        return geo.get_geo_service().region_code(addr)
+    except Exception:
+        return None
+
+
 async def flush_request_log() -> int:
     """Write the queued rows now (tests, and before reading the log)."""
     if _writer is None:
