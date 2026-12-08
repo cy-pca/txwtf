@@ -6,7 +6,9 @@ name: cvcpkg validate
 #   - scripts/cvcpkg_pins.py check: poetry.lock is on the versions cvcpkg
 #     ships;
 #   - scripts/cvcpkg_pins.py recipe-check: txwtf-cp312 depends on exactly what
-#     poetry.lock installs with the production extras.
+#     poetry.lock installs with the production extras, and
+#     .github/cvcpkg-test-requirements.yaml (ci.yaml's test lanes) lists what
+#     it installs with the dev group and TEST_EXTRAS.
 #
 # CVCPKG_SHA pins cy-pca/cvcpkg: the CLI and its bundled recipe tree, i.e. the
 # shared dependency set. Recipes that open cvcpkg PRs add or update are
@@ -24,6 +26,7 @@ on:
       - "clients/python/pyproject.toml"
       - "alembic.ini"
       - "scripts/cvcpkg_pins.py"
+      - ".github/cvcpkg-test-requirements.yaml"
       - ".github/workflows/cvcpkg-*.yml"
   push:
     branches: ["master"]
@@ -34,6 +37,7 @@ on:
       - "clients/python/pyproject.toml"
       - "alembic.ini"
       - "scripts/cvcpkg_pins.py"
+      - ".github/cvcpkg-test-requirements.yaml"
       - ".github/workflows/cvcpkg-*.yml"
   workflow_dispatch:
 
@@ -131,6 +135,16 @@ jobs:
         run: |
           python scripts/cvcpkg_pins.py --extras "${PRODUCTION_EXTRAS}" \
             --recipe recipes/txwtf-cp312/recipe.yaml recipe-check
+
+      - name: CI's test environment matches poetry.lock
+        run: |
+          # TEST_EXTRAS and CVCPKG_TEST_SKIP are ci.yaml's.
+          ci() { sed -n "s/^  $1: \"\(.*\)\"$/\1/p" .github/workflows/ci.yaml; }
+          extras="$(ci TEST_EXTRAS)" skip="$(ci CVCPKG_TEST_SKIP)"
+          [ -n "${extras}" ] && [ -n "${skip}" ] \
+            || { echo "::error::ci.yaml has no TEST_EXTRAS or CVCPKG_TEST_SKIP"; exit 1; }
+          python scripts/cvcpkg_pins.py --extras "${extras// /,}" --with dev --skip "${skip}" \
+            --recipe .github/cvcpkg-test-requirements.yaml recipe-check
 
       - name: Cleanup
         if: always()
