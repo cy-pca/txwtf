@@ -289,7 +289,11 @@ def _log_refusal(scope, method: str, path: str, identity: str, headers) -> None:
     """
     try:
         from txwtf.core.geo import country_code
-        from txwtf.core.request_log import record_request
+        from txwtf.core.request_log import (
+            client_region,
+            connection_tls,
+            record_request,
+        )
 
         addr = None if identity == "unknown" else identity
         try:
@@ -304,6 +308,8 @@ def _log_refusal(scope, method: str, path: str, identity: str, headers) -> None:
             status_code=429,
             response_time_ms=0.0,
             _refusal="rate_limit",
+            _region=client_region(addr) if country else None,
+            _tls=connection_tls(scope),
             remote_addr=addr[:256] if addr else None,
             geo_country_code=country,
             user_agent=user_agent[:512] if user_agent else None,

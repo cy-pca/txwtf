@@ -13,6 +13,7 @@ Clocks are fixed: the CI runner is slow enough that wall-clock windows move.
 """
 
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from sqlmodel import select
@@ -25,6 +26,7 @@ from txwtf.core import country_policy as cp
 from txwtf.core import propagation, traffic
 from txwtf.core.db import SYSTEM_USER_ID, get_session
 from txwtf.core.errors import FederationError
+from txwtf.core.request_log import connection_tls
 from txwtf.core.model import (
     RequestLog,
     TrafficPoint1h,
@@ -119,6 +121,15 @@ class TestLabels(unittest.TestCase):
             ("requests", "group=social,method=GET,status_class=2xx,tls=yes"), keys
         )
 
+    def test_backfill_refusal(self):
+        self.assertEqual(traffic.backfill_refusal("GET", 429, 0.0), "rate_limit")
+        self.assertEqual(traffic.backfill_refusal("GET", 403, 0.0), "country")
+        self.assertEqual(traffic.backfill_refusal("WS", 403, 0.0), "country")
+        self.assertIsNone(traffic.backfill_refusal("GET", 429, 3.0))
+        self.assertIsNone(traffic.backfill_refusal("GET", 403, 0.5))
+        self.assertIsNone(traffic.backfill_refusal("GET", 200, 0.0))
+        self.assertIsNone(traffic.backfill_refusal("GET", 429, None))
+
     def test_oauth_logins_succeed_with_a_redirect(self):
         c = _Counters()
         c.observe_request(
@@ -151,6 +162,54 @@ def _scope(peer="203.0.113.9", headers=(), **extra):
     }
 
 
+class TestRefusalLabels(unittest.TestCase):
+    """The rate limiter's and country policy's refusals carry tls and region."""
+
+    def setUp(self):
+        from txwtf.core import request_log
+
+        self.writer = _Writer()
+        self._previous = request_log.get_request_log_writer()
+        request_log.set_request_log_writer(self.writer)
+        self.addCleanup(request_log.set_request_log_writer, self._previous)
+        patcher = mock.patch.object(
+            request_log, "client_region", lambda addr: "US-TX" if addr else None
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_rate_limit_refusal(self):
+        from txwtf.api import ratelimit
+
+        scope = _scope(peer="127.0.0.1", headers=[("x-forwarded-proto", "https")])
+        with mock.patch("txwtf.core.geo.country_code", return_value="US"):
+            ratelimit._log_refusal(scope, "GET", "/user/x", "198.51.100.7", {})
+        row = self.writer.rows[-1]
+        self.assertEqual((row["_refusal"], row["_tls"]), ("rate_limit", True))
+        self.assertEqual(row["_region"], "US-TX")
+        with mock.patch("txwtf.core.geo.country_code", return_value=None):
+            ratelimit._log_refusal(_scope(), "GET", "/user/x", "unknown", {})
+        row = self.writer.rows[-1]
+        self.assertEqual((row["_tls"], row["_region"]), (False, None))
+
+    def test_country_refusal(self):
+        from txwtf.api import country_policy
+
+        scope = _scope(scheme="https")
+        country_policy._log_refusal(
+            scope, "GET", "/user/x", "198.51.100.7", "KP", {}, None, 403
+        )
+        row = self.writer.rows[-1]
+        self.assertEqual((row["_refusal"], row["_tls"]), ("country", True))
+        self.assertEqual(row["_region"], "US-TX")
+        country_policy._log_refusal(
+            _scope(), "WS", "/ws/events", None, cp.UNKNOWN_COUNTRY, {}, None, 403
+        )
+        row = self.writer.rows[-1]
+        self.assertEqual((row["_tls"], row["_region"]), (False, None))
+        self.assertIsNone(row["geo_country_code"])
+
+
 class TestMiddlewareLabels(unittest.TestCase):
     def setUp(self):
         self.writer = _Writer()
@@ -158,10 +217,11 @@ class TestMiddlewareLabels(unittest.TestCase):
 
     def test_tls_from_a_trusted_proxy_only(self):
         forwarded = [("x-forwarded-proto", "https")]
-        self.assertTrue(self.mw._tls(_scope(peer="127.0.0.1", headers=forwarded)))
-        self.assertFalse(self.mw._tls(_scope(peer="203.0.113.9", headers=forwarded)))
-        self.assertTrue(self.mw._tls(_scope(scheme="https")))
-        self.assertFalse(self.mw._tls(_scope(peer="127.0.0.1")))
+        tls = connection_tls
+        self.assertTrue(tls(_scope(peer="127.0.0.1", headers=forwarded)))
+        self.assertFalse(tls(_scope(peer="203.0.113.9", headers=forwarded)))
+        self.assertTrue(tls(_scope(scheme="https")))
+        self.assertFalse(tls(_scope(peer="127.0.0.1")))
 
     def test_country_refused_login(self):
         scope = _scope(**{cp.SCOPE_REFUSED: "KP"})
@@ -276,6 +336,56 @@ class TestBackfill(_DB):
             )
         self.assertEqual(sum(p["count"] for p in points), 8)  # 6 + seam + 1 point
         self.assertEqual(sum(sum(p["hist"] or []) for p in latency), 7)
+
+    async def test_infers_refusals(self):
+        first = T0 + timedelta(minutes=20)
+        old = first - timedelta(hours=3)
+
+        def row(endpoint, method, status, ms):
+            return RequestLog(
+                timestamp=old,
+                endpoint=endpoint,
+                method=method,
+                status_code=status,
+                response_time_ms=ms,
+            )
+
+        rows = [
+            row("/user/login", "POST", 429, 0.0),  # the rate limiter's
+            row("/user/x", "GET", 403, 0.0),  # the country policy's
+            row("/ws/events", "WS", 403, 0.0),  # its WebSocket refusal
+            row("/user/login", "POST", 401, 30.0),  # a failed login
+            row("/user/x", "GET", 403, 12.0),  # the app's own 403
+            row("/user/x", "POST", 429, 8.0),  # the app's own 429
+        ]
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            s.add_all(rows)
+            s.add(_point(TrafficPoint10s, "requests", "group=user", first, 1))
+            await s.commit()
+        for _ in range(3):
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                done = await traffic.backfill_from_request_logs(
+                    s, now=first + timedelta(days=1), groups={"user", "ws"}
+                )
+            if done["done"]:
+                break
+
+        async def by(series, label):
+            out = {}
+            for r in await self._all(TrafficPoint1h, series):
+                value = traffic.parse_labels(r.labels).get(label)
+                out[value] = out.get(value, 0) + r.count
+            return out
+
+        self.assertEqual(
+            await by("refusals", "reason"),
+            {"rate_limit": 1, "country": 2, "auth": 1},
+        )
+        self.assertEqual(await by("logins", "result"), {"fail": 1})
+        latency = await self._all(TrafficPoint1h, "latency_ms")
+        self.assertEqual(sum(r.count for r in latency), 3, "refusals aren't timed")
+        requests = await self._all(TrafficPoint1h, "requests")
+        self.assertEqual(sum(r.count for r in requests), 5)
 
 
 class TestPublicRegions(_PublicCase):

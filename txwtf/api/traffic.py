@@ -4,9 +4,10 @@ Traffic analytics admin API (TA3 of docs/roadmap/TRAFFIC_ANALYTICS.md).
 - ``GET /admin/traffic/live``: the last complete minute, summed across nodes,
   with the live WebSocket connections per node.
 - ``GET /admin/traffic/series``: one series over a range, from the tier that
-  fits it (or the one asked for), filtered and split by labels.
-- ``GET /admin/traffic/top``: the groups, countries, status classes, refusal
-  reasons or login methods with the most events over the last hours.
+  fits it (or the step asked for, up to a day), filtered and split by labels.
+- ``GET /admin/traffic/top``: the groups, countries, regions, client
+  families, status classes, refusal reasons or login methods with the most
+  events over the last hours, optionally filtered by labels.
 
 All three need ``StatsTrafficView``. The country policy's endpoints are in
 :mod:`txwtf.api.country_policy`. The figures come from
@@ -33,7 +34,9 @@ from txwtf.core.db import get_session
 
 logger = logging.getLogger(__name__)
 
-# A series read returns at most this many buckets per label set.
+# A series read returns at most this many buckets per label set: at step
+# 1h that's about 208 days, so longer ranges need step 1d (the hour tier
+# keeps 1095 days).
 MAX_POINTS = 5000
 # The furthest back /admin/traffic/top looks (the hour tier's default
 # retention).
@@ -122,7 +125,8 @@ def get_traffic_router(
             None, alias="to", description="ISO 8601; default now"
         ),
         step: str = Query(
-            "auto", description="10s, 1m, 1h, or auto (the tier that fits the range)"
+            "auto",
+            description="10s, 1m, 1h, 1d, or auto (the tier that fits the range)",
         ),
         labels: Optional[str] = Query(
             None, description="Keep only these label values: key=value,key=value"
@@ -138,7 +142,9 @@ def get_traffic_router(
         A point's ``value`` is what the series measures (``kind``): events
         for ``count``, bytes for ``sum``, the average for ``mean`` and
         ``gauge``, and the nodes added up for ``node_gauge``
-        (``group_by=node`` gives each node). The latest minutes come from the
+        (``group_by=node`` gives each node), whose ``max`` is the peak.
+        ``1d`` folds the hour tier by UTC day; ``auto`` takes it when hours
+        would be more than ``MAX_POINTS``. The latest minutes come from the
         finer tiers until the rollup reaches them.
         """
         kind = traffic.SERIES.get(name)
@@ -151,18 +157,23 @@ def get_traffic_router(
         frm = _parse_time(start, "from") or to - timedelta(hours=1)
         if frm >= to:
             raise HTTPException(status_code=400, detail="from must be before to")
+        span = (to - frm).total_seconds()
         if step == "auto":
-            tier = traffic.pick_tier(frm, to)
-        elif step in traffic.TIERS:
-            tier = step
-        else:
+            step = traffic.pick_tier(frm, to)
+            if span / traffic.STEPS[step][1] > MAX_POINTS:
+                step = "1d"
+        elif step not in traffic.STEPS:
             raise HTTPException(
-                status_code=400, detail="step must be 10s, 1m, 1h or auto"
+                status_code=400, detail="step must be 10s, 1m, 1h, 1d or auto"
             )
-        if (to - frm).total_seconds() / traffic.TIER_SECONDS[tier] > MAX_POINTS:
+        tier, seconds = traffic.STEPS[step]
+        if span / seconds > MAX_POINTS:
             raise HTTPException(
                 status_code=400,
-                detail=f"More than {MAX_POINTS} points at step {tier}; use a coarser step",
+                detail=(
+                    f"More than {MAX_POINTS} points at step {step}; use a coarser "
+                    "step (up to 1d) or a shorter range"
+                ),
             )
         want = _parse_labels(labels)
         keep = [g.strip() for g in (group_by or "").split(",") if g.strip()]
@@ -172,18 +183,23 @@ def get_traffic_router(
                 if kind == "node_gauge":
                     points = []
                     for p in await traffic.read_gauge(
-                        session, name, frm, to, tier=tier, labels=want
+                        session, name, frm, to, tier=tier, labels=want, step=seconds
                     ):
                         if "node" in keep:
                             points.extend(
                                 TrafficSeriesPoint(
-                                    t=p["t"], labels={"node": node}, value=value
+                                    t=p["t"],
+                                    labels={"node": node},
+                                    value=value,
+                                    max=p["node_peaks"].get(node),
                                 )
                                 for node, value in sorted(p["nodes"].items())
                             )
                         else:
                             points.append(
-                                TrafficSeriesPoint(t=p["t"], value=p["total"])
+                                TrafficSeriesPoint(
+                                    t=p["t"], value=p["total"], max=p["peak"]
+                                )
                             )
                 else:
                     points = [
@@ -196,12 +212,13 @@ def get_traffic_router(
                             tier=tier,
                             labels=want,
                             group_by=keep,
+                            step=seconds,
                         )
                     ]
         return TrafficSeriesResponse(
             name=name,
             kind=kind,
-            step=tier,
+            step=step,
             start=frm.isoformat(),
             end=to.isoformat(),
             points=points,
@@ -218,20 +235,33 @@ def get_traffic_router(
         ),
         hours: int = Query(24, ge=1, le=MAX_TOP_HOURS),
         limit: int = Query(10, ge=1, le=100),
+        labels: Optional[str] = Query(
+            None,
+            description=(
+                "Count only events with these label values of the ranked "
+                "series: key=value,key=value (e.g. status_class=5xx for by=group)"
+            ),
+        ),
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
         """The label values with the most events over the last ``hours``.
 
-        ``share`` is each one's fraction of the total.
+        ``share`` is each one's fraction of the total. ``labels`` filters on
+        the other labels of the series ``by`` ranks (``requests`` for
+        ``group`` and ``status_class``, ``requests.geo`` for ``country`` and
+        ``region``, and so on), e.g. ``by=region&labels=country=US``.
         """
         if by not in traffic.TOP_BY:
             detail = f"by must be one of {', '.join(traffic.TOP_BY)}"
             raise HTTPException(status_code=400, detail=detail)
+        want = _parse_labels(labels)
         to = datetime.now(timezone.utc)
         frm = to - timedelta(hours=hours)
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with _session(token_payload) as session:
-                result = await traffic.top(session, by, frm, to, limit=limit)
+                result = await traffic.top(
+                    session, by, frm, to, limit=limit, labels=want
+                )
         return TrafficTopResponse(
             by=by,
             hours=hours,

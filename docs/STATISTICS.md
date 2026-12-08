@@ -223,7 +223,8 @@ All API requests and WebSocket sessions (except static files and the root page) 
 - The client's country (`geo_country_code`), from a cached GeoLite2 lookup; country only. The
   database (`GEOIP_DATABASE_PATH`) is reopened within a minute when its file changes or appears
 - Request and response sizes in bytes
-- Requests the rate limiter refuses, with status 429
+- Requests the rate limiter refuses, with status 429, and the country policy's refusals, with
+  status 403; both with a response time of 0
 
 Rows are written in batches by `txwtf.core.request_log.RequestLogWriter`: every
 `TXWTF_REQUEST_LOG_FLUSH_SECONDS` (default 2 on PostgreSQL and MySQL) and at shutdown. On SQLite the
@@ -240,11 +241,11 @@ log flushes. Only complete buckets are written, except at shutdown.
 
 | Series | Labels | Value |
 |---|---|---|
-| `requests` | `group`, `method`, `status_class`, `tls` | 1 per request |
-| `latency_ms` | `group` | response time (a WebSocket session's duration), with a histogram |
+| `requests` | `group`, `method`, `status_class`, `tls` | 1 per HTTP request |
+| `latency_ms` | `group` | response time of an HTTP request the app answered, with a histogram |
 | `bytes.in`, `bytes.out` | `proto` (`http`, `ws`), `group` | request and response sizes |
-| `requests.geo` | `country` (`ZZ` when unknown), `region` (ISO 3166-2, when known) | 1 per request |
-| `clients` | `family` (`browser`, `nicotina`, `sdk`, `bot`, `other`) | 1 per request |
+| `requests.geo` | `country` (`ZZ` when unknown), `region` (ISO 3166-2, when known) | 1 per HTTP request |
+| `clients` | `family` (`browser`, `nicotina`, `sdk`, `bot`, `other`) | 1 per HTTP request |
 | `ws.sessions` | `result` (`accepted`, `refused`), `tls` | 1 per WebSocket session |
 | `connections.live` | `proto=ws`, `node` | this node's open WebSocket sessions, sampled at each flush (a gauge) |
 | `logins` | `method` (`password`, `2fa`, `oidc`, `oauth`, `device`), `result` (`ok`, `fail`) | 1 per login attempt |
@@ -253,6 +254,13 @@ log flushes. Only complete buckets are written, except at shutdown.
 | `ws.messages` | `direction` (`in`, `out`), `kind` | 1 per `/ws/events` message |
 | `federation.activities` | `direction` (`in`, `out`), `result`, `peer` | 1 per envelope received or delivery tried |
 | `federation.peers.live` | | active peers seen in the last 15 minutes, sampled each minute |
+
+`requests`, `latency_ms`, `requests.geo` and `clients` count HTTP requests only, so their totals
+agree (a country's share of `requests.geo` is its share of `requests`). A WebSocket session counts
+in `ws.sessions` and the byte series; its duration is in the request log but not in any series.
+A refusal by the rate limiter or the country policy counts in `requests` and `refusals` but not in
+`latency_ms`: it is answered before anything is timed, and counting it as 0 ms would pull the
+average and percentiles down during a flood.
 
 `ws.messages` is counted by `txwtf/api/websocket.py`, not from the request log. `kind` is the
 message's `type`: `ping`, `subscribe` or `unsubscribe` from the client, and `connected`, `event`
@@ -289,7 +297,9 @@ only ever inserted: several nodes (or several flushes) can write the same bucket
 the rollup add them up, so no node needs to coordinate with another.
 
 `TrafficRollupJobManager` runs on the leader every `TXWTF_TRAFFIC_ROLLUP_INTERVAL` seconds
-(default 60). It folds 10 s points into minutes and minutes into hours, waiting 20 s (2 min for
+(default 60). On SQLite, where the request log is written at the end of each request, it first
+flushes the counters, so an idle node still writes its `connections.live` samples and its
+`ws.messages` and federation counts. It folds 10 s points into minutes and minutes into hours, waiting 20 s (2 min for
 hours) after a bucket ends so late flushes land first. Its progress is a watermark in the settings
 (`traffic.rollup.tier_1m`, `traffic.rollup.tier_1h`), so each bucket is folded once. The same job
 samples `sessions.active` and `federation.peers.live`.
@@ -298,6 +308,10 @@ samples `sessions.active` and `federation.peers.live`.
 log from before the series began into the minute and hour tiers. That way `request_logs` can keep
 its 30-day default without losing history the series need.
 - The cut-off is the first 10 s point.
+- The request log has no refusal column, so refusals are inferred: a 429 with a response time of
+  0 is `rate_limit` and a 403 with a response time of 0 is `country` (the app's own 429s and 403s
+  have a real response time). A rate-limited login counts as a refusal, not a failed login. A
+  login the country policy refused inside the login route can't be told from a failed one.
 - Rows from before that point's hour go to the hour tier, and also to the minute tier when they're
   less than 31 days old.
 - Rows in the same hour as the first point go to the minute tier. The rollup folds them into that
@@ -332,11 +346,13 @@ All three need `StatsTrafficView` (held by the admin and site admin groups).
   filters (`group=user,status_class=5xx`) and `group_by` keeps labels apart (comma separated). A
   point's `value` is what the series measures, given as `kind`: events (`count`), bytes (`sum`),
   the average (`mean`, `gauge`) or the nodes added up (`node_gauge`; `group_by=node` gives each
-  node). `latency_ms` points add `p50`, `p95`, `p99` and the histogram (`hist`). At most 5000
-  buckets per read.
-- `GET /admin/traffic/top?by=&hours=24&limit=10`: the `group`, `country`, `region`, `client`,
-  `status_class`, `refusal_reason` or `login_method` values with the most events, with their
-  share of the total.
+  node). `latency_ms` points add `p50`, `p95`, `p99` and the histogram (`hist`); a
+  `node_gauge` point's `max` is its peak. `step=1d` folds the hour tier by UTC day. At most 5000
+  buckets per read (about 208 days at `1h`); `auto` picks `1d` when hours would be more.
+- `GET /admin/traffic/top?by=&hours=24&limit=10&labels=`: the `group`, `country`, `region`,
+  `client`, `status_class`, `refusal_reason` or `login_method` values with the most events, with
+  their share of the total. `labels` filters on the ranked series' other labels
+  (`by=region&labels=country=US`, `by=group&labels=status_class=5xx`).
 
 The Python SDK has them as `client.traffic.live()`, `.series(...)` and `.top(...)`, with
 `.get_country_policy()` and `.set_country_policy(...)` for the country policy.
