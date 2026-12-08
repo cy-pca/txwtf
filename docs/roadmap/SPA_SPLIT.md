@@ -206,7 +206,9 @@ these few files wins, so their URLs never break.
      - The first move of a host to `txwtf-full` runs the new release's `deploy.sh` once,
        because the live one installs `txwtf-cp312`.
        See deploy/systemd/README.md, "Moving to txwtf-full", and phase 4's `txwtf-release.sh`.
-   - The `Dockerfile.production` build argument, `TXWTF_SPA_VERSION`.
+   - The `Dockerfile.production` build argument, `TXWTF_SPA_VERSION`. `deploy/txwtf-spa.version` pins
+     the txwtf-spa release for deploys that build the image from a checkout.
+   - `deploy.sh` logs `versions: txwtf-full=… txwtf-cp312=… txwtf-spa=…` for the caller's record.
    - sublevels depends on `txwtf-full`.
    - nicotina's `e2ee.sh` reads from `txwtf-spa`.
 4. **Ops:** cy-pca/ops, txwtf-fleet and provisioning, as listed in Ops above.

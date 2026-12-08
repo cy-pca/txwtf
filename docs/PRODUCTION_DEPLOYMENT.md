@@ -1072,6 +1072,11 @@ at it (docs/roadmap/SPA_SPLIT.md):
 docker build -f Dockerfile.production --build-arg TXWTF_SPA_VERSION=0.7.0 .
 ```
 
+`deploy/txwtf-spa.version` holds the txwtf-spa release this commit is meant to
+run with. Deploy scripts that build the image from a checkout (cy-pca/ops
+`auto-deploy.sh`, cy-pca/txwtf-fleet `deploy-txwtf.sh`) read it and pass it as
+`TXWTF_SPA_VERSION`, so the pin moves with the backend commit.
+
 You can also pin per-invocation without editing the env file:
 
 ```bash

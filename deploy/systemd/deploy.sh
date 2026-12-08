@@ -118,6 +118,12 @@ if [[ "$COMPONENT" == cy-pca/txwtf-full ]] \
     rm -rf "$NEW"
     die "$NEW is not a txwtf-full release (no share/txwtf-full or share/txwtf-spa/web); nothing changed. Moving a host to txwtf-full: deploy/systemd/README.md"
 fi
+# What this release holds, for the deploy log and the caller (deploy-release.yml
+# in cy-pca/ops puts this line in its job summary).
+installed_version() {  # <package>: its version in $NEW, or "-"
+    sed -n 's/^  version: //p' "$NEW/share/libcvc-deps/$1/manifest.yaml" 2>/dev/null | head -n 1 | grep . || echo -
+}
+log "versions: txwtf-full=$(installed_version txwtf-full) txwtf-cp312=$(installed_version txwtf-cp312) txwtf-spa=$(installed_version txwtf-spa)"
 TEMPLATE="$(templates_of "$NEW")/txwtf-backend.service.in"
 [[ -f "$TEMPLATE" ]] || { rm -rf "$NEW"; die "$NEW ships no share/txwtf/deploy (needs a release built with deploy/systemd)"; }
 RUN_PATH="$NEW/bin:/usr/local/bin:/usr/bin:/bin"
