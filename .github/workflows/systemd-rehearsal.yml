@@ -16,12 +16,13 @@ on:
     paths:
       - "deploy/systemd/**"
       - "recipes/txwtf-cp312/**"
+      - "txwtf/api/web.py"
       - ".github/workflows/systemd-rehearsal.yml"
   workflow_dispatch:
     inputs:
       version:
-        description: "txwtf-cp312 version to deploy (0.6.0 or later: the first one published to the cy-pca org)"
-        default: "0.6.0"
+        description: "txwtf-full version to deploy (0.7.0 or later: the first one, from cy-pca/txwtf-spa)"
+        default: "0.7.0"
         type: string
 
 permissions:
@@ -31,7 +32,7 @@ env:
   # cy-pca/cvcpkg master, 2026-10-12 (as in cvcpkg-publish.yml): the CLI on
   # this throwaway runner. A host runs cvcpkg's release binary instead.
   CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
-  VERSION: ${{ inputs.version || '0.6.0' }}
+  VERSION: ${{ inputs.version || '0.7.0' }}
   TXWTF_STATE_DIR: /srv/txwtf
 
 jobs:
@@ -94,6 +95,19 @@ jobs:
           bash deploy/systemd/deploy.sh "$VERSION" rehearsal-2
           readlink /opt/txwtf/current
           curl -sf "http://127.0.0.1:8086/health"; echo
+
+      - name: The backend serves txwtf-spa's web app and its own assets
+        run: |
+          set -euo pipefail
+          web=/opt/txwtf/current/share/txwtf-spa/web
+          test -f "$web/index.html"
+          systemctl show txwtf-backend -p Environment | tr ' ' '\n' | grep -qx "TXWTF_WEB_DIR=$web"
+          curl -sf "http://127.0.0.1:8086/app" -o "$RUNNER_TEMP/app.html"
+          grep -q 'id="navbar-site-title"' "$RUNNER_TEMP/app.html"
+          curl -sf "http://127.0.0.1:8086/static/js/api.js" | cmp - "$web/js/api.js"
+          curl -sf "http://127.0.0.1:8086/static/js/embed.js" -o /dev/null
+          [ "$(curl -sf http://127.0.0.1:8086/static/config.json)" = "{}" ]
+          echo "/app, /static/js/api.js (txwtf-spa) and /static/js/embed.js (backend) served"
 
       - name: The second deploy dumped the database first
         run: |

@@ -39,9 +39,11 @@ import txwtf.api
 app = txwtf.api.create_app()
 assert type(app).__name__ == "FastAPI", type(app)
 pkg = files("txwtf")
-for asset in ("static/index.html", "assets/js/embed.js",
-              "assets/js/backgrounds/earth.js", "assets/img/atxcf_logo_small.jpg"):
+for asset in ("assets/js/embed.js", "assets/js/backgrounds/earth.js",
+              "assets/img/atxcf_logo_small.jpg"):
     assert (pkg / asset).is_file(), asset
+# The web app is txwtf-spa's; this package must not carry a copy.
+assert not (pkg / "static").exists(), "txwtf/static is in the bundle"
 lua = [p.name for p in (pkg / "core" / "registry" / "lua").iterdir()]
 assert lua, "no registry Lua scripts"
 # postgres, s3, mail, geo, perf, and txwtf-client with websockets.
@@ -53,7 +55,7 @@ import txwtf_client
 
 assert txwtf.client.TxwtfClient is txwtf_client.TxwtfClient
 assert txwtf_client.HAS_WEBSOCKETS
-print("ok: create_app(), static assets,", len(lua), "Lua entries, production extras and txwtf-client")
+print("ok: create_app(), backend assets (no web app),", len(lua), "Lua entries, production extras and txwtf-client")
 PY
 
 # 3. The shipped migrations load from share/txwtf (script_location is

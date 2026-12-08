@@ -1,12 +1,17 @@
 #!/bin/bash
-# deploy.sh — deploy a txwtf-cp312 release as the txwtf-backend systemd unit.
+# deploy.sh — deploy a txwtf-full release as the txwtf-backend systemd unit.
+#
+# txwtf-full is the backend (txwtf-cp312) and its web app (txwtf-spa) in one
+# prefix; the unit serves the web app from it (TXWTF_WEB_DIR). One prefix holds
+# both, so switching `current` deploys and rolls back both together
+# (docs/roadmap/SPA_SPLIT.md).
 #
 # Runs on the host as the deploy account, from the live release's
 # share/txwtf/deploy/ (an operator's deploy job runs
 # /opt/txwtf/current/share/txwtf/deploy/deploy.sh <version>, for example over
 # SSH behind a forced command), so the host keeps no source checkout: the
 # backend, its interpreter and every dependency come from the cvcpkg bundle.
-#   1. Installs cy-pca/txwtf-cp312==<version> into a fresh prefix under
+#   1. Installs cy-pca/txwtf-full==<version> into a fresh prefix under
 #      $PREFIX_ROOT/releases/.
 #   2. Imports txwtf with the bundle's interpreter, so a missing native
 #      dependency fails before anything changes. Then hands over to the new
@@ -26,8 +31,18 @@
 # install-services.sh, cvcpkg CLI, sudoers).
 #
 # Usage: deploy.sh <version> [<label>]
+#   <version> is a txwtf-full version (a txwtf-cp312 one with
+#   TXWTF_DEPLOY_COMPONENT=cy-pca/txwtf-cp312).
 #   TXWTF_DEPLOY_SKIP_BACKUP=1   migrate without the step 3 dump (only when a
 #                                fresh dump exists elsewhere, e.g. a cutover)
+#   TXWTF_DEPLOY_COMPONENT=cy-pca/txwtf-cp312
+#                                deploy the backend alone, without the web app
+#                                (/app answers 404; the web app is served
+#                                elsewhere, pointed here by its config.json)
+#
+# Moving a host to txwtf-full: a live release older than this script installs
+# txwtf-cp312 and hands over too late, so run this release's deploy.sh itself
+# once (deploy/systemd/README.md, "Moving to txwtf-full").
 set -euo pipefail
 
 VERSION="${1:?Usage: deploy.sh <version> [<label>]}"
@@ -39,7 +54,7 @@ PREFIX_ROOT="${TXWTF_PREFIX_ROOT:-/opt/txwtf}"
 RELEASES="$PREFIX_ROOT/releases"
 CURRENT="$PREFIX_ROOT/current"
 KEEP_RELEASES=3
-COMPONENT="cy-pca/txwtf-cp312"
+COMPONENT="${TXWTF_DEPLOY_COMPONENT:-cy-pca/txwtf-full}"
 CVCPKG="${CVCPKG:-$HOME/.local/bin/cvcpkg}"
 TOKEN_FILE="${TXWTF_TOKEN_FILE:-$HOME/.config/txwtf/cvcpkg-token}"
 UNIT_DST="/etc/systemd/system/txwtf-backend.service"
@@ -52,6 +67,8 @@ die() { log "ERROR: $*"; exit 1; }
 log "=== Deploy started: $COMPONENT $VERSION ($LABEL) ==="
 [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "invalid version: $VERSION"
 [[ "$LABEL" =~ ^[0-9A-Za-z._-]{1,40}$ ]] || die "invalid label: $LABEL"
+[[ "$COMPONENT" == cy-pca/txwtf-full || "$COMPONENT" == cy-pca/txwtf-cp312 ]] \
+    || die "invalid TXWTF_DEPLOY_COMPONENT: $COMPONENT"
 [[ -x "$CVCPKG" ]] || die "cvcpkg CLI not found at $CVCPKG"
 [[ -r "$STATE_DIR/txwtf.env" ]] || die "$STATE_DIR/txwtf.env missing"
 PORT="$(sed -n 's/^TXWTF_BACKEND_PORT=//p' "$STATE_DIR/txwtf.env" | tail -n 1)"
@@ -92,6 +109,14 @@ else
         rm -rf "$NEW"
         die "cvcpkg install failed; nothing changed"
     fi
+fi
+# A txwtf-full release has the web app beside the backend. One handed over by
+# an older deploy.sh (which installed txwtf-cp312 alone) does not: refuse it
+# rather than deploy a backend with no web app.
+if [[ "$COMPONENT" == cy-pca/txwtf-full ]] \
+        && [[ ! -f "$NEW/share/txwtf-full/BUNDLE" || ! -f "$NEW/share/txwtf-spa/web/index.html" ]]; then
+    rm -rf "$NEW"
+    die "$NEW is not a txwtf-full release (no share/txwtf-full or share/txwtf-spa/web); nothing changed. Moving a host to txwtf-full: deploy/systemd/README.md"
 fi
 TEMPLATE="$(templates_of "$NEW")/txwtf-backend.service.in"
 [[ -f "$TEMPLATE" ]] || { rm -rf "$NEW"; die "$NEW ships no share/txwtf/deploy (needs a release built with deploy/systemd)"; }
