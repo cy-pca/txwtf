@@ -2880,6 +2880,12 @@
                                     <span>Country Policy</span>
                                 </a>
                             </li>
+                            <li id="settings-tab-public-stats" class="is-hidden">
+                                <a onclick="showSettingsTab('public-stats')">
+                                    <span class="icon is-small"><i class="fas fa-chart-bar"></i></span>
+                                    <span>Public Stats</span>
+                                </a>
+                            </li>
                             <li id="settings-tab-traffic" class="is-hidden">
                                 <a onclick="showSettingsTab('traffic')">
                                     <span class="icon is-small"><i class="fas fa-chart-line"></i></span>
@@ -4569,8 +4575,61 @@
                         </div>
                     </div>
 
+                    <!-- Public Stats Tab Content (TrafficPublicStatsGet/Set; TRAFFIC_ANALYTICS.md TA7) -->
+                    <div id="settings-content-public-stats" class="settings-tab-content is-hidden">
+                        <div class="notification is-info is-light mb-4">
+                            <span class="icon"><i class="fas fa-info-circle"></i></span>
+                            What <a href="/app/public-stats" onclick="event.preventDefault(); showScreen('public-stats')">Site traffic</a>
+                            (<code>/stats/public</code>) shows to anyone, without a login. A country or region is listed
+                            only when enough distinct clients reached the site from it; the rest are counted as "other".
+                        </div>
+                        <div class="box">
+                            <div class="field">
+                                <label class="checkbox">
+                                    <input type="checkbox" id="public-stats-enabled" checked>
+                                    Serve the public figures (off, <code>/stats/public</code> answers 404)
+                                </label>
+                            </div>
+                            <div class="field">
+                                <label class="label">Sections shown</label>
+                                <div class="control" id="public-stats-sections">
+                                    <label class="checkbox mr-4"><input type="checkbox" data-section="rates" checked> Request rates</label>
+                                    <label class="checkbox mr-4"><input type="checkbox" data-section="live" checked> Live connections and users online</label>
+                                    <label class="checkbox mr-4"><input type="checkbox" data-section="countries" checked> Countries and regions</label>
+                                    <label class="checkbox mr-4"><input type="checkbox" data-section="daily" checked> Requests per day</label>
+                                </div>
+                            </div>
+                            <div class="field">
+                                <label class="label" for="public-stats-min-clients">Distinct clients a country or region needs</label>
+                                <div class="control">
+                                    <input class="input" type="number" id="public-stats-min-clients" min="2" max="1000" step="1" style="max-width: 10rem;">
+                                </div>
+                                <p class="help">2 to 1000.</p>
+                            </div>
+                            <div class="field">
+                                <label class="label" for="public-stats-max-countries">Countries and regions listed, at most</label>
+                                <div class="control">
+                                    <input class="input" type="number" id="public-stats-max-countries" min="1" max="50" step="1" style="max-width: 10rem;">
+                                </div>
+                                <p class="help">1 to 50.</p>
+                            </div>
+                            <p id="public-stats-distinct-clients" class="help mb-3"></p>
+                            <div class="field">
+                                <div class="control">
+                                    <button class="button is-primary" id="public-stats-save" onclick="savePublicStatsConfig()">Save</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Traffic Tab Content (StatsTrafficView; TRAFFIC_ANALYTICS.md TA4) -->
                     <div id="settings-content-traffic" class="settings-tab-content is-hidden">
+                        <div id="traffic-no-permission" class="notification is-warning is-light is-hidden">
+                            <span class="icon"><i class="fas fa-lock"></i></span>
+                            This account can no longer read the traffic figures (StatsTrafficView). Nothing more is
+                            requested; reload the page once the permission is back.
+                        </div>
+                        <div id="traffic-body">
                         <div class="level mb-2">
                             <div class="level-left">
                                 <h3 class="title is-5 mb-0">Live</h3>
@@ -4602,8 +4661,21 @@
                             </div>
                             <div class="column is-6-tablet is-3-desktop">
                                 <div class="notification is-warning is-light has-text-centered">
+                                    <p class="heading">Latency p50 / p95 / p99</p>
+                                    <p id="traffic-live-latency-pct" class="title is-5">-</p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-warning is-light has-text-centered">
                                     <p class="heading">Bytes in / out per second</p>
                                     <p id="traffic-live-bytes" class="title is-5">-</p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-info is-light has-text-centered">
+                                    <p class="heading">Clients</p>
+                                    <p id="traffic-live-clients" class="title is-4">-</p>
+                                    <p id="traffic-live-clients-detail" class="is-size-7"></p>
                                 </div>
                             </div>
                             <div class="column is-6-tablet is-3-desktop">
@@ -4618,6 +4690,13 @@
                                     <p class="heading">Refusals</p>
                                     <p id="traffic-live-refusals" class="title is-4">-</p>
                                     <p id="traffic-live-refusals-detail" class="is-size-7"></p>
+                                </div>
+                            </div>
+                            <div class="column is-6-tablet is-3-desktop">
+                                <div class="notification is-success is-light has-text-centered">
+                                    <p class="heading">WebSocket sessions opened</p>
+                                    <p id="traffic-live-ws-sessions" class="title is-4">-</p>
+                                    <p id="traffic-live-ws-sessions-detail" class="is-size-7"></p>
                                 </div>
                             </div>
                             <div class="column is-6-tablet is-3-desktop">
@@ -4659,23 +4738,66 @@
                                 </div>
                             </div>
                         </div>
+                        <p id="traffic-history-window" class="help mb-3"></p>
+                        <h4 class="title is-6 has-text-grey mt-4 mb-2">Requests</h4>
                         <div class="columns is-multiline">
                             <div class="column is-6-desktop is-12">
                                 <h3 class="title is-6">Requests / s by status class</h3>
                                 <div id="traffic-chart-requests" style="min-height: 260px;"></div>
                             </div>
                             <div class="column is-6-desktop is-12">
-                                <h3 class="title is-6">Latency (ms)</h3>
+                                <h3 class="title is-6">Latency (ms): average, maximum, p50, p95, p99</h3>
                                 <div id="traffic-chart-latency" style="min-height: 260px;"></div>
                             </div>
                             <div class="column is-6-desktop is-12">
                                 <h3 class="title is-6">Bytes / s</h3>
                                 <div id="traffic-chart-bytes" style="min-height: 260px;"></div>
                             </div>
+                        </div>
+                        <h4 class="title is-6 has-text-grey mt-4 mb-2">Accounts</h4>
+                        <div class="columns is-multiline">
                             <div class="column is-6-desktop is-12">
-                                <h3 class="title is-6">Live WebSocket connections</h3>
+                                <h3 class="title is-6">Logins / min by result</h3>
+                                <div id="traffic-chart-logins" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Refusals / min by reason</h3>
+                                <div id="traffic-chart-refusals" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Logged-in sessions</h3>
+                                <div id="traffic-chart-sessions" style="min-height: 260px;"></div>
+                            </div>
+                        </div>
+                        <h4 class="title is-6 has-text-grey mt-4 mb-2">WebSocket</h4>
+                        <div class="columns is-multiline">
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Live WebSocket connections by node</h3>
                                 <div id="traffic-chart-connections" style="min-height: 260px;"></div>
                             </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">WebSocket sessions opened / min by result</h3>
+                                <div id="traffic-chart-ws-sessions" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">WebSocket messages / min by direction</h3>
+                                <div id="traffic-chart-ws-messages" style="min-height: 260px;"></div>
+                            </div>
+                        </div>
+                        <h4 class="title is-6 has-text-grey mt-4 mb-2">Federation</h4>
+                        <div class="columns is-multiline">
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Federation activities / min by direction and result</h3>
+                                <div id="traffic-chart-federation" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Live federation peers</h3>
+                                <div id="traffic-chart-federation-peers" style="min-height: 260px;"></div>
+                            </div>
+                        </div>
+                        <h4 class="title is-6 has-text-grey mt-4 mb-2">Top values</h4>
+                        <p class="help mb-2">Over the same range as the charts.</p>
+                        <div class="columns is-multiline">
                             <div class="column is-6-desktop is-12">
                                 <h3 class="title is-6">Top countries</h3>
                                 <div class="table-container">
@@ -4694,6 +4816,40 @@
                                 </div>
                             </div>
                             <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Top regions</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Region</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-region">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Clients</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Client</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-client">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
                                 <h3 class="title is-6">Top route groups</h3>
                                 <div class="table-container">
                                     <table class="table is-fullwidth is-striped is-narrow">
@@ -4705,6 +4861,23 @@
                                             </tr>
                                         </thead>
                                         <tbody id="traffic-top-group">
+                                            <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div class="column is-6-desktop is-12">
+                                <h3 class="title is-6">Status classes</h3>
+                                <div class="table-container">
+                                    <table class="table is-fullwidth is-striped is-narrow">
+                                        <thead>
+                                            <tr>
+                                                <th>Class</th>
+                                                <th>Count</th>
+                                                <th>Share</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="traffic-top-status_class">
                                             <tr><td colspan="3" class="has-text-centered">Loading...</td></tr>
                                         </tbody>
                                     </table>
@@ -4744,6 +4917,7 @@
                                     </table>
                                 </div>
                             </div>
+                        </div>
                         </div>
                     </div>
 

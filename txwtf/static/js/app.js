@@ -7964,6 +7964,13 @@ function updateSettingsButtonVisibility() {
         }
     }
 
+    // Public stats tab, for admins who may read or change what /stats/public shows
+    const publicStatsTab = document.getElementById('settings-tab-public-stats');
+    if (publicStatsTab) {
+        publicStatsTab.classList.toggle('is-hidden',
+            !(hasPermission('TrafficPublicStatsGet') || hasPermission('TrafficPublicStatsSet')));
+    }
+
     // Traffic tab, for accounts that may read the traffic figures (admins
     // hold every code)
     const trafficTab = document.getElementById('settings-tab-traffic');
@@ -8080,6 +8087,10 @@ function showSettingsTab(tabName) {
     if (countryTab) {
         countryTab.classList.toggle('is-active', tabName === 'country');
     }
+    const publicStatsTab = document.getElementById('settings-tab-public-stats');
+    if (publicStatsTab) {
+        publicStatsTab.classList.toggle('is-active', tabName === 'public-stats');
+    }
     const trafficTab = document.getElementById('settings-tab-traffic');
     if (trafficTab) {
         trafficTab.classList.toggle('is-active', tabName === 'traffic');
@@ -8111,6 +8122,10 @@ function showSettingsTab(tabName) {
     const countryContent = document.getElementById('settings-content-country');
     if (countryContent) {
         countryContent.classList.toggle('is-hidden', tabName !== 'country');
+    }
+    const publicStatsContent = document.getElementById('settings-content-public-stats');
+    if (publicStatsContent) {
+        publicStatsContent.classList.toggle('is-hidden', tabName !== 'public-stats');
     }
     const trafficContent = document.getElementById('settings-content-traffic');
     if (trafficContent) {
@@ -8173,6 +8188,10 @@ function showSettingsTab(tabName) {
         loadCountryPolicy();
     }
 
+    if (tabName === 'public-stats') {
+        loadPublicStatsConfig();
+    }
+
     if (tabName === 'traffic') {
         showTrafficTab();
     } else {
@@ -8216,6 +8235,51 @@ async function saveCountryPolicy() {
     }
 }
 
+// ==================== Public stats (TRAFFIC_ANALYTICS.md, section 8) ====================
+
+async function loadPublicStatsConfig() {
+    if (!(hasPermission('TrafficPublicStatsGet') || hasPermission('TrafficPublicStatsSet'))) return;
+    const canSet = hasPermission('TrafficPublicStatsSet');
+    const content = document.getElementById('settings-content-public-stats');
+    content.querySelectorAll('input').forEach(input => { input.disabled = !canSet; });
+    document.getElementById('public-stats-save').disabled = !canSet;
+    let config;
+    try {
+        config = await api.getPublicStatsConfig();
+    } catch (error) {
+        showError('Could not load the public stats settings: ' + error.message);
+        return;
+    }
+    const hidden = new Set(config.hidden_sections || []);
+    document.getElementById('public-stats-enabled').checked = !!config.enabled;
+    document.querySelectorAll('#public-stats-sections input[data-section]').forEach(input => {
+        input.checked = !hidden.has(input.dataset.section);
+    });
+    document.getElementById('public-stats-min-clients').value = config.min_clients;
+    document.getElementById('public-stats-max-countries').value = config.max_countries;
+    document.getElementById('public-stats-distinct-clients').textContent = config.distinct_clients === 'valkey'
+        ? 'Distinct clients are counted in Valkey, across all nodes.'
+        : 'Distinct clients are counted in this node\'s memory (no Valkey).';
+}
+
+async function savePublicStatsConfig() {
+    const config = {
+        enabled: document.getElementById('public-stats-enabled').checked,
+        hidden_sections: [...document.querySelectorAll('#public-stats-sections input[data-section]')]
+            .filter(input => !input.checked)
+            .map(input => input.dataset.section),
+        min_clients: parseInt(document.getElementById('public-stats-min-clients').value, 10),
+        max_countries: parseInt(document.getElementById('public-stats-max-countries').value, 10),
+    };
+    try {
+        await api.updatePublicStatsConfig(config);
+        showSuccess('Public stats settings saved');
+        await loadPublicStatsConfig();
+    } catch (error) {
+        showError('Could not save the public stats settings: ' + error.message);
+    }
+}
+
 // ==================== Traffic (TRAFFIC_ANALYTICS.md, TA4) ====================
 
 const TRAFFIC_LIVE_POLL_MS = 10000;
@@ -8225,22 +8289,37 @@ const TRAFFIC_LIVE_CHANNEL = 'traffic.live';
 // /admin/traffic/live again (no socket, or the socket dropped).
 const TRAFFIC_PUSH_FRESH_MS = 15000;
 const TRAFFIC_STEP_SECONDS = { '10s': 10, '1m': 60, '1h': 3600 };
+// Buckets are written when the request log flushes, so the history ends one
+// 10 s bucket before the last complete one may still be in memory, as the
+// live figures do.
+const TRAFFIC_FLUSH_LAG_MS = 10000;
 const TRAFFIC_STATUS_COLORS = { '1xx': '#7a7a7a', '2xx': '#48c78e', '3xx': '#3273dc', '4xx': '#ffb70f', '5xx': '#f14668' };
-const TRAFFIC_TOP_BY = ['country', 'group', 'refusal_reason', 'login_method'];
+const TRAFFIC_TOP_BY = ['country', 'region', 'client', 'group', 'status_class', 'refusal_reason', 'login_method'];
 
 const trafficState = {
     pollIntervalId: null,
     // When the last traffic.live push came (Date.now()), 0 for none yet.
     lastPushAt: 0,
     pushHandler: null,
-    // The range the charts show, in hours, and each chart's series and
-    // options as last drawn, so a push can add a point to them.
+    unsubscribedHandler: null,
+    // The server refused the figures (403, or the push channel dropped for
+    // want of the permission): nothing more is requested until the tab is
+    // opened again.
+    denied: false,
+    // The server dropped traffic.live itself, so there is nothing to
+    // unsubscribe from.
+    serverDropped: false,
+    // The range the charts show, in hours, its step (seconds) and each
+    // chart's series and options as last drawn, so a push can add a point
+    // to them.
     rangeHours: 24,
+    stepSeconds: 60,
     charts: {},
 };
 
 function showTrafficTab() {
     if (!hasPermission('StatsTrafficView')) return;
+    setTrafficDenied(false);
     loadTrafficLive();
     loadTrafficHistory();
     startTrafficPoll();
@@ -8253,12 +8332,28 @@ function trafficTabIsOpen() {
     return !!screen && !!content && !screen.classList.contains('is-hidden') && !content.classList.contains('is-hidden');
 }
 
+function setTrafficDenied(denied) {
+    trafficState.denied = denied;
+    const notice = document.getElementById('traffic-no-permission');
+    const body = document.getElementById('traffic-body');
+    if (notice) notice.classList.toggle('is-hidden', !denied);
+    if (body) body.classList.toggle('is-hidden', denied);
+}
+
+// The permission is gone: stop the poll and the push, and say so, rather
+// than asking again into 403s.
+function denyTraffic() {
+    if (trafficState.denied) return;
+    stopTrafficPoll();
+    setTrafficDenied(true);
+}
+
 // The poll runs while the tab is open, but reads only when no push has come
 // lately: with the events socket connected the pushes keep the tiles current.
 function startTrafficPoll() {
     if (trafficState.pollIntervalId) clearInterval(trafficState.pollIntervalId);
     trafficState.pollIntervalId = setInterval(() => {
-        if (!trafficTabIsOpen()) {
+        if (!trafficTabIsOpen() || trafficState.denied) {
             stopTrafficPoll();
             return;
         }
@@ -8283,21 +8378,38 @@ function subscribeTrafficLive() {
         trafficState.pushHandler = (message) => applyTrafficPush(message.data);
         ws.on(TRAFFIC_LIVE_CHANNEL, trafficState.pushHandler);
     }
+    if (!trafficState.unsubscribedHandler) {
+        // The server drops the channel once the permission is gone.
+        trafficState.unsubscribedHandler = (message) => {
+            if (message.channel !== TRAFFIC_LIVE_CHANNEL) return;
+            if (message.reason === 'permission') {
+                trafficState.serverDropped = true;
+                denyTraffic();
+            }
+        };
+        ws.on('unsubscribed', trafficState.unsubscribedHandler);
+    }
+    trafficState.serverDropped = false;
     // Remembered for reconnects; sent now if the socket is open.
     ws.subscribe(TRAFFIC_LIVE_CHANNEL);
 }
 
 function unsubscribeTrafficLive() {
     const ws = api.ws;
-    if (!ws || !trafficState.pushHandler) return;
+    if (!ws) return;
+    if (trafficState.unsubscribedHandler) {
+        ws.off('unsubscribed', trafficState.unsubscribedHandler);
+        trafficState.unsubscribedHandler = null;
+    }
+    if (!trafficState.pushHandler) return;
     ws.off(TRAFFIC_LIVE_CHANNEL, trafficState.pushHandler);
     trafficState.pushHandler = null;
     trafficState.lastPushAt = 0;
-    if (typeof ws.unsubscribe === 'function') ws.unsubscribe(TRAFFIC_LIVE_CHANNEL);
+    if (!trafficState.serverDropped && typeof ws.unsubscribe === 'function') ws.unsubscribe(TRAFFIC_LIVE_CHANNEL);
 }
 
 function applyTrafficPush(live) {
-    if (!live || !trafficTabIsOpen()) return;
+    if (!live || !trafficTabIsOpen() || trafficState.denied) return;
     trafficState.lastPushAt = Date.now();
     renderTrafficLive(live);
     appendTrafficLivePoint(live);
@@ -8317,11 +8429,21 @@ function formatTrafficRate(bytesPerSecond) {
     return formatBytes(Math.round(bytesPerSecond || 0)) + '/s';
 }
 
+function formatTrafficMs(ms) {
+    if (ms == null) return '-';
+    return ms < 10 ? ms.toFixed(1) : Math.round(ms).toLocaleString();
+}
+
 async function loadTrafficLive() {
+    if (trafficState.denied) return;
     let live;
     try {
         live = await api.getTrafficLive();
     } catch (error) {
+        if (error.status === 403) {
+            denyTraffic();
+            return;
+        }
         document.getElementById('traffic-live-window').textContent = 'Could not load: ' + error.message;
         return;
     }
@@ -8333,6 +8455,7 @@ function renderTrafficLive(live) {
         const el = document.getElementById(id);
         if (el) el.textContent = text;
     };
+    const total = (counts) => sumTrafficCounts(counts).toLocaleString();
     set('traffic-live-window', 'Minute ending ' + new Date(live.end).toLocaleTimeString());
     set('traffic-live-rps', live.requests_per_second.toFixed(2));
     set('traffic-live-requests', `${live.requests.toLocaleString()} in ${live.window_seconds} s`);
@@ -8340,37 +8463,68 @@ function renderTrafficLive(live) {
     set('traffic-live-latency', live.latency_ms_avg == null
         ? '-'
         : `${live.latency_ms_avg.toFixed(1)} / ${Math.round(live.latency_ms_max || 0)} ms`);
+    set('traffic-live-latency-pct', live.latency_ms_p50 == null
+        ? '-'
+        : `${[live.latency_ms_p50, live.latency_ms_p95, live.latency_ms_p99].map(formatTrafficMs).join(' / ')} ms`);
     set('traffic-live-bytes', `${formatTrafficRate(live.bytes_in_per_second)} / ${formatTrafficRate(live.bytes_out_per_second)}`);
-    set('traffic-live-logins', sumTrafficCounts(live.logins).toLocaleString());
+    set('traffic-live-clients', total(live.clients));
+    set('traffic-live-clients-detail', formatTrafficCounts(live.clients));
+    set('traffic-live-logins', total(live.logins));
     set('traffic-live-logins-detail', formatTrafficCounts(live.logins));
-    set('traffic-live-refusals', sumTrafficCounts(live.refusals).toLocaleString());
+    set('traffic-live-refusals', total(live.refusals));
     set('traffic-live-refusals-detail', formatTrafficCounts(live.refusals));
+    set('traffic-live-ws-sessions', total(live.ws_sessions));
+    set('traffic-live-ws-sessions-detail', formatTrafficCounts(live.ws_sessions));
     set('traffic-live-connections', Math.round(live.connections_live).toLocaleString());
     set('traffic-live-connections-nodes', formatTrafficCounts(live.connections_live_by_node));
     set('traffic-live-sessions', live.sessions_active == null ? '-' : Math.round(live.sessions_active).toLocaleString());
 }
 
+// The step the history reads at: the tier the server would pick for the
+// range (traffic.pick_tier), asked for by name so the range can be aligned
+// to it.
+function trafficStepFor(hours) {
+    if (hours <= 2) return '10s';
+    if (hours <= 72) return '1m';
+    return '1h';
+}
+
+// The history's range: whole buckets of `step`, ending with the last bucket
+// that is complete. Starting mid-bucket would make the first bucket a
+// part (the server reads buckets that start in the range, so it was always
+// empty), and ending at now would draw the current bucket's few seconds
+// as if they were a whole step.
+function trafficHistoryRange(hours, step, now = Date.now()) {
+    const stepMs = TRAFFIC_STEP_SECONDS[step] * 1000;
+    const to = Math.floor((now - TRAFFIC_FLUSH_LAG_MS) / stepMs) * stepMs;
+    return { from: to - hours * 3600 * 1000, to };
+}
+
 // A series response's points as ApexCharts series, one per value of `label`
-// (or one named `name` when there is no label). Counts and sums are turned
-// into per-second rates and their empty buckets into zeros; averages and
-// gauges keep their gaps.
-function trafficChartSeries(response, { label = null, name = '', perSecond = false, fillZero = false, field = 'value' } = {}) {
+// (several labels are joined with a space), or one named `name` when there
+// is no label. With `per`, counts and sums become rates over that many
+// seconds and their empty buckets zeros; averages and gauges keep their
+// gaps. Only whole buckets inside the response's range are drawn.
+function trafficChartSeries(response, { label = null, name = '', per = null, fillZero = false, field = 'value' } = {}) {
     const step = (TRAFFIC_STEP_SECONDS[response.step] || 60) * 1000;
+    const start = Math.ceil(Date.parse(response.start) / step) * step;
+    const end = Date.parse(response.end);
+    const labels = label == null ? null : [].concat(label);
     const byKey = new Map();
     for (const point of response.points || []) {
-        const key = label ? (point.labels || {})[label] || '(none)' : name;
+        const t = Date.parse(point.t);
+        if (t < start || t + step > end) continue;
+        const key = labels ? labels.map(l => (point.labels || {})[l] || '(none)').join(' ') : name;
         if (!byKey.has(key)) byKey.set(key, new Map());
         let value = point[field];
-        if (value != null && perSecond) value = value / (step / 1000);
-        byKey.get(key).set(Date.parse(point.t), value);
+        if (value != null && per) value = value * per / (step / 1000);
+        byKey.get(key).set(t, value);
     }
-    const start = Math.floor(Date.parse(response.start) / step) * step;
-    const end = Date.parse(response.end);
     return [...byKey.keys()].sort().map(key => {
         const values = byKey.get(key);
         const data = [];
         if (fillZero) {
-            for (let t = start; t < end; t += step) {
+            for (let t = start; t + step <= end; t += step) {
                 data.push([t, values.has(t) ? values.get(t) : 0]);
             }
         } else {
@@ -8436,24 +8590,42 @@ function renderTrafficChart(containerId, series, { formatter = (val) => val.toLo
     statsState.charts[containerId].render();
 }
 
-// A push's minute as one more point on each chart, at the minute's end:
-// requests and bytes as per-second rates over it, latency as its average and
-// maximum, connections per node. Points older than the range drop off.
+// A push's minute as one more point on the charts that have a point a
+// minute: at the minute's start, as the history's buckets are. A push is a
+// sliding minute ending on any 10 s, so only the ones that line up with a
+// bucket are added; the charts of a 10 s or hourly step get none (refresh
+// to bring them up to date). Counts become rates as in the history; latency
+// takes the minute's average, maximum and percentiles; gauges their reading.
+// Points older than the range drop off.
 function appendTrafficLivePoint(live) {
-    const t = Date.parse(live.end);
-    if (Number.isNaN(t)) return;
-    const from = t - trafficState.rangeHours * 3600 * 1000;
+    const t = Date.parse(live.start);
     const seconds = live.window_seconds || 60;
-    const rates = {};
-    for (const [key, n] of Object.entries(live.requests_by_status_class || {})) {
-        rates[key || '(none)'] = n / seconds;
-    }
+    if (Number.isNaN(t) || seconds !== trafficState.stepSeconds) return;
+    if (t % (seconds * 1000) !== 0) return;
+    const from = t + seconds * 1000 - trafficState.rangeHours * 3600 * 1000;
+    const rates = (counts, per) => {
+        const out = {};
+        for (const [key, n] of Object.entries(counts || {})) out[key || '(none)'] = n * per / seconds;
+        return out;
+    };
+    // A label value missing from the minute had no events (`zero`).
     const points = {
-        // A status class missing from the minute had no requests: zero.
-        'traffic-chart-requests': { values: rates, zero: true },
-        'traffic-chart-latency': { values: { avg: live.latency_ms_avg, max: live.latency_ms_max } },
+        'traffic-chart-requests': { values: rates(live.requests_by_status_class, 1), zero: true },
+        'traffic-chart-latency': {
+            values: {
+                avg: live.latency_ms_avg,
+                max: live.latency_ms_max,
+                p50: live.latency_ms_p50,
+                p95: live.latency_ms_p95,
+                p99: live.latency_ms_p99,
+            },
+        },
         'traffic-chart-bytes': { values: { in: live.bytes_in_per_second, out: live.bytes_out_per_second } },
+        'traffic-chart-logins': { values: rates(live.logins, 60), zero: true },
+        'traffic-chart-refusals': { values: rates(live.refusals, 60), zero: true },
+        'traffic-chart-sessions': { values: { sessions: live.sessions_active } },
         'traffic-chart-connections': { values: live.connections_live_by_node || {} },
+        'traffic-chart-ws-sessions': { values: rates(live.ws_sessions, 60), zero: true },
     };
     for (const [id, { values, zero }] of Object.entries(points)) {
         const chart = trafficState.charts[id];
@@ -8494,40 +8666,71 @@ function appendTrafficLivePoint(live) {
 }
 
 async function loadTrafficHistory() {
-    if (!hasPermission('StatsTrafficView')) return;
+    if (!hasPermission('StatsTrafficView') || trafficState.denied) return;
     const hours = parseInt(document.getElementById('traffic-range').value) || 24;
+    const step = trafficStepFor(hours);
     trafficState.rangeHours = hours;
+    trafficState.stepSeconds = TRAFFIC_STEP_SECONDS[step];
     trafficState.charts = {};
-    const to = new Date();
-    const from = new Date(to.getTime() - hours * 3600 * 1000);
-    const range = { from: from.toISOString(), to: to.toISOString() };
+    const { from, to } = trafficHistoryRange(hours, step);
+    const range = { from: new Date(from).toISOString(), to: new Date(to).toISOString(), step };
+    const windowNote = document.getElementById('traffic-history-window');
+    if (windowNote) {
+        windowNote.textContent = `To ${new Date(to).toLocaleString()}, in ${step} steps (the bucket under way is left out).`;
+    }
 
+    const read = (name, params = {}) => api.getTrafficSeries(name, { ...range, ...params });
+    const count = (val) => (val < 10 ? val.toFixed(2) : Math.round(val).toLocaleString());
+    const whole = (val) => Math.round(val).toLocaleString();
     const charts = [
-        ['traffic-chart-requests', api.getTrafficSeries('requests', { ...range, group_by: 'status_class' }), (r) => ({
-            series: trafficChartSeries(r, { label: 'status_class', perSecond: true, fillZero: true }),
+        ['traffic-chart-requests', read('requests', { group_by: 'status_class' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'status_class', per: 1, fillZero: true }),
             formatter: (val) => val.toFixed(2),
             colors: TRAFFIC_STATUS_COLORS,
         })],
-        ['traffic-chart-latency', api.getTrafficSeries('latency_ms', range), (r) => ({
-            series: [
-                ...trafficChartSeries(r, { name: 'avg' }),
-                ...trafficChartSeries(r, { name: 'max', field: 'max' }),
-            ],
+        ['traffic-chart-latency', read('latency_ms'), (r) => ({
+            series: ['avg', 'max', 'p50', 'p95', 'p99'].flatMap(field =>
+                trafficChartSeries(r, { name: field, field: field === 'avg' ? 'value' : field })),
             formatter: (val) => `${Math.round(val)} ms`,
         })],
-        ['traffic-chart-bytes', Promise.all([
-            api.getTrafficSeries('bytes.in', range),
-            api.getTrafficSeries('bytes.out', range),
-        ]), ([bytesIn, bytesOut]) => ({
+        ['traffic-chart-bytes', Promise.all([read('bytes.in'), read('bytes.out')]), ([bytesIn, bytesOut]) => ({
             series: [
-                ...trafficChartSeries(bytesIn, { name: 'in', perSecond: true, fillZero: true }),
-                ...trafficChartSeries(bytesOut, { name: 'out', perSecond: true, fillZero: true }),
+                ...trafficChartSeries(bytesIn, { name: 'in', per: 1, fillZero: true }),
+                ...trafficChartSeries(bytesOut, { name: 'out', per: 1, fillZero: true }),
             ],
             formatter: formatTrafficRate,
         })],
-        ['traffic-chart-connections', api.getTrafficSeries('connections.live', { ...range, group_by: 'node' }), (r) => ({
+        ['traffic-chart-logins', read('logins', { group_by: 'result' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'result', per: 60, fillZero: true }),
+            formatter: count,
+        })],
+        ['traffic-chart-refusals', read('refusals', { group_by: 'reason' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'reason', per: 60, fillZero: true }),
+            formatter: count,
+        })],
+        ['traffic-chart-sessions', read('sessions.active'), (r) => ({
+            series: trafficChartSeries(r, { name: 'sessions' }),
+            formatter: whole,
+        })],
+        ['traffic-chart-connections', read('connections.live', { group_by: 'node' }), (r) => ({
             series: trafficChartSeries(r, { label: 'node' }),
-            formatter: (val) => Math.round(val).toLocaleString(),
+            formatter: whole,
+        })],
+        ['traffic-chart-ws-sessions', read('ws.sessions', { group_by: 'result' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'result', per: 60, fillZero: true }),
+            formatter: count,
+        })],
+        ['traffic-chart-ws-messages', read('ws.messages', { group_by: 'direction' }), (r) => ({
+            series: trafficChartSeries(r, { label: 'direction', per: 60, fillZero: true }),
+            formatter: count,
+        })],
+        ['traffic-chart-federation', read('federation.activities', { group_by: 'direction,result' }), (r) => ({
+            series: trafficChartSeries(r, { label: ['direction', 'result'], per: 60, fillZero: true }),
+            formatter: count,
+        })],
+        ['traffic-chart-federation-peers', read('federation.peers.live'), (r) => ({
+            series: trafficChartSeries(r, { name: 'peers' }),
+            formatter: whole,
         })],
     ];
 
@@ -8539,6 +8742,10 @@ async function loadTrafficHistory() {
                 trafficState.charts[id] = { series, opts };
                 renderTrafficChart(id, series.map(s => ({ name: s.name, data: s.data.slice() })), opts);
             } catch (error) {
+                if (error.status === 403) {
+                    denyTraffic();
+                    return;
+                }
                 renderTrafficChart(id, [], { emptyText: 'Could not load: ' + error.message });
             }
         }),
@@ -8563,6 +8770,10 @@ async function loadTrafficTop(by, hours) {
             </tr>
         `).join('');
     } catch (error) {
+        if (error.status === 403) {
+            denyTraffic();
+            return;
+        }
         tbody.innerHTML = `<tr><td colspan="3" class="has-text-centered has-text-danger">Could not load: ${escapeHtml(error.message)}</td></tr>`;
     }
 }

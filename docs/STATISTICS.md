@@ -358,10 +358,14 @@ pushes. Without the permission the channel is refused like any other (close 4003
 `error` message on subscribe), including through a ticket bound to it.
 
 The SPA's Traffic tab subscribes while it is open over the socket it already holds. Each push
-updates the tiles and adds the minute to the charts, as a point at the minute's end (requests and
-bytes as per-second rates over the minute, latency as its average and peak, connections per
-node). The tab still polls `/admin/traffic/live` every 10 s, but only when no push has come in
-the last 15 s, e.g. while the socket is reconnecting.
+updates the tiles. When the charts are at one-minute steps (the last 24 hours) and the push's
+minute lines up with a minute bucket, it is also added to the charts as that bucket: requests and
+bytes as per-second rates, logins, refusals and WebSocket sessions as per-minute rates, latency as
+its average, peak and percentiles, gauges as their reading. Charts at 10 s or hourly steps get no
+points from pushes. The tab still polls `/admin/traffic/live` every 10 s, but only when no push
+has come in the last 15 s, e.g. while the socket is reconnecting. On
+`{"type": "unsubscribed", "reason": "permission"}`, or a 403 from any of the reads, it stops
+polling and says the account can no longer read the figures.
 
 ### Public stats
 
@@ -412,10 +416,23 @@ The web app draws them at `/app/public-stats` ("Site traffic" under the login fo
 
 The frontend automatically refreshes every 30 seconds.
 
-Traffic figures are in **Site Settings → Traffic**, for accounts with `StatsTrafficView`: tiles
-for the last complete minute (refreshed every 10 seconds), charts of requests by status class,
-latency, bytes and live WebSocket connections over the last hour, day, 7 days or 30 days, and the
-top countries, route groups, refusal reasons and login methods over the same range.
+Traffic figures are in **Site Settings → Traffic**, for accounts with `StatsTrafficView`:
+
+- tiles for the last complete minute, refreshed every 10 seconds: requests per second, status
+  classes, latency (average, peak, p50, p95, p99), bytes, clients by family, logins, refusals,
+  WebSocket sessions opened, live WebSocket connections and logged-in sessions;
+- charts over the last hour, day, 7 days or 30 days, read at 10 s, 1 min, 1 h and 1 h steps:
+  requests by status class, latency (average, peak, p50, p95, p99) and bytes; logins by result,
+  refusals by reason and logged-in sessions; live WebSocket connections by node, WebSocket
+  sessions by result and messages by direction; federation activities by direction and result,
+  and live federation peers. The range is whole steps ending with the last complete one, so
+  neither end is a partial bucket;
+- the top countries, regions, client families, route groups, status classes, refusal reasons and
+  login methods over the same range.
+
+What `/stats/public` shows is set in **Site Settings → Public Stats**, for accounts with
+`TrafficPublicStatsGet` (read) or `TrafficPublicStatsSet` (change): on or off, the sections
+shown, the distinct clients a country or region needs, and how many are listed.
 
 ## Permission Groups
 

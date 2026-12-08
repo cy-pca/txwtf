@@ -3400,11 +3400,26 @@ class TxwtfAPI {
     }
 
     /**
-     * ADMIN: the group, country, status_class, refusal_reason or
-     * login_method values with the most events over the last `hours`.
+     * ADMIN: the group, country, region, client, status_class,
+     * refusal_reason or login_method values with the most events over the
+     * last `hours`.
      */
     async getTrafficTop(by, hours = 24, limit = 10) {
         return this.request('GET', '/admin/traffic/top', { by, hours, limit });
+    }
+
+    /**
+     * ADMIN: what /stats/public shows (TrafficPublicStatsGet): enabled,
+     * hidden_sections, min_clients, max_countries, plus the sections there
+     * are and where distinct clients are counted (valkey or local).
+     */
+    async getPublicStatsConfig() {
+        return this.request('GET', '/admin/traffic/public');
+    }
+
+    /** ADMIN: replace what /stats/public shows (TrafficPublicStatsSet). */
+    async updatePublicStatsConfig(config) {
+        return this.request('PUT', '/admin/traffic/public', config);
     }
 
     // ==================== WebSocket ====================
