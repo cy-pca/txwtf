@@ -15,7 +15,6 @@ changes and releases, see [CVCPKG.md](CVCPKG.md).
   - Docker with Compose, for the integration lanes and the production-like stack.
   - PostgreSQL 14+ and Valkey, to run natively against real services. The project
     uses Valkey because Redis 7.4 and later are not open source.
-  - Node.js, for the frontend tests.
 
 ## Set up
 
@@ -40,8 +39,18 @@ poetry run txwtf backend --init-db --db-file dev.db --root-password 'Devpass1$'
 
 Then open:
 
-- http://localhost:8086/app for the web app (log in as `root`)
+- http://localhost:8086/app for the web app (log in as `root`); see below
 - http://localhost:8086/docs for the Swagger UI
+
+The web app is its own project, [cy-pca/txwtf-spa](https://github.com/cy-pca/txwtf-spa).
+To serve it from a source checkout, point `TXWTF_WEB_DIR` at a txwtf-spa checkout's
+`web/` (or an installed txwtf-spa's `share/txwtf-spa/web`):
+
+```bash
+TXWTF_WEB_DIR=~/src/txwtf-spa/web poetry run txwtf backend --db-file dev.db
+```
+
+Without it `/app` answers 404 with a short note; the API and the backend's own pages work.
 
 Notes:
 
@@ -86,7 +95,6 @@ The suites that need real services run in Docker:
 |---|---|---|
 | `./scripts/run-tests.sh` | The whole test suite in a container | [DOCKER.md](DOCKER.md) |
 | `./scripts/integration-test.sh` | The integration tests against PostgreSQL, Valkey, a bitcoind regtest node and GreenMail | [INTEGRATION_TESTING.md](INTEGRATION_TESTING.md) |
-| `./scripts/run-tests.sh --frontend-only` | The frontend tests: Jest, then Playwright against a backend on port 8087. Use `--frontend` to run pytest as well. | [INTEGRATION_TESTING.md](INTEGRATION_TESTING.md#frontend-smoke-tests) |
 
 ## Formatting
 
@@ -104,11 +112,10 @@ to merge.
 
 | Workflow | When it runs | What it checks |
 |---|---|---|
-| `ci.yaml` | PRs to `master` and pushes to `master` | **Lint** (black, plus the jest frontend unit tests), **Unit Tests** and the Playwright frontend tests. The PostgreSQL, SQLite, MySQL and SeaweedFS integration lanes run on pushes to `master`, and on a PR labelled `run-integration` (add the label, then push). They run 4-wide, each worker on its own database. |
+| `ci.yaml` | PRs to `master` and pushes to `master` | **Lint** (black) and **Unit Tests**; the web app's Jest and Playwright tests run in cy-pca/txwtf-spa. The PostgreSQL, SQLite, MySQL and SeaweedFS integration lanes run on pushes to `master`, and on a PR labelled `run-integration` (add the label, then push). They run 4-wide, each worker on its own database. |
 | `llm-gate.yml` | PRs, pushes to `master` and the merge queue | **Required.** Fails when a commit carries AI-assistant attribution: a co-author trailer naming an AI, a "generated with" footer, a session link or a bot author. Keep commits free of these. |
 | `cvcpkg-validate.yml` | PRs that touch `recipes/`, `pyproject.toml`, `poetry.lock`, `clients/python/pyproject.toml`, `alembic.ini`, `scripts/cvcpkg_pins.py` or the cvcpkg workflows | The recipes and the cvcpkg version pins. See [CVCPKG.md](CVCPKG.md). |
 | `systemd-rehearsal.yml` | PRs that touch `deploy/systemd/` or the server recipe | Runs the systemd deployment end to end on a clean Ubuntu runner, including the pre-deploy and daily database dumps |
 | `windows-tests.yaml` | Nightly, or started by hand | Unit tests on Windows. Not a PR gate. |
 | `.gitlab-ci.yml` | Every push to the GitLab mirror (`sync-repos.yaml` pushes there) | Installs txwtf with Poetry, then runs the whole test suite |
 
-The Playwright lane is not a required check.

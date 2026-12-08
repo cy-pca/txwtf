@@ -245,7 +245,7 @@ async def test_full_happy_path_creates_credits_scrip():
 @pytest.mark.asyncio
 async def test_credit_order_emits_balance_changed_on_buyer_bank_channel():
     # The SPA's live SCRIP balance listens for this exact event type on this
-    # channel (frontend/__tests__/scrip-topup-wiring.test.js pins that side).
+    # channel (cy-pca/txwtf-spa's frontend/__tests__/scrip-topup-wiring.test.js pins that side).
     if is_event_bus_initialized():
         await shutdown_event_bus()
     bus = await init_event_bus()

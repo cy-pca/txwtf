@@ -1,14 +1,12 @@
 """The release version is written in several places; keep them in step.
 
 poetry-core cannot read the version from txwtf/version.py, so pyproject.toml
-carries its own copy, and the frontend test harness has package.json; the
-txwtf-client distribution (clients/python) is released in step with txwtf,
+carries its own copy; the txwtf-client distribution (clients/python) is released in step with txwtf,
 and so are the cvcpkg recipes (recipes/*/recipe.yaml upstream_version).
 Release tags are cut from these (v<version>), so a mismatch means a
 mislabelled build.
 """
 
-import json
 import re
 from pathlib import Path
 
@@ -28,11 +26,6 @@ def _pyproject_version(path: Path) -> str:
 
 def test_pyproject_matches_version_py():
     assert _pyproject_version(ROOT / "pyproject.toml") == version
-
-
-def test_package_json_matches_version_py():
-    package = json.loads((ROOT / "package.json").read_text())
-    assert package["version"] == version
 
 
 def test_txwtf_client_matches_version_py():

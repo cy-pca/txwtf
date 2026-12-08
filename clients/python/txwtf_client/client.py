@@ -5914,7 +5914,7 @@ class E2EEAPI:
     bots can drive the zero-knowledge key directory, passphrase-wrapped key
     backup, encrypted direct messages, and cross-domain (federated) encrypted
     DMs. The heavy client-side crypto (X3DH / Double Ratchet / Argon2id backup)
-    lives in ``txwtf/static/js/e2ee.js``; this client transports the resulting
+    lives in txwtf-spa's ``web/js/e2ee.js`` (cy-pca/txwtf-spa); this client transports the resulting
     opaque public keys and ciphertext only — it never derives a private key.
     """
 
