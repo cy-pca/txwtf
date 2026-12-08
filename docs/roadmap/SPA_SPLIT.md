@@ -1,7 +1,10 @@
 # The web front end as its own project: `txwtf-spa`
 
 > **Created:** December 6, 2026
-> **Status:** Approved (Joe, 2026-12-06). Phase 1 under way.
+> **Status:** Approved (Joe, 2026-12-06).
+> - Phase 1: done (#40).
+> - Phase 2: done in cy-pca/txwtf-spa (#1, #2). The packages are published on its first `v*` tag.
+> - Phase 3: under way (this repository's part).
 > **Decided:**
 > - The package is `txwtf-spa`, in its own repository, `cy-pca/txwtf-spa`.
 > - It deploys either on its own, pointed at a separate backend, or with the backend as today.
@@ -195,9 +198,17 @@ these few files wins, so their URLs never break.
      nightly run against a pinned release.
    - The `txwtf-spa` and `txwtf-full` recipes, and publishing to cvcpkg.org on tags.
 3. **Packaging.**
-   - `txwtf-cp312` without `static/`.
-   - `deploy.sh` installs `txwtf-full`.
-   - The `Dockerfile.production` build argument.
+   - `txwtf-cp312` without `static/`. The wheel excludes it; a source checkout keeps it until the
+     cut-over. `TXWTF_WEB_DIR` defaults to txwtf-spa in the backend's own prefix
+     (`<sys.prefix>/share/txwtf-spa/web`), else the source tree's `static/`.
+   - `deploy.sh` installs `txwtf-full`, and the unit sets `TXWTF_WEB_DIR`.
+     - `TXWTF_DEPLOY_COMPONENT=cy-pca/txwtf-cp312` deploys the backend alone.
+     - The first move of a host to `txwtf-full` runs the new release's `deploy.sh` once,
+       because the live one installs `txwtf-cp312`.
+       See deploy/systemd/README.md, "Moving to txwtf-full", and phase 4's `txwtf-release.sh`.
+   - The `Dockerfile.production` build argument, `TXWTF_SPA_VERSION`. `deploy/txwtf-spa.version` pins
+     the txwtf-spa release for deploys that build the image from a checkout.
+   - `deploy.sh` logs `versions: txwtf-full=… txwtf-cp312=… txwtf-spa=…` for the caller's record.
    - sublevels depends on `txwtf-full`.
    - nicotina's `e2ee.sh` reads from `txwtf-spa`.
 4. **Ops:** cy-pca/ops, txwtf-fleet and provisioning, as listed in Ops above.

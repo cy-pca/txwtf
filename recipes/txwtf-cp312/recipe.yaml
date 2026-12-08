@@ -16,7 +16,8 @@ recipe:
     backend, `txwtf` CLI, alembic migrations), with the optional features the
     production image installs (postgres, s3, mail, geo, perf). Built from this
     repository with the prefix's own CPython 3.12; every Python dependency is
-    its own cvcpkg package, at the version poetry.lock pins.
+    its own cvcpkg package, at the version poetry.lock pins. The web app is
+    the separate txwtf-spa package; txwtf-full installs both.
 
 # The source is this repository. cvcpkg resolves a vendored path against the
 # directory that holds recipes/, i.e. the repository root.
@@ -134,10 +135,9 @@ package:
     - { glob: "bin/txwtf", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf/", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf-*.dist-info/", platforms: [any] }
-    # Served by the app: the SPA shell (until txwtf-spa ships it, see
-    # docs/roadmap/SPA_SPLIT.md), and the backend pages' assets, which include
-    # the logo it copies as the default avatar (core.create_default_global_avatar).
-    - { glob: "lib/python3.12/site-packages/txwtf/static/index.html", platforms: [any] }
+    # The backend pages' assets, served at /static (the web app itself is
+    # txwtf-spa; txwtf-full installs both), including the logo it copies as
+    # the default avatar (core.create_default_global_avatar).
     - { glob: "lib/python3.12/site-packages/txwtf/assets/js/embed.js", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf/assets/img/atxcf_logo_small.jpg", platforms: [any] }
     # Registry Lua scripts, loaded by name at runtime.

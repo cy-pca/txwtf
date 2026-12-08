@@ -2,14 +2,15 @@
 
 The production deployment without containers, source checkouts or pip: the
 backend, its CPython and every Python dependency come from the `txwtf-cp312`
-cvcpkg bundle (public org `cy-pca`), and PostgreSQL and Valkey from the
+cvcpkg bundle (public org `cy-pca`), the web app from `txwtf-spa`, both
+installed together as `txwtf-full`, and PostgreSQL and Valkey from the
 public `postgresql-server`, `postgresql-client` and `valkey` packages. Each runs
 as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
 
 | File | What it does |
 |---|---|
 | `install-services.sh` | One-time: installs PostgreSQL + Valkey prefixes, initializes the cluster, installs and starts `txwtf-postgres` and `txwtf-valkey`, enables `txwtf-backup.timer`. |
-| `deploy.sh <version> [<label>]` | Every release: installs `txwtf-cp312==<version>` into a new release prefix, import-checks it, hands over to that release's own `deploy.sh`, dumps the database, runs `alembic upgrade head`, switches `current`, restarts `txwtf-backend`, waits for `/health`, rolls back on failure. |
+| `deploy.sh <version> [<label>]` | Every release: installs `txwtf-full==<version>` (the backend and the web app) into a new release prefix, import-checks it, hands over to that release's own `deploy.sh`, dumps the database, runs `alembic upgrade head`, switches `current`, restarts `txwtf-backend`, waits for `/health`, rolls back on failure. |
 | `backup.sh [<label>]` | One `pg_dump -Fc` into `/srv/txwtf/backups`, checked before it replaces anything; keeps the newest few per label. Run daily by `txwtf-backup.timer` and before every migration by `deploy.sh`. |
 | `txwtf-*.service.in`, `txwtf-backup.timer.in` | Unit templates (`@PREFIX@`, `@STATE_DIR@`, `@USER@`, ...). |
 
@@ -18,7 +19,8 @@ as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
 ```
 /opt/txwtf/services/postgresql-18.4/   cvcpkg postgresql-server + postgresql-client
 /opt/txwtf/services/valkey-9.1.2/      cvcpkg valkey
-/opt/txwtf/releases/<version>-<label>-<timestamp>/   one txwtf-cp312 prefix per deploy
+/opt/txwtf/releases/<version>-<label>-<timestamp>/   one txwtf-full prefix per deploy
+    share/txwtf-spa/web/                             the web app (TXWTF_WEB_DIR)
 /opt/txwtf/current -> releases/...     what txwtf-backend runs
 /srv/txwtf/                            state (TXWTF_STATE_DIR), owned by the txwtf user
     txwtf.env       configuration and secrets (mode 0600)
@@ -76,6 +78,39 @@ and hands over to the new release's `deploy.sh` once that is installed and
 imports, so a change to the script takes effect in the release that ships it.
 A release whose `deploy.sh` predates the handover is deployed by the running
 one.
+
+## The web app
+
+`txwtf-full` installs the backend (`txwtf-cp312`) and the web app (`txwtf-spa`,
+from cy-pca/txwtf-spa) into the same release prefix. The unit sets
+`TXWTF_WEB_DIR` to the release's `share/txwtf-spa/web`, so `/app` serves it, and
+one `current` switch deploys or rolls back both. The `<version>` given to
+`deploy.sh` is a `txwtf-full` version; its recipe pins compatible ranges of the
+two packages.
+
+To run the backend alone, with the web app served from elsewhere (pointed at
+this backend by its `config.json`, docs/FRONTEND.md#runtime-config), deploy with
+`TXWTF_DEPLOY_COMPONENT=cy-pca/txwtf-cp312` and a `txwtf-cp312` version. `/app`
+then answers 404 with a short note; the API and the backend's own pages work as
+usual. List the web app's origin in `TXWTF_CORS_ORIGINS` in `txwtf.env`.
+
+### Moving to txwtf-full
+
+A host whose live release predates `txwtf-full` runs an older `deploy.sh`,
+which installs `txwtf-cp312` alone. This one refuses such a release rather than
+deploy a backend without its web app ("is not a txwtf-full release; nothing
+changed"). Run this release's `deploy.sh` itself once, as the deploy account:
+
+```
+tmp="$(mktemp -d)"
+~/.local/bin/cvcpkg install "cy-pca/txwtf-full==<version>" --prefix "$tmp"
+bash "$tmp/share/txwtf/deploy/deploy.sh" <version> move-to-full
+rm -rf "$tmp"
+```
+
+It installs the release again into `releases/` and deploys it as usual (dump,
+migrations, switch, health check, rollback). Every later deploy starts from the
+live release as before.
 
 ## Deploying a release remotely
 

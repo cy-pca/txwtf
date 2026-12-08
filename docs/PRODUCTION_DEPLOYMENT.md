@@ -1063,6 +1063,20 @@ sed -i 's/^TXWTF_RELEASE=.*/TXWTF_RELEASE=v0.3.0/' .env.production
 ./scripts/deploy-production.sh --build
 ```
 
+The web app is its own package, `txwtf-spa` (cy-pca/txwtf-spa). To build an
+image that serves a released one instead of the source tree's `txwtf/static/`,
+pass its version as a build argument. The entrypoint then points `TXWTF_WEB_DIR`
+at it (docs/roadmap/SPA_SPLIT.md):
+
+```bash
+docker build -f Dockerfile.production --build-arg TXWTF_SPA_VERSION=0.7.0 .
+```
+
+`deploy/txwtf-spa.version` holds the txwtf-spa release this commit is meant to
+run with. Deploy scripts that build the image from a checkout (cy-pca/ops
+`auto-deploy.sh`, cy-pca/txwtf-fleet `deploy-txwtf.sh`) read it and pass it as
+`TXWTF_SPA_VERSION`, so the pin moves with the backend commit.
+
 You can also pin per-invocation without editing the env file:
 
 ```bash

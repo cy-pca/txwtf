@@ -93,9 +93,13 @@ packages = [
     { include = "txwtf" }
 ]
 include = [
-    "txwtf/static/**/*",
     "txwtf/assets/**/*",
     "txwtf/core/registry/lua/**/*",
+]
+# The web app ships as its own package, txwtf-spa (cy-pca/txwtf-spa); a source
+# checkout keeps txwtf/static/ until the cut-over (docs/roadmap/SPA_SPLIT.md).
+exclude = [
+    "txwtf/static/**/*",
 ]
 
 [tool.poetry.dependencies]
