@@ -23,6 +23,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import AsyncMock, patch
 
 from asgi_lifespan import LifespanManager
@@ -51,17 +52,19 @@ class TestAttachmentOwnership(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_test_database()
         self._tmp = tempfile.mkdtemp(prefix="txwtf-attach-")
-        self._old_path = os.environ.get("TXWTF_STORAGE_PATH")
-        os.environ["TXWTF_STORAGE_PATH"] = self._tmp
+        # The tests seed files on disk, so they pin the filesystem backend
+        # (the SeaweedFS lane runs with TXWTF_STORAGE_BACKEND=s3).
+        self._env = mock.patch.dict(
+            os.environ,
+            {"TXWTF_STORAGE_BACKEND": "filesystem", "TXWTF_STORAGE_PATH": self._tmp},
+        )
+        self._env.start()
         self._app = create_app(jwt_secret="attachment-ownership-test-secret")
 
     async def asyncTearDown(self):
         if getattr(self._app, "_engine", None) is not None:
             await self._app._engine.dispose()
-        if self._old_path is None:
-            os.environ.pop("TXWTF_STORAGE_PATH", None)
-        else:
-            os.environ["TXWTF_STORAGE_PATH"] = self._old_path
+        self._env.stop()
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     # -- helpers -----------------------------------------------------------
