@@ -735,7 +735,9 @@ def _client_url(user_file: "UserFile", url: Optional[str]) -> Optional[str]:
     txwtf.core.upload_access)."""
     from txwtf.core.upload_access import upload_url_for
 
-    return upload_url_for(url, user_file.storage_key, user_file.is_private)
+    return upload_url_for(
+        url, user_file.storage_key, user_file.is_private, file_id=user_file.id
+    )
 
 
 def _build_file_response(
@@ -4043,7 +4045,8 @@ def create_social_router(
                                     original_name=a["original_name"],
                                     mime_type=a["mime_type"],
                                     file_size=a["file_size"],
-                                    url=a["url"],
+                                    # None for a deleted or withheld file.
+                                    url=a["url"] or "",
                                 )
                                 for a in attachments
                             ]
@@ -4128,7 +4131,8 @@ def create_social_router(
                             original_name=a["original_name"],
                             mime_type=a["mime_type"],
                             file_size=a["file_size"],
-                            url=a["url"],
+                            # None for a deleted or withheld file.
+                            url=a["url"] or "",
                         )
                         for a in attachments
                     ]
@@ -4185,7 +4189,8 @@ def create_social_router(
                             original_name=a["original_name"],
                             mime_type=a["mime_type"],
                             file_size=a["file_size"],
-                            url=a["url"],
+                            # None for a deleted or withheld file.
+                            url=a["url"] or "",
                         )
                         for a in attachments
                     ]
@@ -5231,9 +5236,9 @@ def create_social_router(
 
                 # Authorization (mirror list_user_files): the caller may see a
                 # file only if they own it, it is globally shared, it is shared
-                # with a group they belong to, or it is attached to a post they
-                # can view. Otherwise behave as if it does not exist to avoid
-                # leaking metadata/storage URLs by id (IDOR).
+                # with a group they belong to, or its owner attached it to a
+                # post the caller can view. Otherwise behave as if it does not
+                # exist to avoid leaking metadata/storage URLs by id (IDOR).
                 current_user_id = token_payload["user_id"]
                 allowed = user_file.user_id == current_user_id or bool(
                     user_file.is_global
@@ -5249,10 +5254,17 @@ def create_social_router(
                     if grp_result.first() is not None:
                         allowed = True
                 if not allowed:
-                    from txwtf.core.model import PostAttachment
+                    from txwtf.core.model import Post, PostAttachment
 
-                    att_stmt = select(PostAttachment.post_id).where(
-                        PostAttachment.user_file_id == user_file.id
+                    # Only posts by the file's owner count: an attachment
+                    # someone else made does not share the owner's file.
+                    att_stmt = (
+                        select(PostAttachment.post_id)
+                        .join(Post, Post.id == PostAttachment.post_id)
+                        .where(
+                            PostAttachment.user_file_id == user_file.id,
+                            Post.user_id == user_file.user_id,
+                        )
                     )
                     att_result = await session.exec(att_stmt)
                     for pid in att_result.all():
@@ -5311,6 +5323,8 @@ def create_social_router(
     async def get_file_content(
         file_id: int,
         download: bool = False,
+        exp: Optional[str] = None,
+        sig: Optional[str] = None,
         token_payload: Annotated[
             dict, Depends(JWTBearerOptional(engine, jwt_secret, jwt_algorithm))
         ] = None,
@@ -5328,11 +5342,20 @@ def create_social_router(
         anonymously to render (e.g. on the logged-out login screen). For
         encrypted blobs this returns the opaque ciphertext.
 
+        A valid ``exp``/``sig`` pair (txwtf.core.upload_access) also grants
+        access, with or without a token. The API puts one on a private file's
+        URL when the storage backend's own URL would be public (an S3 or SFTP
+        public prefix). Such responses get the ``/uploads`` mount's headers, so
+        the bytes never render as a page on the app origin.
+
         Args:
             file_id: The blob id.
             download: If True, serve with a Content-Disposition attachment so
                 browsers download rather than render inline.
+            exp: Signature expiry (unix time), from a signed URL.
+            sig: Signature, from a signed URL.
         """
+        from txwtf.core import upload_access
         from txwtf.core.model import UserFile
         from sqlmodel import select
 
@@ -5361,7 +5384,10 @@ def create_social_router(
                 if user_file is None:
                     raise HTTPException(404, "File not found")
 
-                if current_user_id is None:
+                signed = upload_access.signature_valid(user_file.storage_key, exp, sig)
+                if signed:
+                    pass  # the signature is the authorization
+                elif current_user_id is None:
                     # Anonymous may read only public (non-private, global) assets.
                     if user_file.is_private or not user_file.is_global:
                         raise HTTPException(401, "Authentication required")
@@ -5397,6 +5423,14 @@ def create_social_router(
                 }
                 if user_file.checksum_sha256:
                     headers["ETag"] = f'"{user_file.checksum_sha256}"'
+                if signed:
+                    # A signed URL works as a plain link, so treat it like the
+                    # /uploads mount does (SecureUploadStaticFiles).
+                    headers["Content-Disposition"] = (
+                        f'attachment; filename="{safe_name}"'
+                    )
+                    headers["X-Content-Type-Options"] = "nosniff"
+                    headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
                 return Response(
                     content=data,
                     media_type=user_file.mime_type or "application/octet-stream",
