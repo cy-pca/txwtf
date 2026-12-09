@@ -121,6 +121,7 @@ from txwtf.core import (
     resolve_user_card_image_url,
     resolve_user_header_image_url,
     resolve_user_profile_bg_url,
+    remote_addr,
 )
 from txwtf.core.db import (
     get_engine,
@@ -8200,12 +8201,13 @@ def create_app(
                 except Exception:
                     pass
 
-            # Get geographic info
-            remote_addr = request.client.host if request.client else None
+            # Get geographic info. The client's address, not the socket peer:
+            # behind nginx the peer is the proxy (see remote_addr).
+            client_addr = remote_addr(request)
             country_code = None
-            if remote_addr:
+            if client_addr:
                 try:
-                    geo = lookup_ip(remote_addr)
+                    geo = lookup_ip(client_addr)
                     if geo:
                         country_code = geo.country_code
                 except Exception:
@@ -8218,7 +8220,7 @@ def create_app(
                 user_id=user_id,
                 referrer=request.headers.get("Referer"),
                 user_agent=request.headers.get("User-Agent"),
-                remote_addr=remote_addr,
+                remote_addr=client_addr,
                 country_code=country_code,
             )
             await session.commit()
