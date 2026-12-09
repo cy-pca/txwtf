@@ -1051,8 +1051,12 @@ class TestIdleGuests(GuestAppCase):
             async with get_client(manager.app) as ac:
                 _, _, resp = await self._sign_in(ac)
         g_id = resp.json()["user"]["id"]
+        from sqlalchemy import func
+
         async with get_session(self._app._engine) as s:
-            s.add(BankAccount(user_id=g_id))
+            # The bank numbers its accounts itself rather than by sequence.
+            top = (await s.exec(select(func.max(BankAccount.id)))).one() or 0
+            s.add(BankAccount(id=top + 1, user_id=g_id))
             await s.commit()
         async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
             self.assertFalse(await guests.remove_guest(s, g_id))
