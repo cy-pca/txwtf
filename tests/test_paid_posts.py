@@ -27,7 +27,13 @@ from sqlmodel import select
 from txwtf.api import create_app
 from txwtf.core.db import get_session
 from txwtf.core import gen_user
-from txwtf.core.model import Post, PostUnlock, User
+from txwtf.core.model import (
+    Post,
+    PostUnlock,
+    StorageBackendType,
+    User,
+    UserFile,
+)
 from txwtf.core.scrip import (
     mint_scrip,
     get_scrip_balance,
@@ -604,3 +610,83 @@ class TestPaidPostsAPI(unittest.IsolatedAsyncioTestCase):
                 embedded2 = resp2.json()["reposted_post"]
                 self.assertFalse(embedded2["is_locked"])
                 self.assertEqual(embedded2["content"], "secret repost body")
+
+    async def test_paid_pinned_post_locked_in_tag_timeline(self):
+        """The pinned post in the signed-in tag timeline applies the paid-content
+        lock: locked for a non-buyer, open to the author and to a buyer."""
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            viewer_headers, _, _ = await self._register_user(manager)
+
+            async with get_session(self._app._engine) as session:
+                attachment = UserFile(
+                    user_id=author_id,
+                    original_name="f.png",
+                    mime_type="image/png",
+                    file_size=5,
+                    storage_backend=StorageBackendType.FILESYSTEM,
+                    storage_key=f"2026/12/09/{author_id}/{uuid4().hex[:8]}_f.png",
+                    checksum_sha256="0" * 64,
+                )
+                session.add(attachment)
+                await session.commit()
+                await session.refresh(attachment)
+                attachment_id = attachment.id
+
+            # The author's paid post claims #paidpin, so the author owns the
+            # tag and can pin the post to it.
+            async with get_client(manager.app, author_headers) as ac:
+                resp = await ac.post(
+                    "/social/posts",
+                    json={
+                        "content": "pinned secret #paidpin",
+                        "visibility": "public",
+                        "is_paid_content": True,
+                        "price_scrip": "100",
+                        "attachment_ids": [attachment_id],
+                    },
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                post_id = resp.json()["id"]
+                resp = await ac.get("/social/timeline/tag/paidpin")
+                tag_id = resp.json()["tag"]["id"]
+                resp = await ac.put(
+                    f"/social/tags/{tag_id}", json={"pinned_post_id": post_id}
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+
+            async with get_client(manager.app, buyer_headers) as ac:
+                resp = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(resp.status_code, 200, resp.text)
+
+            async def pinned_for(headers):
+                async with get_client(manager.app, headers) as ac:
+                    resp = await ac.get("/social/timeline/tag/paidpin")
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    pinned = resp.json()["pinned_post"]
+                    self.assertEqual(pinned["id"], post_id)
+                    self.assertTrue(pinned["is_paid_content"])
+                    self.assertEqual(Decimal(pinned["price_scrip"]), Decimal("100"))
+                    return pinned
+
+            # A signed-in viewer who has not paid sees the placeholder only.
+            locked = await pinned_for(viewer_headers)
+            self.assertTrue(locked["is_locked"])
+            self.assertNotIn("pinned secret", locked["content"])
+            self.assertIsNone(locked["content_html"])
+            self.assertIsNone(locked["attachments"])
+
+            # The author and the buyer see the post itself.
+            for headers in (author_headers, buyer_headers):
+                pinned = await pinned_for(headers)
+                self.assertFalse(pinned["is_locked"])
+                self.assertIn("pinned secret", pinned["content"])
+                self.assertIsNotNone(pinned["content_html"])
+                self.assertEqual(
+                    [a["id"] for a in pinned["attachments"]], [attachment_id]
+                )

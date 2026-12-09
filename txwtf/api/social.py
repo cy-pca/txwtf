@@ -3375,11 +3375,20 @@ def create_social_router(
                             pinned_link_previews = await build_link_previews(
                                 session, pinned.id
                             )
+                            # Same paid-content lock as the timeline posts.
+                            pinned_lv = await _lock_view(
+                                session, pinned, token_payload["user_id"]
+                            )
+                            pinned_attachments = (
+                                await social.get_post_attachments(session, pinned.id)
+                                if pinned_lv[2]
+                                else None
+                            )
                             pinned_post_response = PostResponse(
                                 id=pinned.id,
                                 user_id=pinned.user_id,
-                                content=pinned.content,
-                                content_html=pinned.content_html,
+                                content=pinned_lv[0],
+                                content_html=pinned_lv[1],
                                 visibility=pinned.visibility.value,
                                 reply_to_id=pinned.reply_to_id,
                                 repost_id=pinned.repost_id,
@@ -3390,7 +3399,15 @@ def create_social_router(
                                 view_count=pinned.view_count,
                                 created_at=pinned.created_at,
                                 updated_at=pinned.updated_at,
+                                is_paid_content=pinned.is_paid_content,
+                                price_scrip=(
+                                    str(pinned.price_scrip)
+                                    if pinned.price_scrip is not None
+                                    else None
+                                ),
+                                is_locked=pinned_lv[3],
                                 author=author,
+                                attachments=pinned_attachments,
                                 link_previews=pinned_link_previews,
                             )
 
