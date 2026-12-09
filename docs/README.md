@@ -53,7 +53,7 @@
 | [Permissions](PERMISSIONS.md) | Groups, roles, hierarchical access control |
 | [Simulation](SIMULATION.md) | Test data, trading agents, CCXT |
 | [Frontend](FRONTEND.md) | Web UI, SPA routing, JavaScript client |
-| [CFOS scripting language](cfos_dsl.md) | The S-expression DSL in `txwtf.cfos` |
+| [The DSL: state_exec](cfos_dsl.md) | libcvc's state_exec (formerly `txwtf.cfos`) and TX.WTF's verbs |
 
 ## Roadmap and design
 

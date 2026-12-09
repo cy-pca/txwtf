@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 import txwtf.core
 import txwtf.cvc
 from txwtf.core.bank import Bank
-from txwtf.core.mkt import Market
+from txwtf.core.mkt import MARKET_FEE, Market
 from txwtf.core.loan import LoanService, InterestType, LoanStatus, LoanOfferStatus
 from txwtf.core import (
     gen_secret,
@@ -2812,9 +2812,7 @@ def get_market_router(
         },
     )
 
-    # Hardcode fee as in tests
-    # TODO: set this somewhere from outside
-    fee = Decimal("0.001")
+    fee = MARKET_FEE
 
     @router.post(
         "/limit_order",

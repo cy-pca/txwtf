@@ -106,8 +106,6 @@ depends:
     - name: pyyaml-cp312
     - name: redis-cp312
     - name: requests-cp312
-    - name: restrictedpython-cp312
-    - name: sexpdata-cp312
     - name: six-cp312
     - name: sniffio-cp312
     - name: soupsieve-cp312

@@ -284,7 +284,7 @@ txwtf test-agent --host localhost --port 8086 --num-agents 4
 
 ### `terminal`
 
-Launch the interactive cfos terminal.
+Launch the interactive terminal: a text UI over the API, logged in as you.
 
 ```bash
 txwtf terminal
