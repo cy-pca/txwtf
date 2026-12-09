@@ -2787,12 +2787,16 @@ async def get_system_log(
     limit: int = 50,
     offset: int = 0,
     order_desc: bool = True,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
 ) -> Tuple[List[SystemLog], int]:
     """
     Get system log entries with pagination support.
 
     If user_id is specified, returns only log entries for that user.
     If event_code is specified, filters by event code.
+    start_time and end_time bound event_time (start inclusive, end exclusive);
+    clients should send a window, since the log can hold millions of rows.
 
     Returns a tuple of (log_entries, total_count).
 
@@ -2841,6 +2845,10 @@ async def get_system_log(
 
     if event_code is not None:
         statement = statement.where(SystemLog.event_code == event_code)
+    if start_time is not None:
+        statement = statement.where(SystemLog.event_time >= start_time)
+    if end_time is not None:
+        statement = statement.where(SystemLog.event_time < end_time)
 
     # Get total count first (before pagination). Counted in the database: the
     # log has millions of rows, and loading them to count them exhausted the
@@ -2850,6 +2858,10 @@ async def get_system_log(
         count_statement = count_statement.where(SystemLog.user_id == user_id)
     if event_code is not None:
         count_statement = count_statement.where(SystemLog.event_code == event_code)
+    if start_time is not None:
+        count_statement = count_statement.where(SystemLog.event_time >= start_time)
+    if end_time is not None:
+        count_statement = count_statement.where(SystemLog.event_time < end_time)
 
     total_count = (await session.exec(count_statement)).one()
 
