@@ -7822,6 +7822,10 @@ async def add_dm_reaction(
         raise DMMessageNotFoundError(message_id)
 
     await _verify_dm_participant(session, message.conversation_id, user_id)
+    # As for sending: in a 1:1 conversation, someone the other side has
+    # blocked can't react either.
+    if await blocked_in_conversation(session, message.conversation_id, user_id):
+        raise _conversation_refused()
 
     emoji = await get_or_create_emoji(session, emoji_name)
 

@@ -247,6 +247,8 @@ EXPECTED_GUEST_ROUTES = {
     ("DELETE", "/social/block/{user_id}"),
     ("GET", "/social/block/check/{user_id}"),
     ("GET", "/social/blocks"),
+    ("GET", "/calls/policy"),
+    ("PUT", "/calls/policy"),
 }
 
 

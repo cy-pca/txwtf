@@ -85,6 +85,36 @@ class TestBlocksOnDMs(DMBlockCase):
                 )
                 self.assertEqual(new.status_code, 403, new.text)
 
+    async def test_a_blocked_user_can_not_react_either(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            async with get_client(manager.app) as ac:
+                a_id, _, _, a = await self._register(ac)
+                b_id, _, _, b = await self._register(ac)
+                conv = await self._conversation(ac, b, a_id)
+                sent = await self._send(ac, a, conv)
+                message_id = sent.json()["id"]
+                ok = await ac.post(
+                    f"/social/dm/messages/{message_id}/reactions",
+                    json={"emoji": "heart"},
+                    headers=_bearer(b),
+                )
+                self.assertEqual(ok.status_code, 200, ok.text)
+                await self._block(ac, a, b_id)
+                refused = await ac.post(
+                    f"/social/dm/messages/{message_id}/reactions",
+                    json={"emoji": "thumbsup"},
+                    headers=_bearer(b),
+                )
+                self.assertEqual(refused.status_code, 403, refused.text)
+                # A still reacts to B's messages.
+                theirs = await self._send(ac, a, conv)
+                mine = await ac.post(
+                    f"/social/dm/messages/{theirs.json()['id']}/reactions",
+                    json={"emoji": "heart"},
+                    headers=_bearer(a),
+                )
+                self.assertEqual(mine.status_code, 200, mine.text)
+
     async def test_groups_skip_those_who_blocked_the_adder(self):
         async with LifespanManager(self._app, startup_timeout=60) as manager:
             async with get_client(manager.app) as ac:
@@ -222,6 +252,8 @@ class TestCallPolicyRoute(DMBlockCase):
                     {"in_call": "hidden"},
                     {"countries": ["ZZ"]},
                     {"countries": ["France"]},
+                    {"countries": ["QQ"]},  # well formed, but not assigned
+                    {"countries": ["AA"] * 251},
                     {"dms": {"guests": "maybe"}},
                 ):
                     r = await ac.put("/calls/policy", json=bad, headers=_bearer(a))
@@ -238,6 +270,51 @@ class TestCallPolicyRoute(DMBlockCase):
                     headers=_bearer(signed.json()["token"]),
                 )
                 self.assertEqual(mine.status_code, 200, mine.text)
+
+    async def test_the_country_cap_and_a_racing_first_put(self):
+        from txwtf.core import call_policy
+
+        everything = sorted(call_policy.ASSIGNED_COUNTRIES)
+        self.assertEqual(len(everything), 250)
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            async with get_client(manager.app) as ac:
+                a_id, _, _, a = await self._register(ac)
+                r = await ac.put(
+                    "/calls/policy",
+                    json={"countries_mode": "allow", "countries": everything},
+                    headers=_bearer(a),
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(len(r.json()["countries"]), 250)
+        # Another request made the row between this one's read and write.
+        from sqlalchemy import delete
+
+        async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+            await s.exec(delete(CallPolicy).where(CallPolicy.user_id == a_id))
+            await s.commit()
+        real = call_policy.get_call_policy
+        calls = {"n": 0}
+
+        async def racing(session, user_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                async with get_session(
+                    self._app._engine, user_id=SYSTEM_USER_ID
+                ) as other:
+                    other.add(CallPolicy(user_id=user_id, in_call="busy"))
+                    await other.commit()
+                return None
+            return await real(session, user_id)
+
+        from unittest.mock import patch
+
+        with patch.object(call_policy, "get_call_policy", racing):
+            async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+                policy = await call_policy.set_call_policy(
+                    s, a_id, {"dms": {"guests": "block"}}
+                )
+        self.assertEqual(policy.dms_guests, "block")
+        self.assertEqual(policy.in_call, "busy")
 
     async def test_merge_moves_the_policy(self):
         async with LifespanManager(self._app, startup_timeout=60) as manager:
