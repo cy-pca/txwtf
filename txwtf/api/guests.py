@@ -7,8 +7,9 @@ C1a of docs/roadmap/CALLS_AND_GUESTS.md. The routes (prefix ``/guest``):
   ``POST /user/login`` returns, for the guest the device key is.
 - ``POST /guest/login/hub {client_id}``: the guest for a sublevels hub's NMDC
   client; only a caller holding ``GuestLoginAsHub``.
-- ``POST /guest/merge {guest_token}``: under an account's session, move the
-  guest whose session ``guest_token`` is into the account.
+- ``POST /guest/merge {guest_token, challenge, signature}``: under an
+  account's session, move the guest whose session ``guest_token`` is into the
+  account. The guest's device signs a fresh challenge, as at sign-in.
 
 A guest session is refused on every route not in :data:`GUEST_ROUTES` with 403
 ``GuestNotAllowed`` (``JWTBearer``), and is anonymous to a route that takes an
@@ -122,6 +123,11 @@ class GuestHubLoginReq(BaseModel):
 
 class GuestMergeReq(BaseModel):
     guest_token: str = Field(max_length=4096)
+    challenge: str = Field(max_length=64, description="From POST /guest/challenge")
+    signature: str = Field(
+        max_length=128,
+        description="The guest's device key over the challenge, as at /guest/login",
+    )
 
 
 async def guest_merge_offer(
@@ -148,9 +154,12 @@ async def guest_merge_offer(
             guest = await guests.guest_from_token(
                 session, guest_token, jwt_secret, jwt_algorithm
             )
-            if guest is None:
+            # A hub's guest has no device key to prove a merge with.
+            if guest is None or (guest.guest_key or "").startswith(
+                guests.HUB_KEY_PREFIX
+            ):
                 return None
-            return await guests.merge_summary(session, guest)
+            return await guests.merge_summary(session, guest, account_user_id)
     except Exception:
         logger.exception("Could not build a guest merge offer")
         return None
@@ -246,6 +255,9 @@ def get_guest_router(
                 )
         return _login_response(user, payload)
 
+    # The hub route doesn't charge guest_create: its caller is a hub's own
+    # service account (GuestLoginAsHub), which signs every NMDC client of the
+    # hub in from one address.
     @router.post(
         "/login/hub",
         response_model=LoginResponse,
@@ -282,9 +294,11 @@ def get_guest_router(
             dict, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
         ],
     ) -> Dict[str, Any]:
-        """Under the account's session, with the guest's live session token:
-        the guest's 1:1 and group conversations and its blocks move to the
-        account, and the guest is removed. Both sessions must be live."""
+        """Under the account's session, with the guest's live session token
+        and its device's signature over a fresh challenge (as at
+        /guest/login): the guest's 1:1 and group conversations and its blocks
+        move to the account, and the guest is removed, all or nothing. Both
+        sessions must be live; a hub's guest can't be merged."""
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 if not await guests.offer_merge_on_signin(session):
@@ -299,6 +313,9 @@ def get_guest_router(
                         ErrorCode.GuestLoginRefused,
                         "guest_token is not a live guest session",
                     )
+                await guests.verify_merge_proof(
+                    session, guest, body.challenge, body.signature
+                )
                 account = await session.get(User, token_payload["user_id"])
                 guest_name = guest.username
                 moved = await guests.merge_guest(

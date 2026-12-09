@@ -456,6 +456,13 @@ async def send_encrypted_message(
     """
     await _verify_participant(session, conversation_id, sender_id)
     conv = await _load_conversation(session, conversation_id)
+    if price_scrip is not None:
+        # A guest has no wallet, so it sells nothing (CALLS_AND_GUESTS.md).
+        sender = await session.get(User, sender_id)
+        if sender is not None and sender.is_guest:
+            raise E2EEError(
+                ErrorCode.GuestNotAllowed, "Guests can't send paid messages"
+            )
 
     if not conv.is_encrypted:
         if not auto_encrypt:

@@ -139,26 +139,34 @@ and a route with an optional login treats it as anonymous. A guest unused for
 
 `POST /guest/login/hub {"client_id": "..."}` signs a sublevels hub's NMDC
 client in as the guest keyed by `hub:<client_id>`. Only a caller holding
-`GuestLoginAsHub` may use it.
+`GuestLoginAsHub` may use it. It isn't charged `guest_create`: its caller is the
+hub's own service account, which signs every NMDC client in from one address.
+
+A guest has no wallet: it can't send a paid DM. Usernames starting `guest-`
+are reserved for guests.
 
 **Merging a guest into an account.** Send the guest's session token as
 `guest_token` in the body of `/user/login`, `/user/login/2fa` or
 `/user/login/oidc`. When `guests.offer_merge_on_signin` is on (the default),
 the response carries
 `"guest_merge": {"guest": {"id", "username", "name"}, "conversations": N, "blocks": N}`.
-If the user agrees, under the account's new session:
+If the user agrees, the guest's device signs a fresh challenge (exactly as for
+`/guest/login`), and under the account's new session:
 
 ```http
 POST /guest/merge
 Authorization: Bearer <account token>
 Content-Type: application/json
 
-{"guest_token": "<the guest's token>"}
+{"guest_token": "<the guest's token>", "challenge": "...", "signature": "..."}
 ```
 
 The guest's 1:1 conversations (folded into the account's own conversation with
 the same person, where there is one), its group conversations and its blocks
-move to the account, and the guest is removed. Both sessions must be live.
+move to the account, a block of the guest becomes a block of the account, and
+the guest is removed, all in one transaction. Both sessions must be live, and
+the signature is required so that a guest token alone can't make a guest part
+of an account. A hub's guest has no device key, so it isn't offered a merge.
 
 ### Logout
 

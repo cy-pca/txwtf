@@ -431,6 +431,9 @@ _SECRET_SETTING_PATHS = frozenset(
         "square.webhook_signature_key",
         "miab.admin_password",
         "miab.encryption_key",
+        # Keys the guest ids (txwtf.core.guests): with it, a guest's device key
+        # can be matched to its id.
+        "guests.salt",
     }
 )
 
@@ -2956,11 +2959,13 @@ async def backfill_users_into_default_group(
     default_group = await get_default_user_group(session)
     group = await get_group(session, group_name=default_group)
 
-    # Users with no GroupAssociation rows at all.
+    # Users with no GroupAssociation rows at all. Never a guest: one an admin
+    # took out of the guests group must not gain the user permissions.
     stmt = (
         select(User.id)
         .outerjoin(GroupAssociation, User.id == GroupAssociation.user_id)
         .where(GroupAssociation.id.is_(None))
+        .where(User.is_guest == False)  # noqa: E712
     )
     result = await session.execute(stmt)
     user_ids = [row[0] for row in result.all()]
@@ -3059,6 +3064,12 @@ async def register_user(
     if not valid_identifier(username):
         raise RegistrationError(
             ErrorCode.InvalidIdentifier, "Invalid identifier " + username
+        )
+    # guest-... names belong to guest accounts (txwtf.core.guests), so an
+    # account can't pass for a guest or take a name a guest will need.
+    if username.lower().startswith("guest-"):
+        raise RegistrationError(
+            ErrorCode.InvalidIdentifier, "Usernames starting guest- are reserved"
         )
 
     # if this returns a user, then the username already exists in database

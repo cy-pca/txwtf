@@ -66,7 +66,9 @@ from txwtf.core.model import (
     Conversation,
     ConversationParticipant,
     DirectMessage,
+    DMAttachment,
     DMReaction,
+    DMUnlock,
     EncryptedMessage,
     EncryptedMessageKey,
     Group,
@@ -229,7 +231,69 @@ def signed_message(base_url: str, challenge: str) -> bytes:
     )
 
 
+# Ed25519 (RFC 8032) constants, for the checks libsodium makes and OpenSSL
+# doesn't: OpenSSL accepts a small-order public key, so the identity point
+# "verifies" a trivial signature over any message.
+_P = 2**255 - 19
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+_L = 2**252 + 27742317777372353535851937790883648493
+
+
+def _decode_point(encoded: bytes) -> Optional[Tuple[int, int]]:
+    """An Edwards point from its 32-byte encoding, or None if the encoding
+    isn't canonical (y >= p, or x = 0 with the sign bit set) or isn't a point.
+    """
+    if len(encoded) != 32:
+        return None
+    y = int.from_bytes(encoded, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        return None if sign else (0, y)
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _SQRT_M1 % _P
+    if (x * x - x2) % _P:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return x, y
+
+
+def _add(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    (x1, y1), (x2, y2) = a, b
+    t = _D * x1 * x2 * y1 * y2 % _P
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + t, _P - 2, _P) % _P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, _P - 2, _P) % _P
+    return x3, y3
+
+
+def _has_small_order(point: Tuple[int, int]) -> bool:
+    """Whether 8 times the point is the identity (its order divides 8)."""
+    for _ in range(3):
+        point = _add(point, point)
+    return point == (0, 1)
+
+
+def strict_ed25519(device_key: bytes, signature: bytes) -> bool:
+    """libsodium's extra checks on a public key and a signature: both points
+    canonical and not of small order, and S below the group order."""
+    if len(device_key) != 32 or len(signature) != 64:
+        return False
+    for encoded in (device_key, signature[:32]):
+        point = _decode_point(encoded)
+        if point is None or _has_small_order(point):
+            return False
+    return int.from_bytes(signature[32:], "little") < _L
+
+
 def verify_signature(device_key: bytes, signature: bytes, message: bytes) -> bool:
+    if not strict_ed25519(device_key, signature):
+        return False
     try:
         Ed25519PublicKey.from_public_bytes(device_key).verify(signature, message)
     except (InvalidSignature, ValueError):
@@ -375,9 +439,11 @@ def set_challenge_store(store: Optional[GuestChallengeStore]) -> None:
 
 
 async def get_guest_group(session: AsyncSession) -> Group:
-    """The ``guests`` group, made with ``PermissionGroups.guest`` if missing.
+    """The guests group, made with ``PermissionGroups.guest`` if missing.
 
-    As :func:`txwtf.core.get_default_group` does for the default group, codes
+    It is found by the id stored in ``guests.group_id``, never by its name, so
+    a group an admin happened to name ``guests`` can't become it. As
+    :func:`txwtf.core.get_default_group` does for the default group, codes
     added to ``PermissionGroups.guest`` by an upgrade are added to the group.
     """
     from txwtf.core import (
@@ -385,31 +451,41 @@ async def get_guest_group(session: AsyncSession) -> Group:
         _get_group_permissions,
         create_system_object,
         log_system_change,
+        set_setting,
     )
+    from txwtf.core.content_retention import _as_root
 
-    group = (
-        await session.exec(select(Group).where(Group.name == GUESTS_GROUP_NAME))
-    ).first()
-    if group is None:
-        group = await create_system_object(
-            session,
-            Group,
-            name=GUESTS_GROUP_NAME,
-            desc=GUESTS_GROUP_DESCRIPTION,
-            creator_user_id=0,
-        )
-        await session.refresh(group)
-        await _add_group_permission(session, group.id, list(PermissionGroups.guest))
-        await log_system_change(
-            session,
-            SystemLogEventCode.GroupCreate,
-            "creating guest group {} [{}]".format(group.name, group.id),
-        )
+    group = None
+    raw = await _read_setting(session, "group_id")
+    if raw and raw.strip().isdigit():
+        group = await session.get(Group, int(raw))
+    if group is not None:
+        existing = await _get_group_permissions(session, group.id)
+        missing = [p for p in PermissionGroups.guest if p not in existing]
+        if missing:
+            await _add_group_permission(session, group.id, missing)
         return group
-    existing = await _get_group_permissions(session, group.id)
-    missing = [p for p in PermissionGroups.guest if p not in existing]
-    if missing:
-        await _add_group_permission(session, group.id, missing)
+
+    name, n = GUESTS_GROUP_NAME, 1
+    while (await session.exec(select(Group.id).where(Group.name == name))).first():
+        n += 1
+        name = "{}-{}".format(GUESTS_GROUP_NAME, n)
+    group = await create_system_object(
+        session,
+        Group,
+        name=name,
+        desc=GUESTS_GROUP_DESCRIPTION,
+        creator_user_id=0,
+    )
+    await session.refresh(group)
+    await _add_group_permission(session, group.id, list(PermissionGroups.guest))
+    with _as_root(session):
+        await set_setting(session, GUESTS_SETTINGS_GROUP, "group_id", str(group.id))
+    await log_system_change(
+        session,
+        SystemLogEventCode.GroupCreate,
+        "creating guest group {} [{}]".format(group.name, group.id),
+    )
     return group
 
 
@@ -654,9 +730,17 @@ async def _group_memberships(
     ).all()
 
 
-async def merge_summary(session: AsyncSession, guest: User) -> Dict[str, Any]:
-    """The login response's ``guest_merge``: what a merge would move."""
-    one_to_one = (await session.exec(_one_to_one_of(guest.id))).all()
+async def merge_summary(
+    session: AsyncSession, guest: User, account_id: Optional[int] = None
+) -> Dict[str, Any]:
+    """The login response's ``guest_merge``: what a merge would move into
+    ``account_id`` (a 1:1 with the account itself moves nowhere)."""
+    one_to_one = [
+        c
+        for c in (await session.exec(_one_to_one_of(guest.id))).all()
+        if account_id is None
+        or account_id not in (c.participant_1_id, c.participant_2_id)
+    ]
     groups = [
         p for p in await _group_memberships(session, guest.id) if p.left_at is None
     ]
@@ -668,6 +752,32 @@ async def merge_summary(session: AsyncSession, guest: User) -> Dict[str, Any]:
         "conversations": len(one_to_one) + len(groups),
         "blocks": len(blocks),
     }
+
+
+async def verify_merge_proof(
+    session: AsyncSession,
+    guest: User,
+    challenge: str,
+    signature: str,
+    store: Optional[GuestChallengeStore] = None,
+) -> None:
+    """A merge needs the guest's device to sign a fresh challenge, as at
+    sign-in: a guest token alone, which may have leaked, isn't enough to make
+    the guest part of an account for good. A hub's guest has no device key, so
+    it can't be merged. Raises ``GuestLoginRefused``."""
+    refused = GuestError(ErrorCode.GuestLoginRefused, "Guest proof refused")
+    if not guest.guest_key or guest.guest_key.startswith(HUB_KEY_PREFIX):
+        raise refused
+    try:
+        sig_bytes = b64url_decode(signature)
+    except ValueError:
+        raise refused
+    store = store or get_challenge_store()
+    if not await store.consume(challenge):
+        raise refused
+    message = signed_message(await instance_base_url(session), challenge)
+    if not verify_signature(b64url_decode(guest.guest_key), sig_bytes, message):
+        raise refused
 
 
 async def _move_messages(
@@ -697,130 +807,185 @@ async def merge_guest(
     guest: User,
     account: User,
     request: Optional[Any] = None,
-) -> Dict[str, int]:
-    """Move a guest's conversations and blocks to ``account``, then remove it.
+) -> Dict[str, Any]:
+    """Move a guest's conversations and blocks to ``account``, then remove it,
+    all in one transaction: if any of it fails, nothing changes.
 
     - A 1:1 conversation with someone the account already has one with is
       folded into the account's; any other moves whole. One with the account
-      itself is deleted, as the guest is removed.
-    - Group conversations move, the account taking the guest's place (or
-      keeping its own, if it is already a member).
-    - The guest's blocks move, except one the account already has.
+      itself is deleted with the guest (the account's files stay its own).
+    - Group conversations move, the account taking the guest's place. An
+      account that is in the group keeps its own place; one that left (or was
+      removed) stays out.
+    - The guest's blocks move, except one the account already has; and a
+      block of the guest becomes a block of the account, so merging can't
+      shed one.
+
+    The caller has checked the guest's device proof (:func:`verify_merge_proof`).
     """
     from txwtf.core import log_system_change
+    from txwtf.core.events import emit_sessions_revoked
 
     if not guest.is_guest or account.is_guest or guest.id == account.id:
         raise GuestError(ErrorCode.InvalidInput, "Nothing to merge")
     moved = {"conversations": 0, "blocks": 0}
+    guest_name, guest_id_ = guest.username, guest.id
+    account_name, account_id = account.username, account.id
 
-    for conv in (await session.exec(_one_to_one_of(guest.id))).all():
-        other = (
-            conv.participant_2_id
-            if conv.participant_1_id == guest.id
-            else conv.participant_1_id
-        )
-        if other == account.id or other is None:
-            continue  # removed with the guest below
-        p1, p2 = sorted([account.id, other])
-        target = (
-            await session.exec(
-                select(Conversation).where(
-                    Conversation.is_group == False,  # noqa: E712
-                    Conversation.participant_1_id == p1,
-                    Conversation.participant_2_id == p2,
+    try:
+        for conv in (await session.exec(_one_to_one_of(guest_id_))).all():
+            other = (
+                conv.participant_2_id
+                if conv.participant_1_id == guest_id_
+                else conv.participant_1_id
+            )
+            if other == account_id or other is None:
+                continue  # removed with the guest below
+            p1, p2 = sorted([account_id, other])
+            target = (
+                await session.exec(
+                    select(Conversation).where(
+                        Conversation.is_group == False,  # noqa: E712
+                        Conversation.participant_1_id == p1,
+                        Conversation.participant_2_id == p2,
+                    )
                 )
-            )
-        ).first()
-        if target is not None:
-            await _move_messages(session, conv.id, target.id, guest.id, account.id)
-            if conv.last_message_at is not None and (
-                target.last_message_at is None
-                or _aware(conv.last_message_at) > _aware(target.last_message_at)
-            ):
-                target.last_message_at = conv.last_message_at
-                session.add(target)
-            await session.exec(
-                sa_delete(ConversationParticipant).where(
-                    ConversationParticipant.conversation_id == conv.id
+            ).first()
+            if target is not None:
+                await _move_messages(session, conv.id, target.id, guest_id_, account_id)
+                if conv.last_message_at is not None and (
+                    target.last_message_at is None
+                    or _aware(conv.last_message_at) > _aware(target.last_message_at)
+                ):
+                    target.last_message_at = conv.last_message_at
+                    session.add(target)
+                await session.exec(
+                    sa_delete(ConversationParticipant).where(
+                        ConversationParticipant.conversation_id == conv.id
+                    )
                 )
-            )
-            await session.delete(conv)
-        else:
-            conv.participant_1_id, conv.participant_2_id = p1, p2
-            if conv.creator_id == guest.id:
-                conv.creator_id = account.id
-            session.add(conv)
-            await session.exec(
-                sa_update(ConversationParticipant)
-                .where(ConversationParticipant.conversation_id == conv.id)
-                .where(ConversationParticipant.user_id == guest.id)
-                .values(user_id=account.id)
-            )
-            await _move_messages(session, conv.id, conv.id, guest.id, account.id)
-        moved["conversations"] += 1
-    await session.flush()
-
-    for part in await _group_memberships(session, guest.id):
-        mine = (
-            await session.exec(
-                select(ConversationParticipant).where(
-                    ConversationParticipant.conversation_id == part.conversation_id,
-                    ConversationParticipant.user_id == account.id,
+                await session.delete(conv)
+            else:
+                conv.participant_1_id, conv.participant_2_id = p1, p2
+                if conv.creator_id == guest_id_:
+                    conv.creator_id = account_id
+                session.add(conv)
+                await session.exec(
+                    sa_update(ConversationParticipant)
+                    .where(ConversationParticipant.conversation_id == conv.id)
+                    .where(ConversationParticipant.user_id == guest_id_)
+                    .values(user_id=account_id)
                 )
-            )
-        ).first()
-        if mine is None:
-            part.user_id = account.id
-            session.add(part)
-        else:
-            if part.left_at is None and mine.left_at is not None:
-                mine.left_at = None
-                session.add(mine)
-            await session.delete(part)
-        await _move_messages(
-            session, part.conversation_id, part.conversation_id, guest.id, account.id
-        )
-        if part.left_at is None:
+                await _move_messages(session, conv.id, conv.id, guest_id_, account_id)
             moved["conversations"] += 1
-    await session.flush()
+        await session.flush()
 
-    # The guest's reactions follow its messages; a duplicate of one the
-    # account already made is dropped by the removal below.
-    mine = {
-        (r.direct_message_id, r.emoji_id)
-        for r in (
-            await session.exec(
-                select(DMReaction).where(DMReaction.user_id == account.id)
+        for part in await _group_memberships(session, guest_id_):
+            mine = (
+                await session.exec(
+                    select(ConversationParticipant).where(
+                        ConversationParticipant.conversation_id == part.conversation_id,
+                        ConversationParticipant.user_id == account_id,
+                    )
+                )
+            ).first()
+            if mine is None:
+                part.user_id = account_id
+                session.add(part)
+                if part.left_at is None:
+                    moved["conversations"] += 1
+            else:
+                # In the group already, or left or removed from it: the
+                # account's own standing wins; the guest's place goes.
+                await session.delete(part)
+            await _move_messages(
+                session,
+                part.conversation_id,
+                part.conversation_id,
+                guest_id_,
+                account_id,
             )
-        ).all()
-    }
-    for reaction in (
-        await session.exec(select(DMReaction).where(DMReaction.user_id == guest.id))
-    ).all():
-        if (reaction.direct_message_id, reaction.emoji_id) not in mine:
-            reaction.user_id = account.id
-            session.add(reaction)
+        await session.flush()
 
-    already = set(
-        (
+        # The guest's reactions follow its messages; a duplicate of one the
+        # account already made goes with the guest below.
+        mine = {
+            (r.direct_message_id, r.emoji_id)
+            for r in (
+                await session.exec(
+                    select(DMReaction).where(DMReaction.user_id == account_id)
+                )
+            ).all()
+        }
+        for reaction in (
             await session.exec(
-                select(UserBlock.blocked_id).where(UserBlock.blocker_id == account.id)
+                select(DMReaction).where(DMReaction.user_id == guest_id_)
             )
-        ).all()
+        ).all():
+            if (reaction.direct_message_id, reaction.emoji_id) not in mine:
+                reaction.user_id = account_id
+                session.add(reaction)
+
+        blocking = set(
+            (
+                await session.exec(
+                    select(UserBlock.blocked_id).where(
+                        UserBlock.blocker_id == account_id
+                    )
+                )
+            ).all()
+        )
+        for block in (
+            await session.exec(
+                select(UserBlock).where(UserBlock.blocker_id == guest_id_)
+            )
+        ).all():
+            if block.blocked_id == account_id or block.blocked_id in blocking:
+                continue  # removed with the guest below
+            block.blocker_id = account_id
+            session.add(block)
+            blocking.add(block.blocked_id)
+            moved["blocks"] += 1
+        blocked_by = set(
+            (
+                await session.exec(
+                    select(UserBlock.blocker_id).where(
+                        UserBlock.blocked_id == account_id
+                    )
+                )
+            ).all()
+        )
+        for block in (
+            await session.exec(
+                select(UserBlock).where(UserBlock.blocked_id == guest_id_)
+            )
+        ).all():
+            if block.blocker_id == account_id or block.blocker_id in blocked_by:
+                continue  # removed with the guest below
+            block.blocked_id = account_id
+            session.add(block)
+            blocked_by.add(block.blocker_id)
+        await session.flush()
+
+        sessions = await _remove_guest_rows(session, guest)
+        if sessions is None:
+            raise GuestError(
+                ErrorCode.InvalidInput,
+                "This guest can't be merged; nothing was changed",
+            )
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
+    session.expunge(guest)
+
+    if sessions:
+        await emit_sessions_revoked(sessions)
+    await log_system_change(
+        session,
+        SystemLogEventCode.GuestRemoved,
+        "removed guest {} [{}] (merged)".format(guest_name, guest_id_),
     )
-    for block in (
-        await session.exec(select(UserBlock).where(UserBlock.blocker_id == guest.id))
-    ).all():
-        if block.blocked_id == account.id or block.blocked_id in already:
-            continue  # removed with the guest below
-        block.blocker_id = account.id
-        session.add(block)
-        already.add(block.blocked_id)
-        moved["blocks"] += 1
-    await session.commit()
-
-    guest_name, account_name, account_id = guest.username, account.username, account.id
-    await remove_guest(session, guest.id, reason="merged")
     await log_system_change(
         session,
         SystemLogEventCode.GuestMerged,
@@ -849,6 +1014,16 @@ def _aware(value: datetime) -> datetime:
 # Nullable references to a user that are removed with it rather than set to
 # NULL: a setting with no owner would read as a site-wide one.
 _DELETE_EVEN_IF_NULLABLE = {("globalsettings", "user_id")}
+# Nullable references that mean ownership: a guest holding one of these (it has
+# no way to make them, but a transfer could) is kept rather than leave the row
+# ownerless.
+_KEEP_IF_OWNS = {
+    ("bankaccount", "user_id"),
+    ("currency", "user_id"),
+    ("emailaddress", "owner_user_id"),
+    ("emoji", "owner_user_id"),
+    ("tag", "owner_user_id"),
+}
 # Tables other rows depend on that remove_guest clears itself (conversations
 # and their messages) before the general pass.
 _HANDLED_PARENTS = {"conversation", "directmessage", "encrypted_message"}
@@ -875,21 +1050,44 @@ def _referenced_tables() -> set:
     return names
 
 
-async def _hard_delete_conversation(session: AsyncSession, conv_id: int) -> None:
+async def _delete_messages(session: AsyncSession, dm_ids: List[int]) -> None:
+    """Delete messages and what hangs off them, but not their files: those
+    stay in their owners' storage."""
+    if not dm_ids:
+        return
+    for model in (DMReaction, DMAttachment, DMUnlock):
+        await session.exec(
+            sa_delete(model).where(col(model.direct_message_id).in_(dm_ids))
+        )
+    await session.exec(
+        sa_delete(DirectMessage).where(col(DirectMessage.id).in_(dm_ids))
+    )
+
+
+async def _delete_one_to_one(
+    session: AsyncSession, conv_id: int, guest_id_: int
+) -> None:
+    """Delete a guest's 1:1 conversation. The guest's messages go with their
+    files; the other side's messages go, but its files stay its own."""
     from txwtf.core.social import _hard_delete_dms
 
-    dm_ids = list(
-        (
-            await session.exec(
-                select(DirectMessage.id).where(DirectMessage.conversation_id == conv_id)
-            )
-        ).all()
-    )
-    if dm_ids:
+    rows = (
         await session.exec(
-            sa_delete(DMReaction).where(col(DMReaction.direct_message_id).in_(dm_ids))
+            select(DirectMessage.id, DirectMessage.sender_id).where(
+                DirectMessage.conversation_id == conv_id
+            )
         )
-        await _hard_delete_dms(session, dm_ids)
+    ).all()
+    guests_own = [i for i, sender in rows if sender == guest_id_]
+    others = [i for i, sender in rows if sender != guest_id_]
+    if guests_own:
+        await session.exec(
+            sa_delete(DMReaction).where(
+                col(DMReaction.direct_message_id).in_(guests_own)
+            )
+        )
+        await _hard_delete_dms(session, guests_own)
+    await _delete_messages(session, others)
     await _delete_encrypted(
         session, EncryptedMessage.conversation_id == conv_id  # type: ignore[arg-type]
     )
@@ -971,44 +1169,39 @@ async def _leave_groups(session: AsyncSession, guest: User) -> None:
     await session.flush()
 
 
-async def remove_guest(
-    session: AsyncSession, user_id: int, reason: str = "idle"
-) -> bool:
-    """Remove a guest row and everything that is only its. Commits.
+async def _remove_guest_rows(session: AsyncSession, guest: User) -> Optional[List[str]]:
+    """Delete a guest and everything only its, without committing.
 
-    1:1 conversations and their messages are deleted; the guest leaves its
-    groups and its messages there are deleted; its blocks, either way, go;
-    then every other row that names it is deleted, or has the reference set
-    to NULL where the column allows it (the system log keeps its entries,
-    unattributed). A guest is kept, and False returned, if it somehow owns a
-    row other rows depend on (a post, a file, a group it created): a guest
-    can't make those, and half-removing one would break them.
+    Returns the uuids of its live sessions (to close once committed), or None
+    when the guest must be kept: it owns a row other rows depend on (a post, a
+    file, a group it created) or something with an owner (a bank account).
+    A guest can't make those, and half-removing one would break them. On None
+    the caller rolls back whatever this did.
     """
-    from txwtf.core import log_system_change
-    from txwtf.core.events import emit_sessions_revoked
-
-    guest = await session.get(User, user_id)
-    if guest is None or not guest.is_guest:
-        return False
-
+    user_id = guest.id
     parents = _referenced_tables()
     refs = _references_to_user()
     for table, column in refs:
-        if table.name == "user" or column.nullable:
-            if (table.name, column.name) not in _DELETE_EVEN_IF_NULLABLE:
+        key = (table.name, column.name)
+        if key in _KEEP_IF_OWNS:
+            pass
+        elif table.name == "user" or column.nullable:
+            if key not in _DELETE_EVEN_IF_NULLABLE:
                 continue
-        if table.name not in parents or table.name in _HANDLED_PARENTS:
+            if table.name not in parents:
+                continue
+        elif table.name not in parents or table.name in _HANDLED_PARENTS:
             continue
         owned = (
             await session.exec(select(column).where(column == user_id).limit(1))
         ).first()
         if owned is not None:
             logger.warning(
-                "Keeping guest %s: it has %s rows other rows depend on",
+                "Keeping guest %s: it has %s rows it owns or others depend on",
                 user_id,
                 table.name,
             )
-            return False
+            return None
 
     sessions = list(
         (
@@ -1022,7 +1215,7 @@ async def remove_guest(
     )
 
     for conv in (await session.exec(_one_to_one_of(user_id))).all():
-        await _hard_delete_conversation(session, conv.id)
+        await _delete_one_to_one(session, conv.id, user_id)
     await _leave_groups(session, guest)
     for leftover in (
         select(Conversation.id).where(Conversation.creator_id == user_id),
@@ -1032,9 +1225,8 @@ async def remove_guest(
         if (await session.exec(leftover.limit(1))).first() is not None:
             # A group it created (guests can't), or a message somewhere it
             # isn't a participant any more.
-            await session.rollback()
             logger.warning("Keeping guest %s: it created a conversation", user_id)
-            return False
+            return None
     await session.exec(
         sa_delete(UserBlock).where(
             or_(UserBlock.blocker_id == user_id, UserBlock.blocked_id == user_id)
@@ -1052,9 +1244,40 @@ async def remove_guest(
             )
         elif table.name != "user":
             await session.exec(sa_delete(table).where(column == user_id))
-    username = guest.username
     await session.exec(sa_delete(User).where(User.id == user_id))
-    await session.commit()
+    await session.flush()
+    return sessions
+
+
+async def remove_guest(
+    session: AsyncSession, user_id: int, reason: str = "idle"
+) -> bool:
+    """Remove a guest row and everything that is only its, in one transaction.
+
+    1:1 conversations are deleted: the guest's messages with its files, the
+    other side's messages without theirs. The guest leaves its groups (handing
+    on ownership) and its messages there are deleted; its blocks, either way,
+    go; then every other row that names it is deleted, or has the reference
+    set to NULL where the column allows it (the system log keeps its entries,
+    unattributed). Its sessions are revoked. Returns False, changing nothing,
+    for an account, or for a guest that must be kept (:func:`_remove_guest_rows`).
+    """
+    from txwtf.core import log_system_change
+    from txwtf.core.events import emit_sessions_revoked
+
+    guest = await session.get(User, user_id)
+    if guest is None or not guest.is_guest:
+        return False
+    username = guest.username
+    try:
+        sessions = await _remove_guest_rows(session, guest)
+        if sessions is None:
+            await session.rollback()
+            return False
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
     session.expunge(guest)
 
     if sessions:
@@ -1070,7 +1293,8 @@ async def remove_guest(
 async def remove_idle_guests(
     session: AsyncSession, now: Optional[datetime] = None, limit: int = 500
 ) -> int:
-    """Remove guests unused for ``guests.idle_days``. Returns how many."""
+    """Remove guests unused for ``guests.idle_days``. Returns how many. One
+    guest that fails is logged and skipped; the rest still go."""
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=await idle_days(session))
     rows = (
@@ -1090,8 +1314,13 @@ async def remove_idle_guests(
     ).all()
     removed = 0
     for user_id in rows:
-        if await remove_guest(session, user_id, reason="idle"):
-            removed += 1
-            if removed >= limit:
-                break
+        try:
+            if await remove_guest(session, user_id, reason="idle"):
+                removed += 1
+        except Exception:
+            logger.exception("Could not remove idle guest %s", user_id)
+            try:
+                await session.rollback()
+            except Exception:
+                pass
     return removed

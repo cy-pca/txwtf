@@ -1432,11 +1432,40 @@ class GuestAPI:
             body["expire_delta"] = expire_delta
         return await self.client.request("POST", "/guest/login/hub", json=body)
 
-    async def merge(self, guest_token: str) -> Dict[str, Any]:
+    async def merge(
+        self, guest_token: str, challenge: str, signature: str
+    ) -> Dict[str, Any]:
         """Under an account's session: move the guest whose live session
-        ``guest_token`` is into the account. Returns what moved."""
+        ``guest_token`` is into the account. The guest's device signs a fresh
+        challenge (base64url), as for :meth:`login`. Returns what moved."""
         return await self.client.request(
-            "POST", "/guest/merge", json={"guest_token": guest_token}
+            "POST",
+            "/guest/merge",
+            json={
+                "guest_token": guest_token,
+                "challenge": challenge,
+                "signature": signature,
+            },
+        )
+
+    async def merge_signed(
+        self,
+        guest_token: str,
+        sign: Callable[[bytes], Any],
+        instance_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """:meth:`merge`, fetching and signing the challenge with ``sign`` (the
+        guest device's private key)."""
+        issued = await self.challenge()
+        signature = sign(
+            self.signed_message(
+                instance_url or self.client.base_url, issued["challenge"]
+            )
+        )
+        if asyncio.iscoroutine(signature) or isinstance(signature, asyncio.Future):
+            signature = await signature
+        return await self.merge(
+            guest_token, issued["challenge"], self.b64url(signature)
         )
 
 
