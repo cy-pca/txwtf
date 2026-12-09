@@ -1111,12 +1111,9 @@ async def _delete_messages(session: AsyncSession, dm_ids: List[int]) -> None:
 
 
 async def _delete_calls(session: AsyncSession, where) -> None:
-    """Delete the calls matching ``where``, with their members."""
-    ids = list((await session.exec(select(Call.id).where(where))).all())
-    if not ids:
-        return
-    await session.exec(sa_delete(CallMember).where(col(CallMember.call_id).in_(ids)))
-    await session.exec(sa_delete(Call).where(col(Call.id).in_(ids)))
+    from txwtf.core.calls import delete_calls
+
+    await delete_calls(session, where)
 
 
 async def _delete_one_to_one(

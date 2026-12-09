@@ -7632,6 +7632,11 @@ async def delete_group(
         )
         await _hard_delete_dms(session, msg_ids)
 
+    # Its calls go with it: call.conversation_id has no ON DELETE.
+    from txwtf.core.calls import delete_calls
+    from txwtf.core.model import Call
+
+    await delete_calls(session, Call.conversation_id == conversation_id)
     await session.exec(
         delete(ConversationParticipant).where(
             ConversationParticipant.conversation_id == conversation_id

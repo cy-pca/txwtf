@@ -1062,15 +1062,17 @@ async def emit_call_event(
     user_id: int,
     data: Dict[str, Any],
     metadata: Optional[Dict[str, Any]] = None,
+    category: EventCategory = EventCategory.CALL,
 ) -> None:
     """Send a call event to one user, on their own ``events.user.<id>``.
 
     Every device of the user subscribed to its user channel gets it; nobody
-    else does (``target_user_ids`` is the user alone).
+    else does (``target_user_ids`` is the user alone). ``user.in_call`` goes
+    the same way with ``category`` USER.
     """
     event = TxEvent(
         event_type=event_type,
-        category=EventCategory.CALL,
+        category=category,
         channel=f"events.user.{user_id}",
         user_id=user_id,
         target_user_ids=[user_id],

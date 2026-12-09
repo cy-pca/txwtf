@@ -18,7 +18,7 @@ from asgi_lifespan import LifespanManager
 
 from tests.test_call_tokens import VECTOR_DK
 from tests.test_guests import GuestAppCase, _bearer, get_client
-from txwtf.core import calls, set_setting
+from txwtf.core import call_presence, calls, set_setting
 from txwtf.core import events as events_mod
 from txwtf.core import federation as fed
 from txwtf.core.content_retention import _as_root
@@ -361,6 +361,7 @@ class TestInCall(CallCase):
                 conv = await self._dm(ac, a, d_id)
                 call = await self._start(ac, a, conv)
                 await self._accept(ac, d, call["id"])
+                await call_presence.drain()
 
                 seen = await ac.get(f"/user/{a_name}/status", headers=_bearer(b))
                 self.assertTrue(seen.json()["in_call"], seen.text)
@@ -372,6 +373,7 @@ class TestInCall(CallCase):
                 self.assertTrue(told and told[-1].data["in_call"])
                 self.assertEqual(self._sent("user.in_call", c_id), [])
                 await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(a))
+                await call_presence.drain()
                 self.assertFalse(self._sent("user.in_call", b_id)[-1].data["in_call"])
 
                 # With in_call "busy", nobody sees it and the status is busy.
@@ -379,16 +381,401 @@ class TestInCall(CallCase):
                     "/calls/policy", json={"in_call": "busy"}, headers=_bearer(a)
                 )
                 self.assertEqual(r.status_code, 200, r.text)
+                await call_presence.drain()
                 self.events.clear()
                 call = await self._start(ac, a, conv)
                 await self._accept(ac, d, call["id"])
+                await call_presence.drain()
                 seen = await ac.get(f"/user/{a_name}/status", headers=_bearer(b))
                 self.assertIsNone(seen.json()["in_call"], seen.text)
                 self.assertEqual(seen.json()["status"], "busy")
-                self.assertEqual(self._sent("user.in_call"), [])
+                self.assertFalse(
+                    any(e.data["in_call"] for e in self._sent("user.in_call"))
+                )
+                # Switching back to mutuals mid-call tells B at once.
+                r = await ac.put(
+                    "/calls/policy", json={"in_call": "mutuals"}, headers=_bearer(a)
+                )
+                await call_presence.drain()
+                self.assertTrue(self._sent("user.in_call", b_id)[-1].data["in_call"])
+                self.assertEqual(
+                    self._sent("user.in_call", b_id)[-1].category,
+                    events_mod.EventCategory.USER,
+                )
+                # And an invisible user is never shown in a call.
+                r = await ac.put(
+                    "/user/status", json={"status": "invisible"}, headers=_bearer(a)
+                )
+                self.assertEqual(r.status_code, 200, r.text)
                 await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(a))
+                await call_presence.drain()
+                self.events.clear()
+                call = await self._start(ac, a, conv)
+                await self._accept(ac, d, call["id"])
+                await call_presence.drain()
+                told = self._sent("user.in_call", b_id)
+                self.assertTrue(told and not any(e.data["in_call"] for e in told))
+                await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(a))
+                await call_presence.drain()
                 after = await ac.get(f"/user/{a_name}/status", headers=_bearer(b))
                 self.assertNotEqual(after.json()["status"], "busy")
+
+
+class TestReviewFixes(CallCase):
+    async def test_device_key_and_token_rules(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, b_name, b_pw, b), (c_id, _, _, c) = (
+                    await self._users(ac, 3)
+                )
+                conv = await self._dm(ac, a, b_id)
+                call = await self._start(ac, a, conv)
+                for bad in ("AAAA", VECTOR_DK + "=", VECTOR_DK[:-1] + "!", "x" * 44):
+                    r = await ac.post(
+                        f"/calls/{call['id']}/accept",
+                        json={"device_key": bad},
+                        headers=_bearer(b),
+                    )
+                    self.assertEqual(r.status_code, 422, (bad, r.text))
+                async with get_session(self._app._engine) as s:
+                    self.assertEqual(
+                        (await calls.member(s, call["id"], b_id)).state, "ringing"
+                    )
+                # Not a member: no token.
+                r = await ac.post(
+                    f"/calls/{call['id']}/token",
+                    json={"device_key": VECTOR_DK},
+                    headers=_bearer(c),
+                )
+                self.assertEqual(r.status_code, 404, r.text)
+                # Accepted on one device: another device gets neither an
+                # accept nor a token.
+                await self._accept(ac, b, call["id"])
+                other = (await self._login_again(ac, b_name, b_pw))["token"]
+                again = await self._accept(ac, other, call["id"], expect=409)
+                self.assertIn("another device", json.dumps(again))
+                r = await ac.post(
+                    f"/calls/{call['id']}/token",
+                    json={"device_key": VECTOR_DK},
+                    headers=_bearer(other),
+                )
+                self.assertEqual(r.status_code, 409, r.text)
+                # The accepting device may accept again or ask for a token.
+                await self._accept(ac, b, call["id"])
+
+    async def test_a_refused_member_is_refused_the_live_call_too(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c) = await self._users(
+                    ac, 3
+                )
+                grp = await self._group(ac, a, [b_id, c_id])
+                r = await ac.post(f"/social/block/{a_id}", headers=_bearer(c))
+                self.assertEqual(r.status_code, 200, r.text)
+                call = await self._start(ac, a, grp)
+                refused = await self._start(ac, c, grp, expect=403)
+                unknown = await self._start(ac, c, 999999, expect=403)
+                self.assertEqual(refused, unknown)
+                r = await self._accept(ac, c, call["id"], expect=404)
+
+    async def test_late_join(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on(max_members=3)
+            async with get_client(manager.app) as ac:
+                users = await self._users(ac, 5)
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c) = users[:3]
+                (d_id, _, _, d), (e_id, _, _, e) = users[3:]
+                grp = await self._group(ac, a, [b_id, c_id, d_id])
+                call = await self._start(ac, a, grp)
+                await self._accept(ac, b, call["id"])
+                r = await ac.post(f"/calls/{call['id']}/decline", headers=_bearer(c))
+                self.assertEqual(r.json()["state"], "active", r.text)
+                # C declined, then asks to join: rung again, and accepts.
+                self.events.clear()
+                again = await self._start(ac, c, grp)
+                self.assertEqual(again["id"], call["id"])
+                self.assertFalse(again["created"])
+                self.assertTrue(self._sent("call.updated", a_id))
+                joined = await self._accept(ac, c, call["id"])
+                self.assertEqual(joined["call"], call["id"])
+                states = {
+                    m["id"]: m["state"]
+                    for m in self._sent("call.updated", b_id)[-1].data["members"]
+                }
+                self.assertEqual(states[c_id], "accepted")
+                # D, missed by the sweep, can't join a full call (max 3)...
+                async with get_session(self._app._engine) as s:
+                    later = datetime.now(timezone.utc) + timedelta(seconds=60)
+                    await calls.sweep(s, later)
+                full = await self._accept(ac, d, call["id"], expect=409)
+                self.assertIn("CallFull", json.dumps(full))
+                # ...until someone leaves; then accepting directly works.
+                await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(b))
+                await self._accept(ac, d, call["id"])
+                # E joined the group after the call began: it may join too.
+                r = await ac.post(
+                    f"/social/dm/conversations/{grp}/participants",
+                    json={"user_ids": [e_id]},
+                    headers=_bearer(a),
+                )
+                self.assertIn(r.status_code, (200, 201), r.text)
+                await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(c))
+                await self._start(ac, e, grp)
+                await self._accept(ac, e, call["id"])
+
+    async def test_an_accept_after_the_sweep_ended_the_call(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b) = await self._users(ac, 2)
+                conv = await self._dm(ac, a, b_id)
+                call = await self._start(ac, a, conv)
+                async with get_session(self._app._engine) as s:
+                    later = datetime.now(timezone.utc) + timedelta(seconds=60)
+                    self.assertEqual((await calls.sweep(s, later))["ended"], 1)
+                late = await self._accept(ac, b, call["id"], expect=409)
+                self.assertIn("CallEnded", json.dumps(late))
+                view = (await ac.get(f"/calls/{call['id']}", headers=_bearer(a))).json()
+                self.assertEqual(view["state"], "ended")
+                # B isn't left busy: A can ring B again.
+                again = await self._start(ac, a, conv)
+                self.assertTrue(again["created"])
+
+    async def test_two_starts_at_once_share_one_call(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b) = await self._users(ac, 2)
+                conv = await self._dm(ac, a, b_id)
+                first = await self._start(ac, a, conv)
+                real = calls.live_call_for_conversation
+                seen = {"n": 0}
+
+                async def blind_once(session, conversation_id):
+                    # B's request looked before A's call was committed.
+                    seen["n"] += 1
+                    if seen["n"] == 1:
+                        return None
+                    return await real(session, conversation_id)
+
+                async def not_yet(session, user_id):
+                    return None  # A's call wasn't committed when B looked
+
+                with (
+                    patch.object(calls, "live_call_for_conversation", blind_once),
+                    patch.object(calls, "in_live_call", not_yet),
+                ):
+                    second = await self._start(ac, b, conv)
+                self.assertEqual(second["id"], first["id"])
+                self.assertFalse(second["created"])
+
+    async def test_deleting_a_group_that_had_calls(self):
+        """With foreign keys enforced, as PostgreSQL does."""
+        import tempfile
+
+        from sqlalchemy import event
+
+        from txwtf.core import social
+        from txwtf.core.db import get_engine, init_db
+        from txwtf.core.model import Conversation, ConversationParticipant, User
+
+        with tempfile.TemporaryDirectory() as d:
+            engine = get_engine(f"sqlite+aiosqlite:///{d}/fk.db")
+
+            @event.listens_for(engine.sync_engine, "connect")
+            def _fk_on(dbapi_conn, _record):
+                cursor = dbapi_conn.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+
+            try:
+                await init_db(engine)
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+                    users = [
+                        User(
+                            username=f"u{i}",
+                            email=f"u{i}@example.invalid",
+                            password="!",
+                            name=f"u{i}",
+                        )
+                        for i in range(2)
+                    ]
+                    s.add_all(users)
+                    await s.flush()
+                    conv = Conversation(is_group=True, creator_id=users[0].id)
+                    s.add(conv)
+                    await s.flush()
+                    for u in users:
+                        s.add(
+                            ConversationParticipant(
+                                conversation_id=conv.id,
+                                user_id=u.id,
+                                role="owner" if u is users[0] else "member",
+                            )
+                        )
+                    call = Call(
+                        id=calls.new_call_id(),
+                        conversation_id=conv.id,
+                        creator_id=users[0].id,
+                        state="ended",
+                    )
+                    s.add(call)
+                    await s.flush()
+                    s.add(
+                        CallMember(call_id=call.id, user_id=users[1].id, state="missed")
+                    )
+                    await s.commit()
+                    conv_id, owner = conv.id, users[0].id
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+                    self.assertTrue(
+                        await social.delete_group(
+                            s, conv_id, owner, emit_event=False, _force=True
+                        )
+                    )
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+                    self.assertIsNone(await s.get(Conversation, conv_id))
+                    self.assertIsNone(await s.get(Call, call.id))
+            finally:
+                await engine.dispose()
+
+
+class TestConcurrencyOnPostgres(unittest.IsolatedAsyncioTestCase):
+    """Row locks only exist on a real server: set TXWTF_TEST_POSTGRES_URL
+    (postgresql+asyncpg://...) to a scratch database to run these."""
+
+    async def asyncSetUp(self):
+        import os
+
+        url = os.environ.get("TXWTF_TEST_POSTGRES_URL")
+        if not url:
+            self.skipTest("TXWTF_TEST_POSTGRES_URL not set")
+        from txwtf.core.db import get_engine
+
+        self.engine = get_engine(url)
+        await self._reset()
+
+    async def _reset(self):
+        from sqlalchemy import text
+
+        from txwtf.core.db import ensure_system_user, init_db
+
+        await call_presence.drain()  # fan-outs still reading would deadlock
+        async with self.engine.begin() as conn:
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+        await init_db(self.engine)
+        await ensure_system_user(self.engine)
+
+    async def asyncTearDown(self):
+        await call_presence.drain()
+        await self.engine.dispose()
+
+    async def _setup(self, members, max_members):
+        from txwtf.core.model import Conversation, ConversationParticipant, User
+
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            with _as_root(s):
+                await set_setting(s, "calls", "relay_url", RELAY)
+                await set_setting(s, "calls", "max_members", str(max_members))
+            users = [
+                User(
+                    username=f"p{i}",
+                    email=f"p{i}@example.invalid",
+                    password="!",
+                    name=f"p{i}",
+                )
+                for i in range(members)
+            ]
+            s.add_all(users)
+            await s.flush()
+            conv = Conversation(is_group=True, creator_id=users[0].id)
+            s.add(conv)
+            await s.flush()
+            for u in users:
+                s.add(ConversationParticipant(conversation_id=conv.id, user_id=u.id))
+            call = Call(
+                id=calls.new_call_id(),
+                conversation_id=conv.id,
+                creator_id=users[0].id,
+                state="ringing",
+                created_at=datetime.now(timezone.utc),
+            )
+            s.add(call)
+            await s.flush()
+            s.add(CallMember(call_id=call.id, user_id=users[0].id, state="accepted"))
+            for u in users[1:]:
+                s.add(
+                    CallMember(
+                        call_id=call.id,
+                        user_id=u.id,
+                        state="ringing",
+                        rung_at=datetime.now(timezone.utc),
+                    )
+                )
+            await s.commit()
+            return call.id, [u.id for u in users]
+
+    async def _accept(self, call_id, user_id):
+        import asyncio
+
+        from txwtf.core.model import User
+
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            user = await s.get(User, user_id)
+            try:
+                await calls.accept(s, call_id, user, f"session-{user_id}")
+                return "accepted"
+            except calls.CallError as exc:
+                return exc.args[0].name
+
+    async def test_concurrent_accepts_respect_the_cap(self):
+        import asyncio
+
+        call_id, ids = await self._setup(4, 2)
+        real = calls.members_of
+
+        async def slow_members_of(session, call_id_):
+            # Widen the window between counting the members and writing, so
+            # without the lock all three would count one and accept.
+            rows = await real(session, call_id_)
+            await asyncio.sleep(0.3)
+            return rows
+
+        with patch.object(calls, "members_of", slow_members_of):
+            results = await asyncio.gather(*(self._accept(call_id, u) for u in ids[1:]))
+        self.assertEqual(sorted(results), ["CallFull", "CallFull", "accepted"])
+
+    async def test_an_accept_racing_the_sweep_never_revives_the_call(self):
+        import asyncio
+
+        real = calls.members_of
+
+        async def slow_members_of(session, call_id_):
+            rows = await real(session, call_id_)
+            await asyncio.sleep(0.2)
+            return rows
+
+        for _ in range(3):
+            call_id, ids = await self._setup(2, 8)
+            later = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+            async def sweep():
+                async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                    return await calls.sweep(s, later)
+
+            with patch.object(calls, "members_of", slow_members_of):
+                result, _ = await asyncio.gather(self._accept(call_id, ids[1]), sweep())
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                row = await s.get(Call, call_id)
+                member = await calls.member(s, call_id, ids[1])
+            if result == "accepted":
+                self.assertEqual((row.state, member.state), ("active", "accepted"))
+            else:
+                self.assertEqual(result, "CallEnded")
+                self.assertEqual((row.state, member.state), ("ended", "missed"))
+            await self._reset()
 
 
 class TestGuestCalls(CallCase):

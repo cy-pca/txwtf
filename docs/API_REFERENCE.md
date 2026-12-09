@@ -1274,7 +1274,14 @@ signs a short-lived token for each member who accepts.
 
 A call is `ringing` until someone other than the caller accepts, then
 `active`, then `ended` with a reason: `hangup`, `no_answer`, `declined` or
-`failed`. A member is `ringing`, `accepted`, `declined`, `missed` (no answer
+`failed`. A conversation has at most one live call: `POST /calls` returns it
+to its creator and to members it rings or holds. A member who missed, declined
+or left a live group call (or was busy, or joined the group since) may join it
+later, if the check passes as if the call's creator rang them and the call
+isn't full: `POST /calls` rings them again, or they accept directly, and the
+others get `call.updated`. Anyone else gets `403 CallUnavailable`. A member is
+in a call on the device (session) that accepted: `/token` works only there,
+and an accept from another device is `409 CallBusy`. A member is `ringing`, `accepted`, `declined`, `missed` (no answer
 within `calls.ring_seconds`, 45), `left`, `busy` (already in another live call;
 not rung) or `refused` (not rung). Blocks either way between caller and member
 refuse the member; a 1:1 call with a refused member is `403 CallUnavailable`.

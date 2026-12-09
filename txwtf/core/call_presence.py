@@ -14,6 +14,7 @@ Either way, a caller who rings them during a call finds them busy
 (:func:`txwtf.core.calls.start_call`).
 """
 
+import asyncio
 import logging
 from typing import List, Optional
 
@@ -87,26 +88,63 @@ async def in_call_for_viewer(
 
 
 async def in_call_changed(session: AsyncSession, user_id: int) -> None:
-    """``user_id`` joined or left a call: tell its mutuals, or recompute its
-    status, as its ``in_call`` setting says."""
+    """``user_id`` joined or left a call, or changed its ``in_call`` rule: tell
+    its mutuals, or recompute its status, as the rule says. While the user is
+    invisible, mutuals are only ever told it isn't in a call."""
     from txwtf.core import update_user_status
     from txwtf.core.calls import in_live_call
-    from txwtf.core.events import EventType, emit_call_event
+    from txwtf.core.events import EventCategory, EventType, emit_call_event
 
     user = await session.get(User, user_id)
     if user is None:
         return
     mode = await in_call_mode(session, user_id)
+    # Busy, or back from it: the status (shown wherever it is now) follows.
+    await update_user_status(session, user)
     if mode == IN_CALL_BUSY:
-        await update_user_status(session, user)
-        return
-    in_call = await in_live_call(session, user_id) is not None
+        in_call = False
+    else:
+        in_call = await in_live_call(session, user_id) is not None
+    if user.manual_status == UserStatus.INVISIBLE.value:
+        in_call = False
     for mutual in await mutual_follows(session, user_id):
         try:
             await emit_call_event(
                 EventType.USER_IN_CALL,
                 mutual,
                 {"user_id": user.id, "username": user.username, "in_call": in_call},
+                category=EventCategory.USER,
             )
         except Exception:
             logger.exception("Could not send user.in_call to %s", mutual)
+
+
+# Fan-outs in flight, so they aren't collected mid-run and tests can wait.
+_pending: "set[asyncio.Task]" = set()
+
+
+def schedule_in_call_changed(session: AsyncSession, user_id: int) -> None:
+    """Run :func:`in_call_changed` off the request path, in its own session."""
+    engine = session.bind
+
+    async def run():
+        from txwtf.core.db import SYSTEM_USER_ID, get_session
+
+        try:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as own:
+                await in_call_changed(own, user_id)
+        except Exception:
+            logger.exception("Call presence fan-out failed for user %s", user_id)
+
+    try:
+        task = asyncio.get_running_loop().create_task(run())
+    except RuntimeError:
+        return
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
+
+
+async def drain() -> None:
+    """Wait for the fan-outs in flight (tests)."""
+    while _pending:
+        await asyncio.gather(*list(_pending), return_exceptions=True)

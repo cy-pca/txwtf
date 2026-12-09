@@ -68,12 +68,21 @@ def get_call_policy_router(
         if body.dms is not None:
             changes["dms"] = body.dms.model_dump(exclude_unset=True)
         async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+            before = call_policy.policy_view(
+                await call_policy.get_call_policy(session, token_payload["user_id"])
+            )
             try:
                 policy = await call_policy.set_call_policy(
                     session, token_payload["user_id"], changes
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
-            return call_policy.policy_view(policy)
+            view = call_policy.policy_view(policy)
+            if view["in_call"] != before["in_call"]:
+                # Mid-call, who sees "in a call" (or busy) changes now.
+                from txwtf.core.call_presence import schedule_in_call_changed
+
+                schedule_in_call_changed(session, token_payload["user_id"])
+            return view
 
     return router

@@ -29,7 +29,7 @@ from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typing_extensions import Annotated
 
@@ -53,17 +53,39 @@ class StartCallReq(BaseModel):
     video: bool = False
 
 
+def _device_key(value: str) -> str:
+    """43 base64url characters, unpadded, decoding to 32 bytes (the ``dk`` a
+    call token carries)."""
+    import base64
+    import re
+
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        raise ValueError("device_key must be 43 base64url characters")
+    if len(base64.urlsafe_b64decode(value + "=")) != 32:
+        raise ValueError("device_key must be 32 bytes")
+    return value
+
+
 class AcceptReq(BaseModel):
     device_key: str = Field(
-        max_length=64,
         description="This device's key for the relay (libcvc relay-device-key)",
     )
     media: Literal["audio", "video"] = "audio"
 
+    @field_validator("device_key")
+    @classmethod
+    def _check_device_key(cls, value):
+        return _device_key(value)
+
 
 class TokenReq(BaseModel):
-    device_key: str = Field(max_length=64)
+    device_key: str
     media: Optional[Literal["audio", "video"]] = None
+
+    @field_validator("device_key")
+    @classmethod
+    def _check_device_key(cls, value):
+        return _device_key(value)
 
 
 # A relay refreshes its key file every 10 minutes and a rotated key is
@@ -79,34 +101,40 @@ def get_calls_router(
     router = APIRouter(tags=["calls"])
     auth = JWTBearer(engine, jwt_secret, jwt_algorithm)
 
-    async def _token_for(
-        session, call, user: User, device_key: str, media: str
-    ) -> Dict[str, Any]:
+    async def _minter(session, user: User, device_key: str, media: str):
+        """Everything a token needs, read before any call lock is taken
+        (reading a setting commits): returns ``mint(call)``, which signs in
+        memory. Refuses at once when calls are off or no key may sign, so an
+        accept never commits without a token to show for it."""
         settings = await calls.call_settings(session)
         if not settings["enabled"]:
             raise calls.CallError(ErrorCode.CallUnavailable, "Calls are off")
+        mint = await call_tokens.prepare_minter(
+            session, audience=settings["relay_url"], max_members=settings["max_members"]
+        )
         subject = str(user.id)
         if user.is_guest:
             from txwtf.core.guests import guest_id_for
 
             subject = "guest:" + (await guest_id_for(session, user) or "")
-        minted = await call_tokens.mint_call_token(
-            session,
-            call_id=call.id,
-            subject=subject,
-            name=user.name or user.username,
-            guest=bool(user.is_guest),
-            device_key=device_key,
-            media=media if call.video else "audio",
-            audience=settings["relay_url"],
-            max_members=settings["max_members"],
-        )
-        return {
-            "call": call.id,
-            "token": minted["token"],
-            "relay_url": settings["relay_url"],
-            "expires": minted["expires"],
-        }
+
+        def for_call(call) -> Dict[str, Any]:
+            minted = mint(
+                call_id=call.id,
+                subject=subject,
+                name=user.name or user.username,
+                guest=bool(user.is_guest),
+                device_key=device_key,
+                media=media if call.video else "audio",
+            )
+            return {
+                "call": call.id,
+                "token": minted["token"],
+                "relay_url": settings["relay_url"],
+                "expires": minted["expires"],
+            }
+
+        return for_call
 
     async def _me(session, payload) -> User:
         user = await session.get(User, payload["user_id"])
@@ -150,7 +178,12 @@ def get_calls_router(
             async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 me = await _me(session, token_payload)
                 call, created = await calls.start_call(
-                    session, me, body.conversation_id, body.video, request
+                    session,
+                    me,
+                    body.conversation_id,
+                    body.video,
+                    request,
+                    token_payload.get("uuid"),
                 )
                 return {**await calls.call_view(session, call), "created": created}
 
@@ -169,7 +202,7 @@ def get_calls_router(
                 rows = await calls.recent_calls_for(
                     session, token_payload["user_id"], max(1, min(limit, 200))
                 )
-            return {"calls": [await calls.call_view(session, c) for c in rows]}
+            return {"calls": await calls.call_views(session, rows)}
 
     @router.get("/{call_id}", summary="A call I'm a member of")
     async def get_call(
@@ -194,10 +227,11 @@ def get_calls_router(
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 me = await _me(session, token_payload)
-                call = await calls.accept(
-                    session, call_id, me, token_payload.get("uuid")
+                mint = await _minter(session, me, body.device_key, body.media)
+                _, token = await calls.accept(
+                    session, call_id, me, token_payload.get("uuid"), mint
                 )
-                return await _token_for(session, call, me, body.device_key, body.media)
+                return token
 
     @router.post("/{call_id}/decline", summary="Decline a call on every device")
     async def decline_call(
@@ -227,11 +261,22 @@ def get_calls_router(
         body: TokenReq,
         token_payload: Annotated[dict, Depends(auth)],
     ) -> Dict[str, Any]:
-        """For a member still in the call who lost its link."""
+        """For a member still in the call, on the device (session) that
+        accepted, which lost its link; it must still be in the conversation."""
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 me = await _me(session, token_payload)
                 call, mine = await calls._require_member(session, call_id, me.id)
+                media = body.media or ("video" if call.video else "audio")
+                mint = await _minter(session, me, body.device_key, media)
+                _, member_ids = await calls.conversation_members(
+                    session, call.conversation_id
+                )
+                if me.id not in member_ids:
+                    raise calls.CallError(ErrorCode.CallNotFound, "No such call")
+                call = await calls.get_call(session, call_id)
+                await session.refresh(call)
+                mine = await calls.member(session, call_id, me.id)
                 if (
                     call.state == calls.CallState.ENDED.value
                     or mine.state != calls.CallMemberState.ACCEPTED.value
@@ -239,7 +284,10 @@ def get_calls_router(
                     raise calls.CallError(
                         ErrorCode.CallEnded, "You aren't in this call"
                     )
-                media = body.media or ("video" if call.video else "audio")
-                return await _token_for(session, call, me, body.device_key, media)
+                if mine.session_uuid != token_payload.get("uuid"):
+                    raise calls.CallError(
+                        ErrorCode.CallBusy, "You're in this call on another device"
+                    )
+                return mint(call)
 
     return router

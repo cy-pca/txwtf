@@ -8,6 +8,7 @@ import uuid
 from pydantic import EmailStr
 
 from sqlmodel import SQLModel, Column, Field
+from sqlalchemy import text as sa_text
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -2459,6 +2460,18 @@ class Call(SQLModel, table=True):
     is end-to-end encrypted; this row is only who rang whom, and when."""
 
     __tablename__ = "call"
+    # One live call per conversation: two members starting one at the same
+    # moment get the same call. A partial index, so PostgreSQL and SQLite
+    # only; MySQL has none (start_call's look-up still covers it there).
+    __table_args__ = (
+        Index(
+            "uix_call_live_conversation",
+            "conversation_id",
+            unique=True,
+            postgresql_where=sa_text("state <> 'ended'"),
+            sqlite_where=sa_text("state <> 'ended'"),
+        ).ddl_if(dialect=("postgresql", "sqlite")),
+    )
 
     # 22 URL-safe random characters: the token's ``call`` claim.
     id: str = Field(primary_key=True, sa_type=String(22), max_length=22)

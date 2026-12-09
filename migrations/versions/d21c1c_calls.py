@@ -60,6 +60,19 @@ def upgrade() -> None:
         op.create_index("ix_call_creator_id", "call", ["creator_id"])
         op.create_index("ix_call_state", "call", ["state"])
         op.create_index("ix_call_created_at", "call", ["created_at"])
+    bind = op.get_bind()
+    if bind.dialect.name in ("postgresql", "sqlite") and "uix_call_live_conversation" not in {
+        i["name"] for i in sa.inspect(bind).get_indexes("call")
+    }:
+        # One live call per conversation. Partial, so not on MySQL.
+        op.create_index(
+            "uix_call_live_conversation",
+            "call",
+            ["conversation_id"],
+            unique=True,
+            postgresql_where=sa.text("state <> 'ended'"),
+            sqlite_where=sa.text("state <> 'ended'"),
+        )
     if "call_member" not in tables:
         op.create_table(
             "call_member",

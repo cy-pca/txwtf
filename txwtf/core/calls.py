@@ -158,12 +158,15 @@ async def get_call(session: AsyncSession, call_id: str) -> Optional[Call]:
 
 
 async def members_of(session: AsyncSession, call_id: str) -> List[CallMember]:
+    # populate_existing: under a call's lock, rows another transaction just
+    # changed must be read fresh, not from this session's identity map.
     return list(
         (
             await session.exec(
                 select(CallMember)
                 .where(CallMember.call_id == call_id)
                 .order_by(CallMember.id)
+                .execution_options(populate_existing=True)
             )
         ).all()
     )
@@ -174,11 +177,44 @@ async def member(
 ) -> Optional[CallMember]:
     return (
         await session.exec(
-            select(CallMember).where(
-                CallMember.call_id == call_id, CallMember.user_id == user_id
-            )
+            select(CallMember)
+            .where(CallMember.call_id == call_id, CallMember.user_id == user_id)
+            .execution_options(populate_existing=True)
         )
     ).first()
+
+
+async def lock_call(session: AsyncSession, call_id: str) -> Optional[Call]:
+    """Read a call fresh and hold its row lock (``SELECT ... FOR UPDATE``)
+    until this transaction ends. Every change to a call and its members
+    happens under it, so concurrent accepts can't overfill a call and an
+    accept can't revive a call the sweep just ended. (SQLite, which has no row
+    locks, serializes writers instead.)
+
+    Read every setting before taking it: reading a setting commits, which
+    would release the lock.
+    """
+    return (
+        await session.exec(
+            select(Call)
+            .where(Call.id == call_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).first()
+
+
+async def delete_calls(session: AsyncSession, where) -> None:
+    """Delete the calls matching ``where``, with their members. Anything that
+    deletes a conversation calls this first: ``call.conversation_id`` has no
+    ON DELETE."""
+    from sqlalchemy import delete as sa_delete
+
+    ids = list((await session.exec(select(Call.id).where(where))).all())
+    if not ids:
+        return
+    await session.exec(sa_delete(CallMember).where(col(CallMember.call_id).in_(ids)))
+    await session.exec(sa_delete(Call).where(col(Call.id).in_(ids)))
 
 
 async def live_call_for_conversation(
@@ -275,10 +311,48 @@ async def call_view(
     members = members if members is not None else await members_of(session, call.id)
     users = await _users(session, [m.user_id for m in members])
     conv = await session.get(Conversation, call.conversation_id)
+    return _view(call, members, users, bool(conv.is_group) if conv else False)
+
+
+async def call_views(session: AsyncSession, calls: List[Call]) -> List[Dict[str, Any]]:
+    """Several calls, as :func:`call_view`, in three queries in all."""
+    if not calls:
+        return []
+    ids = [c.id for c in calls]
+    members = (
+        await session.exec(
+            select(CallMember)
+            .where(col(CallMember.call_id).in_(ids))
+            .order_by(CallMember.id)
+        )
+    ).all()
+    by_call: Dict[str, List[CallMember]] = {i: [] for i in ids}
+    for m in members:
+        by_call[m.call_id].append(m)
+    users = await _users(session, [m.user_id for m in members])
+    groups = {
+        conv_id: is_group
+        for conv_id, is_group in (
+            await session.exec(
+                select(Conversation.id, Conversation.is_group).where(
+                    col(Conversation.id).in_({c.conversation_id for c in calls})
+                )
+            )
+        ).all()
+    }
+    return [
+        _view(c, by_call[c.id], users, bool(groups.get(c.conversation_id)))
+        for c in calls
+    ]
+
+
+def _view(
+    call: Call, members: List[CallMember], users: Dict[int, User], group: bool
+) -> Dict[str, Any]:
     return {
         "id": call.id,
         "conversation_id": call.conversation_id,
-        "group": bool(conv.is_group) if conv is not None else False,
+        "group": group,
         "creator_id": call.creator_id,
         "video": bool(call.video),
         "state": call.state,
@@ -381,6 +455,9 @@ async def refused_by_check(
     member_id: int,
     blocks: Set[Tuple[int, int]],
     request: Optional[Any] = None,
+    settings: Optional[Dict[str, Any]] = None,
+    country: Optional[str] = None,
+    check_country: bool = True,
 ) -> bool:
     """Whether the check refuses ringing ``member_id`` for ``caller``.
 
@@ -394,11 +471,50 @@ async def refused_by_check(
 # Starting, answering and ending
 # ---------------------------------------------------------------------------
 
+#: A member in one of these states may join a live group call later (Joe,
+#: 2026-12-09), if the check passes as if the call's creator rang them and the
+#: call isn't full. Busy: they were in another call then, and may not be now.
+LATE_JOIN_STATES = (
+    CallMemberState.MISSED.value,
+    CallMemberState.DECLINED.value,
+    CallMemberState.LEFT.value,
+    CallMemberState.BUSY.value,
+)
+
 
 def _unavailable() -> CallError:
     # The same refusal whatever the reason: the caller isn't told why, or
     # whether the other side exists.
     return CallError(ErrorCode.CallUnavailable, "This call can't be made")
+
+
+def _accepted(members: List[CallMember]) -> List[CallMember]:
+    return [m for m in members if m.state == CallMemberState.ACCEPTED.value]
+
+
+async def _may_join_late(
+    session: AsyncSession,
+    call: Call,
+    conv: Conversation,
+    user: User,
+    mine: Optional[CallMember],
+    settings: Dict[str, Any],
+) -> bool:
+    """Whether ``user`` may join a live group call it isn't in: it was rung
+    and missed, declined or left it (or was busy, or joined the group since),
+    and the check passes as if the call's creator rang it now. The countries
+    rule was met when it was rung, so it isn't checked again."""
+    if not conv.is_group or call.state == CallState.ENDED.value:
+        return False
+    if mine is not None and mine.state not in LATE_JOIN_STATES:
+        return False
+    creator = await session.get(User, call.creator_id)
+    if creator is None:
+        return False
+    blocks = await _blocks_among(session, [creator.id, user.id])
+    return not await refused_by_check(
+        session, creator, user.id, blocks, None, settings, check_country=False
+    )
 
 
 async def start_call(
@@ -407,16 +523,21 @@ async def start_call(
     conversation_id: int,
     video: bool,
     request: Optional[Any] = None,
+    session_uuid: Optional[str] = None,
 ) -> Tuple[Call, bool]:
     """Start a call in a conversation and ring its other members.
 
-    Returns ``(call, created)``: a conversation's live call is returned as it
-    is. Raises ``CallUnavailable`` when calls are off, the caller isn't in the
-    conversation, a 1:1 call is refused, or a group call has nobody to ring,
-    and ``CallBusy`` when the caller is in another live call.
+    Returns ``(call, created)``. A conversation's live call is returned to its
+    creator and to members it rings or holds. Another member of a live group
+    call may join it late (:func:`_may_join_late`): it is rung again, and
+    accepts as usual. Raises ``CallUnavailable`` when calls are off, the caller
+    isn't in the conversation, the check refuses a 1:1 call, a group call has
+    nobody to ring, or a live call isn't the caller's to join; and
+    ``CallBusy`` when the caller is in another live call.
     """
-    from txwtf.core.events import EventType
+    from sqlalchemy.exc import IntegrityError
 
+    caller_id = caller.id
     settings = await call_settings(session)
     if not settings["enabled"]:
         raise _unavailable()
@@ -426,7 +547,7 @@ async def start_call(
 
     existing = await live_call_for_conversation(session, conversation_id)
     if existing is not None:
-        return existing, False
+        return await _existing_call(session, existing, conv, caller, settings), False
     if await in_live_call(session, caller.id):
         raise CallError(ErrorCode.CallBusy, "Leave your other call first")
 
@@ -434,9 +555,12 @@ async def start_call(
     if not others:
         raise _unavailable()
     blocks = await _blocks_among(session, member_ids)
+    country = _caller_country_for(request)
     states: Dict[int, str] = {}
     for other in others:
-        if await refused_by_check(session, caller, other, blocks, request):
+        if await refused_by_check(
+            session, caller, other, blocks, request, settings, country
+        ):
             states[other] = CallMemberState.REFUSED.value
         elif await in_live_call(session, other):
             states[other] = CallMemberState.BUSY.value
@@ -457,68 +581,133 @@ async def start_call(
         conversation_id=conversation_id,
         creator_id=caller.id,
         video=bool(video),
-        state=CallState.RINGING.value,
+        state=CallState.RINGING.value if rung else CallState.ENDED.value,
+        end_reason=None if rung else END_NO_ANSWER,
+        ended_at=None if rung else now,
         created_at=now,
     )
     session.add(call)
-    await session.flush()
-    session.add(
-        CallMember(
-            call_id=call.id,
-            user_id=caller.id,
-            state=CallMemberState.ACCEPTED.value,
-            joined_at=now,
-        )
-    )
-    for other, state in states.items():
+    try:
+        await session.flush()
         session.add(
             CallMember(
                 call_id=call.id,
-                user_id=other,
-                state=state,
-                rung_at=now if state == CallMemberState.RINGING.value else None,
+                user_id=caller.id,
+                state=CallMemberState.ACCEPTED.value,
+                session_uuid=session_uuid,
+                joined_at=now,
             )
         )
-    if not rung:
-        # Everyone else is busy: a 1:1 call ends at once, as a missed ring.
-        call.state = CallState.ENDED.value
-        call.end_reason = END_NO_ANSWER
-        call.ended_at = now
-        session.add(call)
-    await session.commit()
+        for other, state in states.items():
+            session.add(
+                CallMember(
+                    call_id=call.id,
+                    user_id=other,
+                    state=state,
+                    rung_at=now if state == CallMemberState.RINGING.value else None,
+                )
+            )
+        await session.commit()
+    except IntegrityError:
+        # Another member started one at the same moment: the partial unique
+        # index allows one live call per conversation. Use theirs. (The
+        # rollback expired every loaded row, so read them again.)
+        await session.rollback()
+        existing = await live_call_for_conversation(session, conversation_id)
+        if existing is None:
+            raise
+        caller = await session.get(User, caller_id, populate_existing=True)
+        conv = await session.get(Conversation, conversation_id, populate_existing=True)
+        return await _existing_call(session, existing, conv, caller, settings), False
     await session.refresh(call)
 
     if rung:
-        members = await members_of(session, call.id)
-        users = await _users(session, [m.user_id for m in members])
-        in_call = [
-            m.user_id
-            for m in members
-            if m.state
-            in (CallMemberState.ACCEPTED.value, CallMemberState.RINGING.value)
-        ]
-        briefs = [_brief(users.get(u), u) for u in in_call]
-        for user_id in rung:
-            await _emit(
-                EventType.CALL_RINGING,
-                [user_id],
-                {
-                    "call": call.id,
-                    "conversation": conversation_id,
-                    "from": _brief(caller, caller.id),
-                    "video": bool(video),
-                    "group": bool(conv.is_group),
-                    "members": briefs,
-                    "expires_in": settings["ring_seconds"],
-                    "blocked_present": any(
-                        (user_id, other) in blocks for other in in_call
-                    ),
-                },
-            )
-        await _presence_changed(session, caller.id)
+        await _ring(session, call, conv, caller, rung, blocks, settings)
+        _presence_changed(session, caller.id)
     else:
+        # Everyone else is busy: the call ends at once, as a missed ring.
         await _send_ended(session, call)
     return call, True
+
+
+async def _ring(
+    session: AsyncSession,
+    call: Call,
+    conv: Conversation,
+    caller: User,
+    rung: List[int],
+    blocks: Set[Tuple[int, int]],
+    settings: Dict[str, Any],
+) -> None:
+    from txwtf.core.events import EventType
+
+    members = await members_of(session, call.id)
+    users = await _users(session, [m.user_id for m in members])
+    in_call = [
+        m.user_id
+        for m in members
+        if m.state in (CallMemberState.ACCEPTED.value, CallMemberState.RINGING.value)
+    ]
+    briefs = [_brief(users.get(u), u) for u in in_call]
+    for user_id in rung:
+        await _emit(
+            EventType.CALL_RINGING,
+            [user_id],
+            {
+                "call": call.id,
+                "conversation": call.conversation_id,
+                "from": _brief(caller, caller.id),
+                "video": bool(call.video),
+                "group": bool(conv.is_group),
+                "members": briefs,
+                "expires_in": settings["ring_seconds"],
+                "blocked_present": any(
+                    (user_id, other) in blocks for other in in_call if other != user_id
+                ),
+            },
+        )
+
+
+async def _existing_call(
+    session: AsyncSession,
+    call: Call,
+    conv: Conversation,
+    caller: User,
+    settings: Dict[str, Any],
+) -> Call:
+    """``POST /calls`` on a conversation with a live call: the call, for its
+    creator and members it rings or holds; a late join for another member of
+    a group; else the same refusal as any other."""
+    mine = await member(session, call.id, caller.id)
+    if call.creator_id == caller.id or (
+        mine is not None
+        and mine.state
+        in (CallMemberState.RINGING.value, CallMemberState.ACCEPTED.value)
+    ):
+        return call
+    if not await _may_join_late(session, call, conv, caller, mine, settings):
+        raise _unavailable()
+    if await in_live_call(session, caller.id):
+        raise CallError(ErrorCode.CallBusy, "Leave your other call first")
+    # Rung again: it accepts as any member does.
+    locked = await lock_call(session, call.id)
+    if locked is None or locked.state == CallState.ENDED.value:
+        await session.rollback()
+        raise _unavailable()
+    mine = await member(session, call.id, caller.id)
+    if mine is None:
+        mine = CallMember(call_id=call.id, user_id=caller.id)
+    elif mine.state not in LATE_JOIN_STATES:
+        await session.rollback()
+        raise _unavailable()
+    mine.state = CallMemberState.RINGING.value
+    mine.rung_at = _now()
+    mine.left_at = None
+    session.add(mine)
+    await session.commit()
+    await session.refresh(locked)
+    await _send_updated(session, locked)
+    return locked
 
 
 async def _require_member(
@@ -536,48 +725,103 @@ async def accept(
     call_id: str,
     user: User,
     session_uuid: Optional[str],
-) -> Call:
-    """Accept on this device. 409 ``CallFull`` past ``calls.max_members``."""
+    mint: Optional[Any] = None,
+) -> Tuple[Call, Optional[Dict[str, Any]]]:
+    """Accept on this device; returns the call and ``mint(call)``'s token.
+
+    Under the call's lock: a member that is ringing accepts; one that missed,
+    declined or left a live group call joins late if :func:`_may_join_late`
+    allows; one already in the call on this device gets a new token, and on
+    another device is refused (``CallBusy``). 409 ``CallFull`` past
+    ``calls.max_members``. ``mint`` runs before the commit, so a token that
+    can't be made leaves nothing accepted. The caller reads settings and
+    prepares ``mint`` first: no setting may be read under the lock.
+    """
     from txwtf.core.events import EventType
 
-    call, mine = await _require_member(session, call_id, user.id)
-    if call.state == CallState.ENDED.value:
-        raise CallError(ErrorCode.CallEnded, "This call has ended")
-    if mine.state == CallMemberState.ACCEPTED.value:
-        return call
-    if mine.state != CallMemberState.RINGING.value:
-        raise CallError(ErrorCode.CallEnded, "This call is no longer ringing you")
-    if await in_live_call(session, user.id):
-        raise CallError(ErrorCode.CallBusy, "Leave your other call first")
     settings = await call_settings(session)
-    accepted = [
-        m
-        for m in await members_of(session, call_id)
-        if m.state == CallMemberState.ACCEPTED.value
-    ]
-    if len(accepted) >= settings["max_members"]:
-        raise CallError(ErrorCode.CallFull, "This call is full")
+    call, mine = await _require_member_or_late(session, call_id, user)
+    conv = await session.get(Conversation, call.conversation_id)
+    late_ok = (mine is None or mine.state in LATE_JOIN_STATES) and await _may_join_late(
+        session, call, conv, user, mine, settings
+    )
+    other_call = await in_live_call(session, user.id)
 
-    now = _now()
-    mine.state = CallMemberState.ACCEPTED.value
-    mine.session_uuid = session_uuid
-    mine.joined_at = now
-    session.add(mine)
-    if call.state == CallState.RINGING.value:
-        call.state = CallState.ACTIVE.value
-        call.answered_at = now
-        session.add(call)
-    await session.commit()
+    try:
+        call = await lock_call(session, call_id)
+        mine = await member(session, call_id, user.id)
+        if call is None or call.state == CallState.ENDED.value:
+            raise CallError(ErrorCode.CallEnded, "This call has ended")
+        if mine is not None and mine.state == CallMemberState.ACCEPTED.value:
+            if mine.session_uuid != session_uuid:
+                raise CallError(
+                    ErrorCode.CallBusy, "You're in this call on another device"
+                )
+            token = mint(call) if mint is not None else None
+            await session.commit()
+            return call, token
+        if mine is not None and mine.state == CallMemberState.RINGING.value:
+            pass
+        elif not late_ok:
+            raise CallError(ErrorCode.CallEnded, "This call is no longer ringing you")
+        if other_call is not None and other_call != call_id:
+            raise CallError(ErrorCode.CallBusy, "Leave your other call first")
+        if (
+            len(_accepted(await members_of(session, call_id)))
+            >= settings["max_members"]
+        ):
+            raise CallError(ErrorCode.CallFull, "This call is full")
+
+        now = _now()
+        if mine is None:
+            mine = CallMember(call_id=call_id, user_id=user.id)
+        mine.state = CallMemberState.ACCEPTED.value
+        mine.session_uuid = session_uuid
+        mine.joined_at = now
+        mine.left_at = None
+        session.add(mine)
+        if call.state == CallState.RINGING.value:
+            call.state = CallState.ACTIVE.value
+            call.answered_at = now
+            session.add(call)
+        token = mint(call) if mint is not None else None
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
     await session.refresh(call)
 
     await _emit(
         EventType.CALL_ANSWERED_ELSEWHERE,
         [user.id],
-        {"call": call.id, "state": mine.state, "session": session_uuid},
+        {
+            "call": call.id,
+            "state": CallMemberState.ACCEPTED.value,
+            "session": session_uuid,
+        },
     )
     await _send_updated(session, call)
-    await _presence_changed(session, user.id)
-    return call
+    _presence_changed(session, user.id)
+    return call, token
+
+
+async def _require_member_or_late(
+    session: AsyncSession, call_id: str, user: User
+) -> Tuple[Call, Optional[CallMember]]:
+    """The call and the user's row in it; for a late joiner with no row (it
+    joined the group after the call started), the row is None."""
+    call = await get_call(session, call_id)
+    if call is None:
+        raise CallError(ErrorCode.CallNotFound, "No such call")
+    mine = await member(session, call_id, user.id)
+    if mine is not None and mine.state in _KNOWN:
+        return call, mine
+    if mine is not None and mine.state == CallMemberState.REFUSED.value:
+        raise CallError(ErrorCode.CallNotFound, "No such call")
+    _, member_ids = await conversation_members(session, call.conversation_id)
+    if user.id not in member_ids:
+        raise CallError(ErrorCode.CallNotFound, "No such call")
+    return call, mine
 
 
 async def decline(
@@ -586,88 +830,88 @@ async def decline(
     """Decline on every device."""
     from txwtf.core.events import EventType
 
-    call, mine = await _require_member(session, call_id, user.id)
-    if mine.state != CallMemberState.RINGING.value or call.state == (
-        CallState.ENDED.value
-    ):
-        return call
-    mine.state = CallMemberState.DECLINED.value
-    mine.left_at = _now()
-    session.add(mine)
-    await session.commit()
+    await _require_member(session, call_id, user.id)
+    try:
+        call = await lock_call(session, call_id)
+        mine = await member(session, call_id, user.id)
+        if (
+            call is None
+            or mine is None
+            or mine.state != CallMemberState.RINGING.value
+            or call.state == CallState.ENDED.value
+        ):
+            await session.commit()
+            return call
+        mine.state = CallMemberState.DECLINED.value
+        mine.left_at = _now()
+        session.add(mine)
+        outcome = await _settle(session, call)
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
     await _emit(
         EventType.CALL_ANSWERED_ELSEWHERE,
         [user.id],
-        {"call": call.id, "state": mine.state, "session": session_uuid},
+        {
+            "call": call.id,
+            "state": CallMemberState.DECLINED.value,
+            "session": session_uuid,
+        },
     )
-    await _settle(session, call)
+    await _announce(session, call, outcome)
     return call
 
 
 async def leave(session: AsyncSession, call_id: str, user: User) -> Call:
     """Leave (or, for a caller still ringing, hang up). The call ends when
-    fewer than two members are left in it."""
-    call, mine = await _require_member(session, call_id, user.id)
-    if call.state == CallState.ENDED.value:
-        return call
-    if mine.state == CallMemberState.RINGING.value:
-        return await decline(session, call_id, user, None)
-    if mine.state != CallMemberState.ACCEPTED.value:
-        return call
-    mine.state = CallMemberState.LEFT.value
-    mine.left_at = _now()
-    session.add(mine)
-    await session.commit()
-    await _settle(session, call, leaver=user.id)
-    await _presence_changed(session, user.id)
+    fewer than two members are left in it and nobody else is ringing."""
+    await _require_member(session, call_id, user.id)
+    try:
+        call = await lock_call(session, call_id)
+        mine = await member(session, call_id, user.id)
+        if call is None or call.state == CallState.ENDED.value or mine is None:
+            await session.commit()
+            return call
+        if mine.state == CallMemberState.RINGING.value:
+            await session.rollback()
+            return await decline(session, call_id, user, None)
+        if mine.state != CallMemberState.ACCEPTED.value:
+            await session.commit()
+            return call
+        mine.state = CallMemberState.LEFT.value
+        mine.left_at = _now()
+        session.add(mine)
+        outcome = await _settle(session, call, leaver=user.id)
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
+    await _announce(session, call, outcome)
+    _presence_changed(session, user.id)
     return call
-
-
-async def _end(session: AsyncSession, call: Call, reason: str) -> None:
-    now = _now()
-    call.state = CallState.ENDED.value
-    call.end_reason = reason
-    call.ended_at = now
-    session.add(call)
-    still_in = []
-    for m in await members_of(session, call.id):
-        if m.state == CallMemberState.RINGING.value:
-            m.state = CallMemberState.MISSED.value
-            session.add(m)
-        elif m.state == CallMemberState.ACCEPTED.value:
-            m.state = CallMemberState.LEFT.value
-            m.left_at = now
-            session.add(m)
-            still_in.append(m.user_id)
-    await session.commit()
-    await _send_ended(session, call)
-    for user_id in still_in:
-        await _presence_changed(session, user_id)
 
 
 async def _settle(
     session: AsyncSession, call: Call, leaver: Optional[int] = None
-) -> None:
-    """After a member's change: end the call if it should, else tell everyone."""
-    await session.refresh(call)
-    if call.state == CallState.ENDED.value:
-        return
+) -> Tuple[str, List[int]]:
+    """Under the call's lock, after a member's change: end the call if it
+    should. Returns ``("ended", [members still in it])`` or ``("updated",
+    [])``; the caller commits, then :func:`_announce` tells everyone."""
+    await session.flush()
     members = await members_of(session, call.id)
-    accepted = [m for m in members if m.state == CallMemberState.ACCEPTED.value]
+    accepted = _accepted(members)
     ringing = [m for m in members if m.state == CallMemberState.RINGING.value]
     others = [m for m in members if m.user_id != call.creator_id]
+    reason = None
     if call.state == CallState.ACTIVE.value:
-        if len(accepted) < 2 and not ringing:
-            await _end(session, call, END_HANGUP)
-            return
-        if not accepted:
-            await _end(session, call, END_HANGUP)
-            return
+        # A lone member waits while others still ring.
+        if not accepted or (len(accepted) < 2 and not ringing):
+            reason = END_HANGUP
     else:  # still ringing
         if leaver == call.creator_id or not accepted:
-            await _end(session, call, END_HANGUP)
-            return
-        if not ringing:
+            reason = END_HANGUP
+        elif not ringing:
             rung = [
                 m
                 for m in others
@@ -677,9 +921,38 @@ async def _settle(
             declined_all = rung and all(
                 m.state == CallMemberState.DECLINED.value for m in rung
             )
-            await _end(session, call, END_DECLINED if declined_all else END_NO_ANSWER)
-            return
-    await _send_updated(session, call)
+            reason = END_DECLINED if declined_all else END_NO_ANSWER
+    if reason is None:
+        return "updated", []
+    now = _now()
+    call.state = CallState.ENDED.value
+    call.end_reason = reason
+    call.ended_at = now
+    session.add(call)
+    still_in = []
+    for m in members:
+        if m.state == CallMemberState.RINGING.value:
+            m.state = CallMemberState.MISSED.value
+            session.add(m)
+        elif m.state == CallMemberState.ACCEPTED.value:
+            m.state = CallMemberState.LEFT.value
+            m.left_at = now
+            session.add(m)
+            still_in.append(m.user_id)
+    return "ended", still_in
+
+
+async def _announce(
+    session: AsyncSession, call: Call, outcome: Tuple[str, List[int]]
+) -> None:
+    """After the commit: the events :func:`_settle` decided on."""
+    kind, still_in = outcome
+    if kind == "ended":
+        await _send_ended(session, call)
+        for user_id in still_in:
+            _presence_changed(session, user_id)
+    else:
+        await _send_updated(session, call)
 
 
 async def sweep(
@@ -687,43 +960,64 @@ async def sweep(
 ) -> Dict[str, int]:
     """Every 5 s, on any worker: members not answering within
     ``calls.ring_seconds`` are missed, and calls nobody accepted end
-    ``no_answer``. Safe to run concurrently: each change re-reads its row."""
+    ``no_answer``. Each call is handled under its lock, in its own
+    transaction, so a racing accept either lands first or sees the end."""
     now = now or _now()
     settings = await call_settings(session)
     cutoff = now - timedelta(seconds=settings["ring_seconds"])
-    stale = (
-        await session.exec(
-            select(CallMember)
-            .join(Call, Call.id == CallMember.call_id)
-            .where(
-                CallMember.state == CallMemberState.RINGING.value,
-                Call.state != CallState.ENDED.value,
-                CallMember.rung_at < cutoff,
-            )
+    call_ids = sorted(
+        set(
+            (
+                await session.exec(
+                    select(CallMember.call_id)
+                    .join(Call, Call.id == CallMember.call_id)
+                    .where(
+                        CallMember.state == CallMemberState.RINGING.value,
+                        Call.state != CallState.ENDED.value,
+                        CallMember.rung_at < cutoff,
+                    )
+                )
+            ).all()
         )
-    ).all()
-    touched: Dict[str, Call] = {}
-    for m in stale:
-        m.state = CallMemberState.MISSED.value
-        session.add(m)
-        call = await session.get(Call, m.call_id)
-        if call is not None:
-            touched[call.id] = call
-    if stale:
-        await session.commit()
-    ended = 0
-    for call in touched.values():
-        await _settle(session, call)
-        if call.state == CallState.ENDED.value:
-            ended += 1
-    return {"missed": len(stale), "ended": ended}
+    )
+    await session.commit()
+    missed = ended = 0
+    for call_id in call_ids:
+        try:
+            call = await lock_call(session, call_id)
+            if call is None or call.state == CallState.ENDED.value:
+                await session.commit()
+                continue
+            stale = [
+                m
+                for m in await members_of(session, call_id)
+                if m.state == CallMemberState.RINGING.value
+                and m.rung_at is not None
+                and _aware(m.rung_at) < cutoff
+            ]
+            for m in stale:
+                m.state = CallMemberState.MISSED.value
+                session.add(m)
+            outcome = await _settle(session, call)
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            logger.exception("Call sweep failed for call %s", call_id)
+            continue
+        missed += len(stale)
+        ended += outcome[0] == "ended"
+        await _announce(session, call, outcome)
+    return {"missed": missed, "ended": ended}
 
 
-async def _presence_changed(session: AsyncSession, user_id: int) -> None:
-    """A member joined or left a call: tell whoever may see "in a call"."""
-    try:
-        from txwtf.core.call_presence import in_call_changed
+def _caller_country_for(request: Optional[Any]) -> Optional[str]:
+    """The caller's country for the check, computed once per call (C1d)."""
+    return None
 
-        await in_call_changed(session, user_id)
-    except Exception:
-        logger.exception("Could not update call presence for user %s", user_id)
+
+def _presence_changed(session: AsyncSession, user_id: int) -> None:
+    """A member joined or left a call: tell whoever may see "in a call", off
+    the request path (:mod:`txwtf.core.call_presence`)."""
+    from txwtf.core.call_presence import schedule_in_call_changed
+
+    schedule_in_call_changed(session, user_id)
