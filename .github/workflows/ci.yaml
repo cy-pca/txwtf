@@ -38,7 +38,7 @@ env:
   # Optional features (pyproject [project.optional-dependencies]) the host-venv test lanes
   # install. Everything except "postgres": psycopg2 has no Linux wheel and the
   # runners have no libpq-dev; the Docker test images install --all-extras.
-  TEST_EXTRAS: "s3 geo sim tui mail perf kafka sftp"
+  TEST_EXTRAS: "s3 geo sim mail perf kafka sftp"
   # When PyPI cuts a download short (ChunkedEncodingError, IncompleteRead),
   # Poetry resumes it with a Range request up to this many times instead of
   # failing `poetry install`; its default is 0 (requests.max-retries). The

@@ -87,7 +87,7 @@ in cvcpkg. It is in sublevels' prefix already.
 
 - `txwtf.cfos` goes. Nothing in TX.WTF used it; the first draft of this plan was wrong to say
   the `terminal` command did. That urwid terminal is itself superseded by nicotina (owner,
-  2026-12-09) and is being retired separately.
+  2026-12-09) and was removed in #77.
 - `txwtf.cvc.run_dsl` runs a program through `pycvc.Exec`, off the event loop, under a resource
   policy (steps, time, memory) in a fresh, private app tree with no access to server state.
   - libcvc 4.0.14 doesn't pass these limits on to processes a program spawns or forks, and an

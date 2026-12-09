@@ -25,7 +25,6 @@ or `poetry install --extras "s3 geo"`; `--all-extras` for everything):
 | `perf` | uvloop (not Windows), httptools | faster event loop and HTTP parsing in uvicorn |
 | `kafka` | aiokafka | Kafka event backend |
 | `sim` | ccxt, faker | `txwtf test-backend`, `txwtf generate-data` |
-| `tui` | urwid | `txwtf terminal` |
 
 Development tools (pytest, black, flake8, ...) are in Poetry's
 `dev` group: `poetry install --with dev`.
@@ -281,14 +280,6 @@ txwtf test-agent --host localhost --port 8086 --num-agents 4
 | `--trade-interval` | Seconds between trades (default: 2.0) |
 | `--duration` | Run duration in seconds (0 = forever) |
 | `--websocket/--no-websocket` | Use WebSocket for events (default: enabled) |
-
-### `terminal`
-
-Launch the interactive terminal: a text UI over the API, logged in as you.
-
-```bash
-txwtf terminal
-```
 
 ### `flake8`
 

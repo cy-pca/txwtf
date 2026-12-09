@@ -1663,21 +1663,6 @@ def backend(
 
 
 @root.command()
-@click.pass_obj
-def terminal(obj):
-    """
-    The TX.WTF terminal: a text UI over the API.
-    """
-    try:
-        from txwtf.terminal import launch as launch_terminal
-    except ImportError as exc:
-        # tui.py names the 'tui' extra when urwid is missing.
-        raise click.ClickException(str(exc)) from exc
-
-    launch_terminal()
-
-
-@root.command()
 @click.option(
     "--host",
     "-h",

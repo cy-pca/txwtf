@@ -64,8 +64,6 @@ s3 = ["aiobotocore>=2.13.0"]
 geo = ["geoip2>=4.8.0"]
 # `txwtf test-backend` / `generate-data`: fake users and live exchange prices
 sim = ["ccxt>=4.4.0,<5", "faker>=35.2.2"]
-# `txwtf terminal`
-tui = ["urwid>=3.0.2,<4"]
 # IMAP mailbox access
 mail = ["aioimaplib>=1.1.0"]
 # Faster event loop and HTTP parser; uvicorn picks them up when installed
@@ -187,10 +185,8 @@ typing-extensions = { version = "==4.15.0", python = ">=3.11" }
 typing-inspection = { version = "==0.4.2", python = ">=3.11" }
 tzdata = { version = "==2026.3", python = ">=3.11", markers = "sys_platform == 'win32'" }
 urllib3 = { version = "==2.7.0", python = ">=3.11" }
-urwid = { version = "==3.0.5", python = ">=3.11" }
 uvicorn = { version = "==0.53.0", python = ">=3.11" }
 uvloop = { version = "==0.22.1", python = ">=3.11", markers = "sys_platform != 'win32'" }
-wcwidth = { version = "==0.8.2", python = ">=3.11" }
 websockets = { version = "==17.2", python = ">=3.11" }
 werkzeug = { version = "==3.1.8", python = ">=3.11" }
 wrapt = { version = "==2.2.1", python = ">=3.11" }
@@ -273,13 +269,14 @@ omit = [
 #   76  <- here now; locks in no-regression from day one
 #   78  once txwtf/agents (497 uncovered) or txwtf/__main__.py (414) is covered
 #   80  target; remaining wins are api/admin_mail.py (367),
-#       terminal/tui.py (274), core/jobs.py (257), core/registry/ops.py (219)
+#       core/jobs.py (257), core/registry/ops.py (219)
 #
 # Raise this number, never lower it. Narrowing the denominator instead does not
 # close the gap honestly: excluding the modules whose test files this lane
 # deliberately --ignores (registry/wallet/streams/notification/email) reaches
-# only 77.5%, and adding agents/, terminal/ and __main__.py reaches 79.8% while
-# plainly gaming the metric. Code added since this gate landed is at 88.6%.
+# only 77.5%, and adding agents/, terminal/ (since removed) and __main__.py
+# reaches 79.8% while plainly gaming the metric. Code added since this gate
+# landed is at 88.6%.
 fail_under = 76
 show_missing = true
 skip_covered = false
