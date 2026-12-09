@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from typing import List, Optional, Tuple
@@ -50,6 +51,7 @@ async def _sys_setting(session, *args, default):
 
 
 from txwtf.core.bank import Bank
+from txwtf.core.db import SYSTEM_USER_ID
 from txwtf.core.errors import BankError
 from txwtf.core.model import (
     ContractStatus,
@@ -258,26 +260,27 @@ PROMOTION_TIER_CONFIG = {
 }
 
 
-class _root_context:
+@contextmanager
+def _root_context(session: AsyncSession):
     """Temporarily elevate a session to the root user (``__user_id = 0``) so
     system-level bootstrap (account/setting creation) bypasses per-user
-    permission checks. Restores the prior state on exit."""
+    permission checks. Restores the prior state on exit.
 
-    def __init__(self, session: AsyncSession):
-        self._session = session
-
-    def __enter__(self) -> AsyncSession:
-        self._had = hasattr(self._session, "__user_id")
-        self._saved = getattr(self._session, "__user_id", None)
-        self._session.__user_id = 0
-        return self._session
-
-    def __exit__(self, *exc) -> None:
-        if self._had:
-            self._session.__user_id = self._saved
+    The attribute is set with ``setattr``/``getattr`` and its literal name: a
+    ``session.__user_id`` written inside a class body is name-mangled and would
+    not be the attribute the permission helpers read.
+    """
+    had = hasattr(session, "__user_id")
+    saved = getattr(session, "__user_id", None)
+    setattr(session, "__user_id", SYSTEM_USER_ID)
+    try:
+        yield session
+    finally:
+        if had:
+            setattr(session, "__user_id", saved)
         else:
             try:
-                del self._session.__user_id
+                delattr(session, "__user_id")
             except AttributeError:
                 pass
 
