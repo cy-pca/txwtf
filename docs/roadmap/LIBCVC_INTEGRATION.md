@@ -85,12 +85,19 @@ in cvcpkg. It is in sublevels' prefix already.
 
 ### 2. cfos becomes state_exec (LC1)
 
-- `txwtf.cfos` goes. Its one user, the `terminal` command, runs programs through
-  `txwtf.cvc.run_dsl`, which is `pycvc.Exec` with a resource policy (steps, time, memory) and a
-  chroot.
-- TX.WTF's financial verbs (bank, market, ledger) become native functions registered with
-  `register_async_coro`, so a DSL program calls the same core functions the API does, under the
-  caller's permissions.
+- `txwtf.cfos` goes. Nothing in TX.WTF used it; the first draft of this plan was wrong to say
+  the `terminal` command did. That urwid terminal is itself superseded by nicotina (owner,
+  2026-12-09) and is being retired separately.
+- `txwtf.cvc.run_dsl` runs a program through `pycvc.Exec`, off the event loop, under a resource
+  policy (steps, time, memory) in a fresh, private app tree with no access to server state.
+  - libcvc 4.0.14 doesn't pass these limits on to processes a program spawns or forks, and an
+    `Exec.run` can't be cancelled. So until libcvc does, TX.WTF refuses `spawn`, `spawn-isolated`
+    and `fork`, checks a deadline in every native, and caps concurrent native calls per run.
+  - No route runs user programs yet. One is added only after those limits hold.
+- TX.WTF's financial verbs (bank, market) are defined once, in `txwtf.dsl`, over two backends:
+  - txwtf.core, in a session as the caller (never the system user);
+  - the HTTP client, under the caller's own token.
+  A DSL program calls the same core functions the API does, under the caller's permissions.
 - `docs/cfos_dsl.md` points at libcvc's state_exec docs and lists TX.WTF's verbs.
 - This is the smallest real use of pycvc, and it proves the dependency in CI before anything
   larger leans on it.
@@ -273,6 +280,8 @@ rooms with chat, media and scenes on the relay. **Streams become rooms** (owner,
   it beyond the one general conference.
 - **L5:** confirm that pycvc imports in a cvcpkg `python312` outside arisrvx, with numpy 2. This is
   LC0's spike, run with libcvc.
+- **L6:** child processes inherit `execute_options` limits, and `Exec.run` gets a deadline or
+  cancel, so TX.WTF can lift its refusal of `spawn` and `fork` (§2).
 
 ## Milestones
 
@@ -280,8 +289,8 @@ rooms with chat, media and scenes on the relay. **Streams become rooms** (owner,
    `txwtf.arisrvx` entry point (sublevels' `txwtf_service.py`, brought upstream without hub code),
    and `/health` reporting the mode.
    - Tests: the adapter in both modes, and the app under `ServerHarness`.
-2. **LC1, cfos to state_exec:** `txwtf.cfos` removed, the `terminal` command on `pycvc.Exec`,
-   TX.WTF's verbs as native functions.
+2. **LC1, cfos to state_exec:** `txwtf.cfos` removed, and TX.WTF's verbs defined once as
+   native functions over the core and client backends (`txwtf.dsl`).
    - Tests: the cfos test programs run unchanged through state_exec, under limits.
 3. **LC2, settings on the tree:** `state_node` and `state_acl`, the migration, the service, the
    shims, bus invalidation.
