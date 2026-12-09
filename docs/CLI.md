@@ -162,6 +162,45 @@ environment, so the copies land in the storage the backend serves from
 | `--emoji-id` | - | Only this emoji; repeat for more |
 | `--limit` | - | Handle at most this many emojis |
 
+### `rotate-call-key`
+
+Rotate the Ed25519 key that signs call tokens
+([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md), C1e). The new key is
+published at once, in `GET /calls/keys` and `txwtf call-keys`, but signs only
+from an hour later (its `not_before`), so each relay's key file, refreshed
+every 10 minutes, has it before any token it signed arrives. The current key
+signs until then and stays published for the grace window after.
+
+```bash
+txwtf rotate-call-key
+txwtf rotate-call-key --grace-hours 48 --prune
+```
+
+| Option | Env Var | Description |
+|---|---|---|
+| `--db-url` | `TXWTF_DB_URL` | Database URL |
+| `--db-file` | - | SQLite database file path |
+| `--grace-hours` | - | How long the outgoing key stays published after it stops signing (default 24) |
+| `--prune` | - | Also delete retired calls keys past their grace window |
+
+### `call-keys`
+
+Print the call-signing public keys as a JWK Set (`kty: OKP`, `crv: Ed25519`),
+the same set as `GET /calls/keys`. An arisrv relay reads it from its
+`--call-keys` file, which a timer beside the relay rewrites every 10 minutes.
+`--output` replaces the file in one step, so the relay never reads half of it.
+
+```bash
+txwtf call-keys
+txwtf call-keys --output /var/lib/arisrv/call-keys.json
+```
+
+| Option | Env Var | Description |
+|---|---|---|
+| `--db-url` | `TXWTF_DB_URL` | Database URL |
+| `--db-file` | - | SQLite database file path |
+| `--output`, `-o` | - | Write the key set to this file instead of stdout |
+
 ### `backend`
 
 Launch the FastAPI backend server.

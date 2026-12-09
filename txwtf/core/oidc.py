@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -48,6 +48,16 @@ _VAR_OIDC_PRIVATE_PEM = "oidc.signing_private_pem"
 # ID Token signing algorithm advertised and used for RS256 signatures.
 SIGNING_ALG = "RS256"
 _RSA_KEY_SIZE = 2048
+
+# What a row of ``oidc_signing_key`` signs (its ``purpose``): ID tokens with
+# RSA, or call tokens with Ed25519 (docs/roadmap/CALLS_AND_GUESTS.md, C1e;
+# txwtf.core.call_tokens). Every key function takes one and touches only keys
+# of that purpose, so a calls key never signs an ID token or appears in the
+# OIDC JWKS, and the other way round.
+PURPOSE_OIDC = "oidc"
+PURPOSE_CALLS = "calls"
+PURPOSES = (PURPOSE_OIDC, PURPOSE_CALLS)
+_ALGORITHMS = {PURPOSE_OIDC: SIGNING_ALG, PURPOSE_CALLS: "EdDSA"}
 
 # OIDC scopes and claims this provider supports at the
 # authorization/token/userinfo endpoints. ``offline_access`` grants a rotating
@@ -155,8 +165,31 @@ async def ensure_oidc_signing_key(session: AsyncSession) -> None:
 KEY_RETIREMENT_GRACE_SECONDS = 24 * 3600
 
 
-def _generate_key() -> RSAPrivateKey:
+def _generate_key(purpose: str = PURPOSE_OIDC):
+    if purpose == PURPOSE_CALLS:
+        return ed25519.Ed25519PrivateKey.generate()
     return rsa.generate_private_key(public_exponent=65537, key_size=_RSA_KEY_SIZE)
+
+
+def _check_purpose(purpose: str) -> None:
+    if purpose not in PURPOSES:
+        raise ValueError("unknown signing key purpose: {!r}".format(purpose))
+
+
+def _aware(value: Optional[datetime]) -> Optional[datetime]:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def key_signs_at(record, now: datetime) -> bool:
+    """Whether a key may sign at ``now``: past its ``not_before`` and not yet
+    at its ``retired_time``."""
+    not_before = _aware(record.not_before)
+    retired = _aware(record.retired_time)
+    if not_before is not None and not_before > now:
+        return False
+    return retired is None or retired > now
 
 
 def _private_pem(private_key: RSAPrivateKey) -> str:
@@ -203,34 +236,71 @@ async def _migrate_legacy_key(session: AsyncSession) -> Optional["OIDCSigningKey
     return record
 
 
-async def get_active_signing_key(session: AsyncSession) -> "OIDCSigningKey":
+async def _signing_key_now(
+    session: AsyncSession, purpose: str, now: datetime
+) -> Optional["OIDCSigningKey"]:
+    """The newest key of ``purpose`` that may sign at ``now``, or None."""
+    from txwtf.core.model import OIDCSigningKey
+
+    rows = (
+        await session.exec(
+            select(OIDCSigningKey)
+            .where(OIDCSigningKey.purpose == purpose)
+            .where(
+                (OIDCSigningKey.retired_time == None)  # noqa: E711
+                | (OIDCSigningKey.retired_time > now)
+            )
+            .order_by(OIDCSigningKey.id.desc())
+        )
+    ).all()
+    for row in rows:
+        if key_signs_at(row, now):
+            return row
+    return None
+
+
+async def get_active_signing_key(
+    session: AsyncSession, purpose: str = PURPOSE_OIDC
+) -> "OIDCSigningKey":
     """Return the key that should sign new tokens, creating one if needed.
 
-    The active key is the newest row with no ``retired_time``. On a deployment
-    that predates rotation the legacy settings key is adopted first so its
-    ``kid`` — and every token already signed with it — stays valid.
+    The active key is the newest row of ``purpose`` that may sign now: past its
+    ``not_before`` (calls keys) and with no ``retired_time``, or one still in
+    the future. On a deployment that predates rotation the legacy settings key
+    is adopted first so its ``kid`` — and every token already signed with it —
+    stays valid.
+
+    A first key is made only when the purpose has no key at all. When every
+    calls key is waiting for its ``not_before`` this raises ``LookupError``
+    rather than sign with a key no relay has yet.
     """
     from txwtf.core.model import OIDCSigningKey
 
-    active = (
-        await session.exec(
-            select(OIDCSigningKey)
-            .where(OIDCSigningKey.retired_time == None)  # noqa: E711
-            .order_by(OIDCSigningKey.id.desc())
-        )
-    ).first()
+    _check_purpose(purpose)
+    now = datetime.now(timezone.utc)
+    active = await _signing_key_now(session, purpose, now)
     if active is not None:
         return active
 
-    migrated = await _migrate_legacy_key(session)
-    if migrated is not None:
-        return migrated
+    if purpose == PURPOSE_OIDC:
+        migrated = await _migrate_legacy_key(session)
+        if migrated is not None:
+            return migrated
+    else:
+        any_key = (
+            await session.exec(
+                select(OIDCSigningKey.id).where(OIDCSigningKey.purpose == purpose)
+            )
+        ).first()
+        if any_key is not None:
+            raise LookupError("no {} signing key may sign yet".format(purpose))
 
-    private_key = _generate_key()
+    private_key = _generate_key(purpose)
     record = OIDCSigningKey(
         kid=kid_for_key(private_key),
         private_pem=_private_pem(private_key),
-        algorithm=SIGNING_ALG,
+        algorithm=_ALGORITHMS[purpose],
+        purpose=purpose,
     )
     session.add(record)
     await session.commit()
@@ -238,60 +308,77 @@ async def get_active_signing_key(session: AsyncSession) -> "OIDCSigningKey":
 
     # Re-read: two workers racing a first boot can each insert, and the signing
     # key must agree with whichever one readers converge on.
-    return (
-        await session.exec(
-            select(OIDCSigningKey)
-            .where(OIDCSigningKey.retired_time == None)  # noqa: E711
-            .order_by(OIDCSigningKey.id.desc())
-        )
-    ).first() or record
+    return await _signing_key_now(session, purpose, now) or record
 
 
-async def get_publishable_keys(session: AsyncSession) -> List["OIDCSigningKey"]:
-    """Every key that must appear in the JWKS: the active one plus any retired
-    key still inside its grace window."""
+async def get_publishable_keys(
+    session: AsyncSession, purpose: str = PURPOSE_OIDC
+) -> List["OIDCSigningKey"]:
+    """Every key of ``purpose`` that must be published: the active one, any
+    retired key still inside its grace window, and (calls) a key waiting for
+    its ``not_before``, so verifiers have it before it signs anything."""
     from txwtf.core.model import OIDCSigningKey
 
-    await get_active_signing_key(session)  # ensure one exists
+    _check_purpose(purpose)
+    try:
+        await get_active_signing_key(session, purpose)  # ensure one exists
+    except LookupError:
+        pass  # only keys waiting for their not_before: publish those
     now = datetime.now(timezone.utc)
     rows = (
-        await session.exec(select(OIDCSigningKey).order_by(OIDCSigningKey.id.desc()))
+        await session.exec(
+            select(OIDCSigningKey)
+            .where(OIDCSigningKey.purpose == purpose)
+            .order_by(OIDCSigningKey.id.desc())
+        )
     ).all()
     keys = []
     for row in rows:
         if row.retired_time is None:
             keys.append(row)
             continue
-        expires = row.expires_time
+        expires = _aware(row.expires_time)
         if expires is None:
             continue
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
         if expires > now:
             keys.append(row)
     return keys
 
 
 async def rotate_signing_key(
-    session: AsyncSession, grace_seconds: int = KEY_RETIREMENT_GRACE_SECONDS
+    session: AsyncSession,
+    grace_seconds: int = KEY_RETIREMENT_GRACE_SECONDS,
+    purpose: str = PURPOSE_OIDC,
+    lead_seconds: int = 0,
 ) -> "OIDCSigningKey":
     """Mint a new signing key and retire the current one.
 
     The outgoing key is NOT deleted: it keeps being published for
     ``grace_seconds`` so ID tokens it already signed still verify and relying
-    parties with a cached JWKS can still find it. New tokens are signed with
-    the new key immediately.
+    parties with a cached JWKS can still find it.
+
+    With ``lead_seconds`` (calls keys), the new key is published now but signs
+    from ``now + lead_seconds`` (its ``not_before``), and the outgoing key keeps
+    signing until then: its ``retired_time`` is that moment, and its grace
+    window runs from there. Without, the new key signs immediately.
     """
     from txwtf.core.model import OIDCSigningKey
 
+    _check_purpose(purpose)
     now = datetime.now(timezone.utc)
-    current = await get_active_signing_key(session)
+    try:
+        current = await get_active_signing_key(session, purpose)
+    except LookupError:
+        current = None  # a rotation is already waiting for its not_before
+    takes_over = now + timedelta(seconds=max(0, int(lead_seconds)))
 
-    private_key = _generate_key()
+    private_key = _generate_key(purpose)
     replacement = OIDCSigningKey(
         kid=kid_for_key(private_key),
         private_pem=_private_pem(private_key),
-        algorithm=SIGNING_ALG,
+        algorithm=_ALGORITHMS[purpose],
+        purpose=purpose,
+        not_before=takes_over if lead_seconds else None,
     )
     session.add(replacement)
 
@@ -300,10 +387,15 @@ async def rotate_signing_key(
     # (the settings-backed uniqueness this used to rely on does not bind — see
     # get_active_signing_key). Retiring only the newest would leave a stray
     # active key in the JWKS forever, and each rotation would leave another.
+    #
+    # A key already due to retire before the new one takes over (an earlier
+    # rotation still inside its lead) keeps that earlier moment.
     existing = (
         await session.exec(
             select(OIDCSigningKey).where(
-                OIDCSigningKey.retired_time == None,  # noqa: E711
+                OIDCSigningKey.purpose == purpose,
+                (OIDCSigningKey.retired_time == None)  # noqa: E711
+                | (OIDCSigningKey.retired_time > now),
                 OIDCSigningKey.id != replacement.id,
             )
         )
@@ -311,17 +403,27 @@ async def rotate_signing_key(
     for row in existing:
         if row.kid == replacement.kid:
             continue
-        row.retired_time = now
-        row.expires_time = now + timedelta(seconds=grace_seconds)
+        retired = _aware(row.retired_time)
+        if retired is None or retired > takes_over:
+            retired = takes_over
+        row.retired_time = retired
+        row.expires_time = retired + timedelta(seconds=grace_seconds)
         session.add(row)
 
     await session.commit()
     await session.refresh(replacement)
+    if current is not None:
+        await session.refresh(current)
+    label = "OIDC" if purpose == PURPOSE_OIDC else "Calls"
+    old_kid = current.kid if current is not None else "(none signing)"
+    old_until = current.expires_time if current is not None else None
     logger.info(
-        "OIDC signing key rotated: %s -> %s (old key published until %s)",
-        current.kid,
+        "%s signing key rotated: %s -> %s from %s (old key published until %s)",
+        label,
+        old_kid,
         replacement.kid,
-        current.expires_time,
+        takes_over,
+        old_until,
     )
     try:
         from txwtf.core import log_system_change
@@ -329,27 +431,35 @@ async def rotate_signing_key(
 
         await log_system_change(
             session,
-            SystemLogEventCode.OIDCSigningKeyRotated,
-            f"OIDC signing key rotated: {current.kid} retired (published until "
-            f"{current.expires_time}), {replacement.kid} now active",
+            (
+                SystemLogEventCode.OIDCSigningKeyRotated
+                if purpose == PURPOSE_OIDC
+                else SystemLogEventCode.CallSigningKeyRotated
+            ),
+            f"{label} signing key rotated: {old_kid} retired at {takes_over} "
+            f"(published until {old_until}), {replacement.kid} signs from "
+            f"{takes_over}",
         )
     except Exception:
-        logger.exception("Failed to record OIDC key rotation in the system log")
+        logger.exception("Failed to record a signing key rotation in the system log")
     return replacement
 
 
-async def prune_expired_signing_keys(session: AsyncSession) -> int:
-    """Delete retired keys past their grace window. Returns the count."""
+async def prune_expired_signing_keys(
+    session: AsyncSession, purpose: Optional[str] = None
+) -> int:
+    """Delete retired keys past their grace window (of ``purpose``, or of
+    every purpose). Returns the count."""
     from txwtf.core.model import OIDCSigningKey
 
     now = datetime.now(timezone.utc)
-    rows = (
-        await session.exec(
-            select(OIDCSigningKey).where(
-                OIDCSigningKey.retired_time != None  # noqa: E711
-            )
-        )
-    ).all()
+    query = select(OIDCSigningKey).where(
+        OIDCSigningKey.retired_time != None  # noqa: E711
+    )
+    if purpose is not None:
+        _check_purpose(purpose)
+        query = query.where(OIDCSigningKey.purpose == purpose)
+    rows = (await session.exec(query)).all()
     removed = 0
     for row in rows:
         expires = row.expires_time

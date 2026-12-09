@@ -117,6 +117,9 @@ _RULES: List[Tuple[Pattern, str, Optional[Tuple[str, ...]]]] = [
     _rule(r"^/federation/", "federation_s2s"),
     # ---- public traffic figures (no login; served from a cache) ---------
     _rule(r"^/stats/public$", "public_stats", ("GET",)),
+    # ---- call-signing public keys (no login; a relay's timer and clients
+    # checking one another's call tokens read them) -----------------------
+    _rule(r"^/calls/keys$", "read", ("GET",)),
     # ---- interactive search (debounced typeahead needs burst headroom) ---
     _rule(r"^/search", "search", ("GET",)),
     # ---- outbound fetches / media processing / external APIs -------------

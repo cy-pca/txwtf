@@ -1099,7 +1099,9 @@ def rotate_oidc_key(obj, db_url, db_file, grace_hours, prune):
                     "tokens it signed keep verifying."
                 )
                 if prune:
-                    removed = await oidc.prune_expired_signing_keys(session)
+                    removed = await oidc.prune_expired_signing_keys(
+                        session, oidc.PURPOSE_OIDC
+                    )
                     click.echo(f"pruned {removed} expired key(s)")
 
                 published = await oidc.get_publishable_keys(session)
@@ -1109,6 +1111,142 @@ def rotate_oidc_key(obj, db_url, db_file, grace_hours, prune):
 
     with txwtf.core.cli_context(obj):
         run_db_command(do_rotate, db_url)
+
+
+@root.command("rotate-call-key")
+@click.option(
+    "--db-url",
+    type=click.STRING,
+    envvar="TXWTF_DB_URL",
+    help="Database URL (e.g., sqlite+aiosqlite:///mydb.db or postgresql+asyncpg://user:pass@host/db)",
+)
+@click.option(
+    "--db-file",
+    type=click.Path(),
+    default="txwtf.db",
+    help="SQLite database file path (used if --db-url not specified)",
+)
+@click.option(
+    "--grace-hours",
+    type=click.INT,
+    default=24,
+    show_default=True,
+    help="How long the outgoing key stays published after it stops signing",
+)
+@click.option(
+    "--prune",
+    is_flag=True,
+    default=False,
+    help="Also delete retired calls keys whose grace window has elapsed",
+)
+@click.pass_obj
+def rotate_call_key(obj, db_url, db_file, grace_hours, prune):
+    """
+    Rotate the call-token signing key (Ed25519).
+
+    Makes a new key that is published at once (GET /calls/keys, txwtf
+    call-keys) but signs call tokens only from an hour later (its not_before),
+    so each relay's key file has it before any token it signed arrives. The
+    current key signs until then, and stays published for the grace window
+    after that.
+
+    \b
+    EXAMPLES:
+    txwtf rotate-call-key
+    txwtf rotate-call-key --grace-hours 48 --prune
+    """
+    import os
+    from txwtf.core import call_tokens, oidc
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
+
+    if db_url is None:
+        db_path = os.path.abspath(db_file)
+        db_url = f"sqlite+aiosqlite:///{db_path}"
+        logger.info(f"Using SQLite database: {db_path}")
+
+    async def do_rotate():
+        engine = get_engine(db_url)
+        try:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                replacement = await oidc.rotate_signing_key(
+                    session,
+                    grace_seconds=grace_hours * 3600,
+                    purpose=oidc.PURPOSE_CALLS,
+                    lead_seconds=call_tokens.ROTATION_LEAD_SECONDS,
+                )
+                click.echo(f"new kid:     {replacement.kid}")
+                click.echo(f"signs from:  {replacement.not_before}")
+                if prune:
+                    removed = await oidc.prune_expired_signing_keys(
+                        session, oidc.PURPOSE_CALLS
+                    )
+                    click.echo(f"pruned {removed} expired key(s)")
+                published = await oidc.get_publishable_keys(session, oidc.PURPOSE_CALLS)
+                click.echo(f"published in /calls/keys: {len(published)} key(s)")
+        finally:
+            await engine.dispose()
+
+    with txwtf.core.cli_context(obj):
+        run_db_command(do_rotate, db_url)
+
+
+@root.command("call-keys")
+@click.option(
+    "--db-url",
+    type=click.STRING,
+    envvar="TXWTF_DB_URL",
+    help="Database URL (e.g., sqlite+aiosqlite:///mydb.db or postgresql+asyncpg://user:pass@host/db)",
+)
+@click.option(
+    "--db-file",
+    type=click.Path(),
+    default="txwtf.db",
+    help="SQLite database file path (used if --db-url not specified)",
+)
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Write the key set to this file (replaced in one step) instead of stdout",
+)
+@click.pass_obj
+def call_keys(obj, db_url, db_file, output):
+    """
+    Print the call-signing public keys as a JWK Set.
+
+    The same set as GET /calls/keys: what an arisrv relay's --call-keys file
+    holds. A timer beside the relay runs this every 10 minutes.
+
+    \b
+    EXAMPLES:
+    txwtf call-keys
+    txwtf call-keys --output /var/lib/arisrv/call-keys.json
+    """
+    import json
+    import os
+    from txwtf.core import call_tokens
+    from txwtf.core.db import get_engine, get_session, SYSTEM_USER_ID
+
+    if db_url is None:
+        # No log line here: stdout is the key set.
+        db_url = f"sqlite+aiosqlite:///{os.path.abspath(db_file)}"
+
+    async def do_keys():
+        engine = get_engine(db_url)
+        try:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                jwks = await call_tokens.call_keys_jwks(session)
+        finally:
+            await engine.dispose()
+        if output:
+            call_tokens.write_jwks_file(jwks, output)
+            click.echo(f"wrote {len(jwks['keys'])} key(s) to {output}", err=True)
+        else:
+            click.echo(json.dumps(jwks, indent=2, sort_keys=True))
+
+    with txwtf.core.cli_context(obj):
+        run_db_command(do_keys, db_url)
 
 
 @root.command("copy-emoji-images")

@@ -109,6 +109,9 @@ SystemLogEventCode = IntEnum(
         # refused one, has to be answerable from the log.
         "OIDCDeviceAuthorizationApproved",
         "OIDCDeviceAuthorizationDenied",
+        # Call tokens (docs/roadmap/CALLS_AND_GUESTS.md, C1e): a new calls
+        # signing key was made, to start signing at its not_before.
+        "CallSigningKeyRotated",
     ],
 )
 
@@ -322,6 +325,10 @@ ErrorCode = IntEnum(
         # refuses (appended to preserve values). See
         # docs/roadmap/TRAFFIC_ANALYTICS.md, section 7.
         "CountryRefused",
+        # Call tokens, C1e of docs/roadmap/CALLS_AND_GUESTS.md (appended to
+        # preserve values): no calls key may sign yet (every one is still
+        # before its not_before).
+        "CallKeyUnavailable",
     ],
 )
 

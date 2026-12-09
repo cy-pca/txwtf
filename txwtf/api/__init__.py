@@ -7663,6 +7663,14 @@ def create_app(
         except Exception:
             # Don't block startup; the lazy path still works.
             logger.exception("Failed to ensure the OIDC signing key")
+        # The same for the call-signing key (Ed25519; CALLS_AND_GUESTS.md).
+        try:
+            from txwtf.core.call_tokens import ensure_call_signing_key
+
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                await ensure_call_signing_key(session)
+        except Exception:
+            logger.exception("Failed to ensure the calls signing key")
 
         # Run optional startup callback (e.g., for test data setup)
         if on_startup is not None:
@@ -8426,6 +8434,14 @@ def create_app(
 
     app.include_router(
         get_fed_auth_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Calls: the call-signing public keys (CALLS_AND_GUESTS.md, C1e).
+    from txwtf.api.calls import get_calls_router
+
+    app.include_router(
+        get_calls_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/calls",
     )
 
     # End-to-end-encryption key directory (X3DH prekeys + wrapped-key backup)
