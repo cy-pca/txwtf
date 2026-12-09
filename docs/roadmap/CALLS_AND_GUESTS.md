@@ -135,7 +135,7 @@ token as `guest_token` in the login body.
 | `GET /calls/{id}`, `GET /calls?live=1` | A call the caller is a member of; the caller's live calls. |
 | `POST /calls/{id}/accept {device_key, media}` | Accepts on this device and returns `{token, relay_url, expires}` (§5). `device_key` is this device's key for the relay, from libcvc's `relay-device-key`. `media` is `audio` or `video`. 409 `CallFull` past `calls.max_members`. |
 | `POST /calls/{id}/decline` | Declines on every device. |
-| `POST /calls/{id}/leave` | Leaves. The call ends when fewer than two members are left. |
+| `POST /calls/{id}/leave` | Leaves. The call ends when fewer than two members are left and nobody is still ringing. |
 | `POST /calls/{id}/token {device_key}` | A new token for a member still in the call who lost its link. |
 | `GET /calls/keys` | The call-signing public keys, a JWK Set. No login needed. |
 | `GET /calls/config` | `{enabled, allow_anonymous, relay_url, max_members}`. No login needed; `/social/site-info` carries the same. |
@@ -159,6 +159,18 @@ token as `guest_token` in the login body.
 - A member already in another live call is `busy` and isn't rung.
 - In a group larger than `calls.max_members` (default 8), everyone allowed is rung, and the first to
   accept fill the call. A later accept gets `CallFull`.
+- **Joining late** (decided in review, 2026-12-09):
+  - A member who missed, declined or left can join an active group call later, by accepting it or by
+    `POST /calls` on its conversation.
+  - They're admitted if the policy check passes against the call's creator and the call isn't full.
+  - They get a token like anyone who accepts, and the others get `call.updated`.
+- **The call's lifetime:**
+  - A call stays active while one member who accepted waits for others who are still ringing.
+  - It ends when fewer than two members are left and nobody is still ringing.
+- **One live call per conversation.** A partial unique index enforces it, and starting a call where
+  one is live returns that call.
+- **Concurrent changes:** accept, decline, leave and the sweep lock the call's row, so the member
+  cap and the ended state hold under concurrency.
 
 **"In a call"** (Joe, 2026-12-09: "mutual follows by default but users should be able to hide the
 fact that they are in calls and just show busy"). The user's `in_call` setting (§4) decides:
@@ -193,7 +205,7 @@ codes, as the country policy is.
 
 | Field | Values (default first) |
 |---|---|
-| `from` | `everyone`, `accounts`, `contacts`: who may ring me. Contacts are mutual follows and anyone I share a conversation with. |
+| `from` | `everyone`, `accounts`, `contacts`: who may ring me. Contacts are mutual follows, and anyone in a 1:1 conversation with me where I have sent a message, plain or encrypted. Sharing a group doesn't make someone a contact. |
 | `anonymous` | `allow`, `block`: guests may ring me. |
 | `countries_mode` | `off`, `deny`, `allow`. |
 | `countries` | ISO 3166 codes, at most 250. |
