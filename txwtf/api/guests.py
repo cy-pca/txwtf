@@ -68,6 +68,10 @@ GUEST_ROUTES = (
     _route("GET", r"^/social/block/check/[^/]+$"),
     _route("GET", r"^/social/blocks$"),
     _route("GET PUT", r"^/calls/policy$"),
+    # Calls (CALLS_AND_GUESTS.md, C1c).
+    _route("GET POST", r"^/calls$"),
+    _route("GET", r"^/calls/[^/]+$"),
+    _route("POST", r"^/calls/[^/]+/(accept|decline|leave|token)$"),
 )
 
 

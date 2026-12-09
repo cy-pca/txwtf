@@ -8,6 +8,7 @@ import uuid
 from pydantic import EmailStr
 
 from sqlmodel import SQLModel, Column, Field
+from sqlalchemy import text as sa_text
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -2430,6 +2431,96 @@ class CallPolicy(SQLModel, table=True):
     # Whether guests may start a DM with me: allow, block.
     dms_guests: str = Field(default="allow", sa_type=String(8), max_length=8)
     updated_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class CallState(str, PyEnum):
+    """A call's state (docs/roadmap/CALLS_AND_GUESTS.md, C1c)."""
+
+    RINGING = "ringing"  # nobody but the caller has accepted yet
+    ACTIVE = "active"  # someone else accepted
+    ENDED = "ended"
+
+
+class CallMemberState(str, PyEnum):
+    """One member's part in a call."""
+
+    RINGING = "ringing"
+    ACCEPTED = "accepted"
+    DECLINED = "declined"
+    MISSED = "missed"  # not answered within calls.ring_seconds
+    LEFT = "left"
+    BUSY = "busy"  # already in another live call; not rung
+    REFUSED = "refused"  # the call check refused them; not rung
+
+
+class Call(SQLModel, table=True):
+    """A call in a conversation (C1c). The media goes through the relay and
+    is end-to-end encrypted; this row is only who rang whom, and when."""
+
+    __tablename__ = "call"
+    # One live call per conversation: two members starting one at the same
+    # moment get the same call. A partial index, so PostgreSQL and SQLite
+    # only; MySQL has none (start_call's look-up still covers it there).
+    __table_args__ = (
+        Index(
+            "uix_call_live_conversation",
+            "conversation_id",
+            unique=True,
+            postgresql_where=sa_text("state <> 'ended'"),
+            sqlite_where=sa_text("state <> 'ended'"),
+        ).ddl_if(dialect=("postgresql", "sqlite")),
+    )
+
+    # 22 URL-safe random characters: the token's ``call`` claim.
+    id: str = Field(primary_key=True, sa_type=String(22), max_length=22)
+    conversation_id: int = Field(foreign_key="conversation.id", index=True)
+    creator_id: int = Field(foreign_key="user.id", index=True)
+    video: bool = Field(default=False)
+    state: str = Field(
+        default=CallState.RINGING.value, sa_type=String(16), max_length=16, index=True
+    )
+    # hangup, no_answer, declined or failed, once ended.
+    end_reason: Optional[str] = Field(default=None, sa_type=String(16), max_length=16)
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), server_default=func.now(), index=True
+        ),
+    )
+    answered_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    ended_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class CallMember(SQLModel, table=True):
+    """A member of a call: rung, or the caller."""
+
+    __tablename__ = "call_member"
+    __table_args__ = (UniqueConstraint("call_id", "user_id", name="uix_call_member"),)
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    call_id: str = Field(foreign_key="call.id", index=True, sa_type=String(22))
+    user_id: int = Field(foreign_key="user.id", index=True)
+    state: str = Field(
+        default=CallMemberState.RINGING.value,
+        sa_type=String(16),
+        max_length=16,
+        index=True,
+    )
+    # The AuthorizedSession that accepted, for answered_elsewhere and /token.
+    session_uuid: Optional[str] = Field(default=None, sa_type=String(48), max_length=48)
+    rung_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    joined_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    left_at: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
 

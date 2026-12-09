@@ -200,6 +200,50 @@ async def mint_call_token(
     return {"token": token, "expires": claims["exp"], "kid": record.kid}
 
 
+async def prepare_minter(
+    session: AsyncSession,
+    *,
+    audience: str,
+    max_members: int,
+    lifetime: int = TOKEN_LIFETIME_SECONDS,
+):
+    """Read what signing needs (the key that may sign now, the issuer) and
+    return ``mint(call_id=, subject=, name=, guest=, device_key=, media=)``,
+    which signs in memory and touches no database. For signing under a lock,
+    where a read that commits would release it. Raises
+    ``CallKeyUnavailable`` at once when no calls key may sign."""
+    try:
+        record = await oidc.get_active_signing_key(session, oidc.PURPOSE_CALLS)
+    except LookupError:
+        raise CallTokenError(
+            ErrorCode.CallKeyUnavailable, "No calls signing key may sign yet"
+        )
+    key, kid = oidc.load_signing_key(record), record.kid
+    issuer = await oidc.oidc_issuer(session)
+
+    def mint(*, call_id, subject, name, guest, device_key, media) -> Dict[str, Any]:
+        claims = call_claims(
+            issuer=issuer,
+            audience=audience,
+            call_id=call_id,
+            subject=subject,
+            name=name,
+            guest=guest,
+            device_key=device_key,
+            max_members=max_members,
+            media=media,
+            issued_at=int(datetime.now(timezone.utc).timestamp()),
+            lifetime=lifetime,
+        )
+        return {
+            "token": sign_call_token(key, kid, claims),
+            "expires": claims["exp"],
+            "kid": kid,
+        }
+
+    return mint
+
+
 def call_jwk(private_key: Ed25519PrivateKey, kid: str) -> Dict[str, Any]:
     """A calls key's public half as an OKP JWK (RFC 8037)."""
     raw = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)

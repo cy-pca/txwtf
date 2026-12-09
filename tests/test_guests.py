@@ -249,6 +249,16 @@ EXPECTED_GUEST_ROUTES = {
     ("GET", "/social/blocks"),
     ("GET", "/calls/policy"),
     ("PUT", "/calls/policy"),
+    # Calls (C1c). /calls/keys and /calls/config need no login at all.
+    ("GET", "/calls"),
+    ("POST", "/calls"),
+    ("GET", "/calls/{call_id}"),
+    ("GET", "/calls/keys"),
+    ("GET", "/calls/config"),
+    ("POST", "/calls/{call_id}/accept"),
+    ("POST", "/calls/{call_id}/decline"),
+    ("POST", "/calls/{call_id}/leave"),
+    ("POST", "/calls/{call_id}/token"),
 }
 
 

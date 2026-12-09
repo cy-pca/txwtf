@@ -3726,6 +3726,16 @@ async def compute_user_status(
     if not await has_active_sessions(session, user.id):
         return UserStatus.OFFLINE.value
 
+    # In a call, with the in_call setting "busy": busy while it lasts, unless
+    # the user set invisible or dnd (CALLS_AND_GUESTS.md section 3).
+    try:
+        from txwtf.core.call_presence import shows_busy
+
+        if await shows_busy(session, user):
+            return UserStatus.BUSY.value
+    except Exception:
+        logger.exception("Could not check call presence for user %s", user.id)
+
     # Check for AWAY based on last activity
     away_timeout = await get_away_timeout_minutes(session)
     if user.last_activity:

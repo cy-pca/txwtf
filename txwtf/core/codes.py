@@ -342,6 +342,16 @@ ErrorCode = IntEnum(
         "GuestNotAllowed",
         "GuestLoginRefused",
         "GuestsDisabled",
+        # Calls, C1c of docs/roadmap/CALLS_AND_GUESTS.md (appended to preserve
+        # values). CallUnavailable: a call refused as a whole, for whatever
+        # reason (the caller is never told which). CallFull: past
+        # calls.max_members. CallEnded: answering a call that has ended or no
+        # longer rings this member. CallBusy: accepting while in another call.
+        "CallUnavailable",
+        "CallNotFound",
+        "CallFull",
+        "CallEnded",
+        "CallBusy",
     ],
 )
 

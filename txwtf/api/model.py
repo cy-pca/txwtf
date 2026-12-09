@@ -1421,6 +1421,13 @@ class UserStatusResponse(SQLModel):
         default=None, description="User-set status override (only visible to self)"
     )
     last_activity: Optional[datetime] = None
+    in_call: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the user is in a call: shown to the user and, under their "
+            "in_call setting 'mutuals', to their mutual follows; null otherwise"
+        ),
+    )
 
 
 # ==================== Email Settings ====================

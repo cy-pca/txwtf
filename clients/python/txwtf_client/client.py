@@ -205,6 +205,7 @@ class TxwtfClient:
         self.monetization: "MonetizationAPI" = MonetizationAPI(self)
         self.admin_mail: "AdminMailAPI" = AdminMailAPI(self)
         self.guest: "GuestAPI" = GuestAPI(self)
+        self.calls: "CallsAPI" = CallsAPI(self)
         self.ws: WebSocketClient = WebSocketClient(self)
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -1467,6 +1468,82 @@ class GuestAPI:
         return await self.merge(
             guest_token, issued["challenge"], self.b64url(signature)
         )
+
+
+class CallsAPI:
+    """Calls: ring a conversation, answer, and get relay tokens.
+
+    The media goes through the relay beside the instance (``relay_url``), end
+    to end encrypted by the client; the token from :meth:`accept` or
+    :meth:`token` admits this device to the call's room there. Ringing and
+    the rest arrive as ``call.*`` events on the user's ``events.user.<id>``.
+    """
+
+    def __init__(self, client: TxwtfClient):
+        self.client: TxwtfClient = client
+
+    async def config(self) -> Dict[str, Any]:
+        """``{enabled, allow_anonymous, relay_url, max_members}``; no login."""
+        return await self.client.request("GET", "/calls/config")
+
+    async def keys(self) -> Dict[str, Any]:
+        """The call-signing public keys, a JWK Set; no login."""
+        return await self.client.request("GET", "/calls/keys")
+
+    async def start(self, conversation_id: int, video: bool = False) -> Dict[str, Any]:
+        """Start a call in a conversation (or get its live one) and ring it."""
+        return await self.client.request(
+            "POST", "/calls", json={"conversation_id": conversation_id, "video": video}
+        )
+
+    async def list(self, live: bool = False, limit: int = 50) -> Dict[str, Any]:
+        """``{calls: [...]}``: live ones, or the most recent."""
+        params: Dict[str, Any] = {"limit": limit}
+        if live:
+            params["live"] = 1
+        return await self.client.request("GET", "/calls", params=params)
+
+    async def get(self, call_id: str) -> Dict[str, Any]:
+        return await self.client.request("GET", f"/calls/{quote(call_id)}")
+
+    async def accept(
+        self, call_id: str, device_key: str, media: str = "audio"
+    ) -> Dict[str, Any]:
+        """Accept on this device: ``{call, token, relay_url, expires}``.
+        ``device_key`` is the device's key for the relay, base64url."""
+        return await self.client.request(
+            "POST",
+            f"/calls/{quote(call_id)}/accept",
+            json={"device_key": device_key, "media": media},
+        )
+
+    async def decline(self, call_id: str) -> Dict[str, Any]:
+        return await self.client.request("POST", f"/calls/{quote(call_id)}/decline")
+
+    async def leave(self, call_id: str) -> Dict[str, Any]:
+        return await self.client.request("POST", f"/calls/{quote(call_id)}/leave")
+
+    async def token(
+        self, call_id: str, device_key: str, media: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """A new token for a call this user is still in."""
+        body: Dict[str, Any] = {"device_key": device_key}
+        if media is not None:
+            body["media"] = media
+        return await self.client.request(
+            "POST", f"/calls/{quote(call_id)}/token", json=body
+        )
+
+    async def policy(self) -> Dict[str, Any]:
+        """This user's call and DM rules."""
+        return await self.client.request("GET", "/calls/policy")
+
+    async def set_policy(self, **changes: Any) -> Dict[str, Any]:
+        """Set any of ``from`` (pass ``from_``), ``anonymous``,
+        ``countries_mode``, ``countries``, ``in_call`` and ``dms``."""
+        if "from_" in changes:
+            changes["from"] = changes.pop("from_")
+        return await self.client.request("PUT", "/calls/policy", json=changes)
 
 
 class SiteAPI:

@@ -42,6 +42,9 @@ async def _channels():
         "user_status": lambda: events.emit_user_status_event(
             _USER_ID, "someone", "offline", "online"
         ),
+        "call": lambda: events.emit_call_event(
+            events.EventType.CALL_RINGING, _USER_ID, {}
+        ),
         "bank": lambda: events.emit_bank_event(
             events.EventType.BANK_BALANCE_CHANGED, _USER_ID, {}
         ),
