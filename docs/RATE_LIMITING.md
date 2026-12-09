@@ -207,10 +207,11 @@ off instead of hammering:
 **This is the part that decides whether the limiter works at all.**
 
 Requests are charged to an address resolved by
-`txwtf.core.ratelimit.client_identity`. It deliberately does **not** use
-`txwtf.core.remote_addr`, which takes the *left-most* `X-Forwarded-For` entry.
-That entry is whatever the client sent, so a caller can rotate a forged header
-per request and evade every limit. It is also wrong for this repo's nginx
+`txwtf.core.ratelimit.client_identity`. The same function resolves the address
+in the request log, the country policy, and `txwtf.core.remote_addr` (session
+and last-login records, system logs). It never takes the *left-most*
+`X-Forwarded-For` entry: that entry is whatever the client sent, so a caller
+could rotate a forged header per request. It is also wrong for this repo's nginx
 configs, which use `$proxy_add_x_forwarded_for` — that **appends** the observed
 peer, making the real client the *right-most* entry.
 

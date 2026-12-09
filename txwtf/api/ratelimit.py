@@ -11,7 +11,7 @@ Keying
 
 Requests are charged to the client address resolved by
 :func:`txwtf.core.ratelimit.client_identity` (trusted-proxy aware — see the
-note there about why ``remote_addr`` must not be used for this).
+note there on why the left-most ``X-Forwarded-For`` entry is never used).
 
 Auth endpoints are *additionally* charged to the submitted identifier
 (username/email). A botnet with thousands of addresses defeats a purely

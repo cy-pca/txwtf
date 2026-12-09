@@ -281,13 +281,13 @@ def _is_trusted(addr: str, nets: Tuple[ipaddress._BaseNetwork, ...]) -> bool:
 def client_identity(peer: Optional[str], forwarded_for: Optional[str]) -> str:
     """Resolve the address to charge a request to.
 
-    This is NOT :func:`txwtf.core.remote_addr`. That helper takes the
-    *left-most* ``X-Forwarded-For`` entry, which is fine for logging but fatal
-    for rate limiting: the left-most entry is whatever the client sent, so a
-    caller can rotate a forged header per request and evade every limit. Worse,
-    the nginx configs in this repo use ``$proxy_add_x_forwarded_for``, which
-    *appends* the observed peer to whatever the client supplied — so the real
-    client address is the right-most entry, not the first.
+    Every consumer of a client address uses this rule: the rate limiter, the
+    request log, the country policy, and :func:`txwtf.core.remote_addr` (login
+    and session records, system logs). The left-most ``X-Forwarded-For`` entry
+    is whatever the client sent, and the nginx configs in this repo use
+    ``$proxy_add_x_forwarded_for``, which *appends* the observed peer to
+    whatever the client supplied, so the real client address is the right-most
+    entry, not the first.
 
     The rule here: only consider ``X-Forwarded-For`` at all when the immediate
     peer is a trusted proxy, then walk the chain right-to-left and take the
