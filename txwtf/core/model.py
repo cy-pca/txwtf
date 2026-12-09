@@ -745,7 +745,7 @@ class OIDCDeviceAuthorization(SystemObject, table=True):
 
 
 class OIDCSigningKey(SystemObject, table=True):
-    """An RSA signing key for ID tokens, one row per ``kid``.
+    """A signing key, one row per ``kid``: RSA for ID tokens, Ed25519 for calls.
 
     Rotation needs more than one key alive at a time: an ID token signed by the
     outgoing key must keep verifying until it expires, and relying parties
@@ -755,6 +755,12 @@ class OIDCSigningKey(SystemObject, table=True):
     ``retired_time`` marks when a key stopped signing; it remains in the JWKS
     until ``expires_time``, after which it is no longer published and may be
     deleted.
+
+    ``purpose`` says what a key signs: ``oidc`` (RS256 ID tokens, published at
+    ``/.well-known/jwks.json``) or ``calls`` (EdDSA call tokens, published at
+    ``/calls/keys``; docs/roadmap/CALLS_AND_GUESTS.md, C1e). A calls key signs
+    nothing before ``not_before``, so a relay's copy of the key set has caught
+    up by the time it does; its predecessor's ``retired_time`` is that moment.
     """
 
     __tablename__ = "oidc_signing_key"
@@ -762,6 +768,14 @@ class OIDCSigningKey(SystemObject, table=True):
     kid: str = Field(index=True, unique=True, sa_type=String(64), max_length=64)
     private_pem: str = Field(sa_type=Text())
     algorithm: str = Field(default="RS256", sa_type=String(16), max_length=16)
+    purpose: str = Field(
+        default="oidc",
+        sa_column=Column(String(16), nullable=False, server_default="oidc", index=True),
+    )
+    # NULL: signs from creation.
+    not_before: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     created_time: Optional[datetime] = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
     )
