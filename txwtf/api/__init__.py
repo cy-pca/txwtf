@@ -16,7 +16,7 @@ from sqlalchemy import inspect as sa_inspect
 from decouple import config
 
 from fastapi import APIRouter, FastAPI, Body, Depends, HTTPException, Request, Header
-from fastapi import Response
+from fastapi import Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
@@ -6238,6 +6238,20 @@ def get_logs_router(
         limit: int = 50,
         offset: int = 0,
         order_desc: bool = True,
+        start_time: Annotated[
+            Optional[datetime],
+            Query(
+                alias="from",
+                description="Only entries at or after this time (ISO 8601).",
+            ),
+        ] = None,
+        end_time: Annotated[
+            Optional[datetime],
+            Query(
+                alias="to",
+                description="Only entries before this time (ISO 8601).",
+            ),
+        ] = None,
         token_payload: Annotated[
             JWTBearer, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
         ] = None,
@@ -6252,6 +6266,8 @@ def get_logs_router(
                     limit=limit,
                     offset=offset,
                     order_desc=order_desc,
+                    start_time=start_time,
+                    end_time=end_time,
                 )
                 # Resolve usernames for all entries
                 user_ids = set(e.user_id for e in entries if e.user_id is not None)
