@@ -1,0 +1,432 @@
+"""
+Call signalling (C1c of docs/roadmap/CALLS_AND_GUESTS.md).
+
+Ring, accept on one device and ``answered_elsewhere`` on the other, decline,
+the ring timeout (missed, then ``no_answer``), busy, ``CallFull`` in a group of
+ten, leaving down to one member, ``blocked_present``, and ``in_call`` seen by a
+mutual follow but not by others, or as busy. Events are captured where
+``emit_event`` publishes them.
+"""
+
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import jwt
+from asgi_lifespan import LifespanManager
+
+from tests.test_call_tokens import VECTOR_DK
+from tests.test_guests import GuestAppCase, _bearer, get_client
+from txwtf.core import calls, set_setting
+from txwtf.core import events as events_mod
+from txwtf.core import federation as fed
+from txwtf.core.content_retention import _as_root
+from txwtf.core.db import SYSTEM_USER_ID, get_session
+from txwtf.core.model import Call, CallMember
+
+RELAY = "wss://txwtf.test/relay"
+
+
+class CallCase(GuestAppCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.events = []
+
+        async def capture(event):
+            self.events.append(event)
+
+        patcher = patch.object(events_mod, "emit_event", capture)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def _calls_on(self, **extra):
+        async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+            await fed.set_local_domain(s, "txwtf.test")
+            with _as_root(s):
+                await set_setting(s, "calls", "relay_url", RELAY)
+                for key, value in extra.items():
+                    await set_setting(s, "calls", key, str(value))
+
+    def _sent(self, event_type, user_id=None):
+        return [
+            e
+            for e in self.events
+            if e.event_type == event_type
+            and (user_id is None or e.target_user_ids == [user_id])
+        ]
+
+    async def _users(self, ac, n):
+        return [await self._register(ac) for _ in range(n)]
+
+    async def _dm(self, ac, token, other):
+        resp = await ac.post(
+            "/social/dm/conversations",
+            params={"other_user_id": other},
+            headers=_bearer(token),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()["id"]
+
+    async def _group(self, ac, token, others):
+        resp = await ac.post(
+            "/social/dm/conversations/group",
+            json={"participant_ids": others, "name": "g"},
+            headers=_bearer(token),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()["id"]
+
+    async def _start(self, ac, token, conv, video=False, expect=200):
+        resp = await ac.post(
+            "/calls",
+            json={"conversation_id": conv, "video": video},
+            headers=_bearer(token),
+        )
+        self.assertEqual(resp.status_code, expect, resp.text)
+        return resp.json()
+
+    async def _accept(self, ac, token, call_id, media="audio", expect=200):
+        resp = await ac.post(
+            f"/calls/{call_id}/accept",
+            json={"device_key": VECTOR_DK, "media": media},
+            headers=_bearer(token),
+        )
+        self.assertEqual(resp.status_code, expect, resp.text)
+        return resp.json()
+
+    async def _login_again(self, ac, username, password):
+        resp = await ac.post(
+            "/user/login", json={"username": username, "password": password}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()
+
+
+class TestRinging(CallCase):
+    async def test_ring_accept_and_answered_elsewhere(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, b_name, b_pw, b) = await self._users(ac, 2)
+                second = await self._login_again(ac, b_name, b_pw)
+                conv = await self._dm(ac, a, b_id)
+
+                call = await self._start(ac, a, conv, video=True)
+                self.assertTrue(call["created"])
+                self.assertEqual(call["state"], "ringing")
+                ringing = self._sent("call.ringing", b_id)
+                self.assertEqual(len(ringing), 1)
+                data = ringing[0].data
+                self.assertEqual(data["call"], call["id"])
+                self.assertEqual(data["conversation"], conv)
+                self.assertEqual(data["from"]["id"], a_id)
+                self.assertTrue(data["video"])
+                self.assertFalse(data["group"])
+                self.assertEqual(data["expires_in"], 45)
+                self.assertFalse(data["blocked_present"])
+                self.assertEqual(ringing[0].channel, f"events.user.{b_id}")
+                self.assertEqual(ringing[0].category, events_mod.EventCategory.CALL)
+                self.assertEqual(self._sent("call.ringing", a_id), [])
+
+                # Starting again returns the live call.
+                again = await self._start(ac, b, conv)
+                self.assertEqual(again["id"], call["id"])
+                self.assertFalse(again["created"])
+
+                accepted = await self._accept(
+                    ac, second["token"], call["id"], media="video"
+                )
+                self.assertEqual(accepted["relay_url"], RELAY)
+                keys = (await ac.get("/calls/keys")).json()["keys"]
+                header = jwt.get_unverified_header(accepted["token"])
+                jwk = next(k for k in keys if k["kid"] == header["kid"])
+                claims = jwt.decode(
+                    accepted["token"],
+                    jwt.PyJWK(jwk).key,
+                    algorithms=["EdDSA"],
+                    audience=RELAY,
+                    issuer="https://txwtf.test",
+                )
+                self.assertEqual(claims["call"], call["id"])
+                self.assertEqual(claims["sub"], str(b_id))
+                self.assertEqual(claims["media"], "video")
+                self.assertEqual(claims["dk"], VECTOR_DK)
+                self.assertEqual(claims["max"], 8)
+
+                elsewhere = self._sent("call.answered_elsewhere", b_id)
+                self.assertEqual(len(elsewhere), 1)
+                self.assertEqual(elsewhere[0].data["state"], "accepted")
+                self.assertEqual(elsewhere[0].data["session"], second["session_uuid"])
+                updated = self._sent("call.updated", a_id)
+                self.assertEqual(updated[-1].data["state"], "active")
+
+                live = await ac.get("/calls", params={"live": 1}, headers=_bearer(b))
+                self.assertEqual([c["id"] for c in live.json()["calls"]], [call["id"]])
+                # The caller gets a token through /token.
+                tok = await ac.post(
+                    f"/calls/{call['id']}/token",
+                    json={"device_key": VECTOR_DK},
+                    headers=_bearer(a),
+                )
+                self.assertEqual(tok.status_code, 200, tok.text)
+
+                # Leaving down to one member ends it.
+                left = await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(b))
+                self.assertEqual(left.status_code, 200, left.text)
+                self.assertEqual(left.json()["state"], "ended")
+                self.assertEqual(left.json()["end_reason"], "hangup")
+                ended = self._sent("call.ended", a_id)
+                self.assertEqual(
+                    ended[-1].data, {"call": call["id"], "reason": "hangup"}
+                )
+                gone = await ac.post(
+                    f"/calls/{call['id']}/token",
+                    json={"device_key": VECTOR_DK},
+                    headers=_bearer(a),
+                )
+                self.assertEqual(gone.status_code, 409, gone.text)
+
+    async def test_decline_and_refusals(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c) = await self._users(
+                    ac, 3
+                )
+                conv = await self._dm(ac, a, b_id)
+                # No relay set: calls are off.
+                off = await self._start(ac, a, conv, expect=403)
+                self.assertIn("CallUnavailable", json.dumps(off))
+                config = (await ac.get("/calls/config")).json()
+                self.assertFalse(config["enabled"])
+
+                await self._calls_on()
+                config = (await ac.get("/calls/config")).json()
+                self.assertEqual(
+                    config,
+                    {
+                        "enabled": True,
+                        "allow_anonymous": True,
+                        "relay_url": RELAY,
+                        "max_members": 8,
+                    },
+                )
+                site = (await ac.get("/social/site-info")).json()
+                self.assertEqual(site["calls"], config)
+
+                # Not in the conversation; a block either way.
+                await self._start(ac, c, conv, expect=403)
+                ac_conv = await self._dm(ac, a, c_id)
+                r = await ac.post(f"/social/block/{a_id}", headers=_bearer(c))
+                self.assertEqual(r.status_code, 200, r.text)
+                await self._start(ac, a, ac_conv, expect=403)
+                await self._start(ac, c, ac_conv, expect=403)
+                self.assertEqual(self._sent("call.ringing"), [])
+
+                call = await self._start(ac, a, conv)
+                other = await ac.get(f"/calls/{call['id']}", headers=_bearer(c))
+                self.assertEqual(other.status_code, 404, other.text)
+                declined = await ac.post(
+                    f"/calls/{call['id']}/decline", headers=_bearer(b)
+                )
+                self.assertEqual(declined.status_code, 200, declined.text)
+                self.assertEqual(declined.json()["state"], "ended")
+                self.assertEqual(declined.json()["end_reason"], "declined")
+                self.assertEqual(
+                    self._sent("call.answered_elsewhere", b_id)[-1].data["state"],
+                    "declined",
+                )
+                self.assertEqual(
+                    self._sent("call.ended", a_id)[-1].data["reason"], "declined"
+                )
+
+    async def test_missed_then_no_answer_and_busy(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c) = await self._users(
+                    ac, 3
+                )
+                ab = await self._dm(ac, a, b_id)
+                call = await self._start(ac, a, ab)
+                async with get_session(self._app._engine) as s:
+                    # Not yet: 30 s in.
+                    early = datetime.now(timezone.utc) + timedelta(seconds=30)
+                    self.assertEqual((await calls.sweep(s, early))["missed"], 0)
+                    late = datetime.now(timezone.utc) + timedelta(seconds=46)
+                    swept = await calls.sweep(s, late)
+                self.assertEqual(swept, {"missed": 1, "ended": 1})
+                view = (await ac.get(f"/calls/{call['id']}", headers=_bearer(a))).json()
+                self.assertEqual(view["state"], "ended")
+                self.assertEqual(view["end_reason"], "no_answer")
+                self.assertEqual(
+                    [m["state"] for m in view["members"] if m["id"] == b_id], ["missed"]
+                )
+
+                # B in a call with A; C rings B: B is busy and isn't rung.
+                call = await self._start(ac, a, ab)
+                await self._accept(ac, b, call["id"])
+                bc = await self._dm(ac, c, b_id)
+                self.events.clear()
+                busy = await self._start(ac, c, bc)
+                self.assertEqual(self._sent("call.ringing"), [])
+                self.assertEqual(busy["state"], "ended")
+                async with get_session(self._app._engine) as s:
+                    member = await calls.member(s, busy["id"], b_id)
+                self.assertEqual(member.state, "busy")
+                # A caller in a call can't start another (409 CallBusy).
+                ac_conv = await self._dm(ac, a, c_id)
+                again = await self._start(ac, a, ac_conv, expect=409)
+                self.assertIn("CallBusy", json.dumps(again))
+
+
+class TestGroupCalls(CallCase):
+    async def test_call_full_in_a_group_of_ten_and_leaving(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                users = await self._users(ac, 10)
+                a_id, _, _, a = users[0]
+                grp = await self._group(ac, a, [u[0] for u in users[1:]])
+                call = await self._start(ac, a, grp)
+                self.assertEqual(len(self._sent("call.ringing")), 9)
+                for _, _, _, token in users[1:8]:
+                    await self._accept(ac, token, call["id"])
+                full = await self._accept(ac, users[8][3], call["id"], expect=409)
+                self.assertIn("CallFull", json.dumps(full))
+                # A group call goes on while two or more are in it.
+                for _, _, _, token in users[1:7]:
+                    r = await ac.post(
+                        f"/calls/{call['id']}/leave", headers=_bearer(token)
+                    )
+                    self.assertEqual(r.json()["state"], "active", r.text)
+                r = await ac.post(
+                    f"/calls/{call['id']}/leave", headers=_bearer(users[7][3])
+                )
+                # Two members still ringing keep it alive with the caller.
+                self.assertEqual(r.json()["state"], "active", r.text)
+                for _, _, _, token in users[8:]:
+                    await ac.post(
+                        f"/calls/{call['id']}/decline", headers=_bearer(token)
+                    )
+                view = (await ac.get(f"/calls/{call['id']}", headers=_bearer(a))).json()
+                self.assertEqual(view["state"], "ended")
+                self.assertEqual(view["end_reason"], "hangup")
+
+    async def test_blocked_present(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c) = await self._users(
+                    ac, 3
+                )
+                grp = await self._group(ac, a, [b_id, c_id])
+                r = await ac.post(f"/social/block/{c_id}", headers=_bearer(b))
+                self.assertEqual(r.status_code, 200, r.text)
+                await self._start(ac, a, grp)
+                self.assertTrue(
+                    self._sent("call.ringing", b_id)[0].data["blocked_present"]
+                )
+                self.assertFalse(
+                    self._sent("call.ringing", c_id)[0].data["blocked_present"]
+                )
+
+
+class TestInCall(CallCase):
+    async def _follow(self, ac, token, other):
+        r = await ac.post(
+            "/social/follow", json={"user_id": other}, headers=_bearer(token)
+        )
+        self.assertIn(r.status_code, (200, 201), r.text)
+
+    async def test_mutuals_see_in_a_call_and_busy_hides_it(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (
+                    (a_id, a_name, _, a),
+                    (b_id, _, _, b),
+                    (c_id, _, _, c),
+                    (
+                        d_id,
+                        _,
+                        _,
+                        d,
+                    ),
+                ) = await self._users(ac, 4)
+                await self._follow(ac, a, b_id)
+                await self._follow(ac, b, a_id)
+                await self._follow(ac, c, a_id)  # one way only
+                await ac.post("/user/heartbeat", headers=_bearer(a))
+                conv = await self._dm(ac, a, d_id)
+                call = await self._start(ac, a, conv)
+                await self._accept(ac, d, call["id"])
+
+                seen = await ac.get(f"/user/{a_name}/status", headers=_bearer(b))
+                self.assertTrue(seen.json()["in_call"], seen.text)
+                unseen = await ac.get(f"/user/{a_name}/status", headers=_bearer(c))
+                self.assertIsNone(unseen.json()["in_call"], unseen.text)
+                mine = await ac.get("/user/status", headers=_bearer(a))
+                self.assertTrue(mine.json()["in_call"])
+                told = self._sent("user.in_call", b_id)
+                self.assertTrue(told and told[-1].data["in_call"])
+                self.assertEqual(self._sent("user.in_call", c_id), [])
+                await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(a))
+                self.assertFalse(self._sent("user.in_call", b_id)[-1].data["in_call"])
+
+                # With in_call "busy", nobody sees it and the status is busy.
+                r = await ac.put(
+                    "/calls/policy", json={"in_call": "busy"}, headers=_bearer(a)
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                self.events.clear()
+                call = await self._start(ac, a, conv)
+                await self._accept(ac, d, call["id"])
+                seen = await ac.get(f"/user/{a_name}/status", headers=_bearer(b))
+                self.assertIsNone(seen.json()["in_call"], seen.text)
+                self.assertEqual(seen.json()["status"], "busy")
+                self.assertEqual(self._sent("user.in_call"), [])
+                await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(a))
+                after = await ac.get(f"/user/{a_name}/status", headers=_bearer(b))
+                self.assertNotEqual(after.json()["status"], "busy")
+
+
+class TestGuestCalls(CallCase):
+    async def test_a_guest_rings_and_gets_a_guest_token(self):
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                a_id, _, _, a = (await self._users(ac, 1))[0]
+                _, _, signed = await self._sign_in(ac)
+                g_id, g = signed.json()["user"]["id"], signed.json()["token"]
+                conv = await self._dm(ac, g, a_id)
+                call = await self._start(ac, g, conv)
+                self.assertTrue(
+                    self._sent("call.ringing", a_id)[0].data["from"]["guest"]
+                )
+                await self._accept(ac, a, call["id"])
+                tok = await ac.post(
+                    f"/calls/{call['id']}/token",
+                    json={"device_key": VECTOR_DK},
+                    headers=_bearer(g),
+                )
+                self.assertEqual(tok.status_code, 200, tok.text)
+                claims = jwt.decode(
+                    tok.json()["token"], options={"verify_signature": False}
+                )
+                self.assertTrue(claims["sub"].startswith("guest:g"))
+                self.assertTrue(claims["guest"])
+                # Its own rules route still answers (not taken for a call id).
+                policy = await ac.get("/calls/policy", headers=_bearer(g))
+                self.assertEqual(policy.status_code, 200, policy.text)
+
+            # Removing the guest removes its calls too.
+            from txwtf.core import guests
+
+            async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+                self.assertTrue(await guests.remove_guest(s, g_id))
+                self.assertIsNone(await s.get(Call, call["id"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

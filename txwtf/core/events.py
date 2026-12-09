@@ -79,6 +79,7 @@ class EventCategory(str, Enum):
     ADMIN = "admin"  # Administrative events
     STREAM = "stream"  # User-created stream events
     SOCIAL = "social"  # Social media events (posts, reactions, follows, DMs)
+    CALL = "call"  # Calls: ringing, answering, ending (CALLS_AND_GUESTS.md)
 
 
 class EventType(str, Enum):
@@ -193,6 +194,16 @@ class EventType(str, Enum):
     # File upload events
     FILE_UPLOADED = "social.file_uploaded"
     FILE_DELETED = "social.file_deleted"
+
+    # Call events (docs/roadmap/CALLS_AND_GUESTS.md, C1c), each sent on the
+    # member's own events.user.<id> so every device of the member gets it.
+    CALL_RINGING = "call.ringing"
+    CALL_UPDATED = "call.updated"
+    CALL_ANSWERED_ELSEWHERE = "call.answered_elsewhere"
+    CALL_ENDED = "call.ended"
+    # Someone a user follows mutually joined or left a call (their in_call
+    # setting permitting).
+    USER_IN_CALL = "user.in_call"
 
 
 # =============================================================================
@@ -1042,6 +1053,29 @@ async def emit_user_status_event(
             "old_status": old_status,
             "new_status": new_status,
         },
+    )
+    await emit_event(event)
+
+
+async def emit_call_event(
+    event_type: EventType,
+    user_id: int,
+    data: Dict[str, Any],
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Send a call event to one user, on their own ``events.user.<id>``.
+
+    Every device of the user subscribed to its user channel gets it; nobody
+    else does (``target_user_ids`` is the user alone).
+    """
+    event = TxEvent(
+        event_type=event_type,
+        category=EventCategory.CALL,
+        channel=f"events.user.{user_id}",
+        user_id=user_id,
+        target_user_ids=[user_id],
+        data=data,
+        metadata=metadata or {},
     )
     await emit_event(event)
 

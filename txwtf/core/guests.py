@@ -63,6 +63,8 @@ from txwtf.core.defaults import (
 from txwtf.core.errors import GuestError, SettingsError
 from txwtf.core.model import (
     AuthorizedSession,
+    Call,
+    CallMember,
     Conversation,
     ConversationParticipant,
     DirectMessage,
@@ -855,6 +857,11 @@ async def merge_guest(
             ).first()
             if target is not None:
                 await _move_messages(session, conv.id, target.id, guest_id_, account_id)
+                await session.exec(
+                    sa_update(Call)
+                    .where(Call.conversation_id == conv.id)
+                    .values(conversation_id=target.id)
+                )
                 if conv.last_message_at is not None and (
                     target.last_message_at is None
                     or _aware(conv.last_message_at) > _aware(target.last_message_at)
@@ -908,6 +915,29 @@ async def merge_guest(
                 account_id,
             )
         await session.flush()
+
+        # Its calls: the account takes its place, unless it was in the call
+        # too (then the guest's part goes with it below).
+        await session.exec(
+            sa_update(Call)
+            .where(Call.creator_id == guest_id_)
+            .values(creator_id=account_id)
+        )
+        in_calls = set(
+            (
+                await session.exec(
+                    select(CallMember.call_id).where(CallMember.user_id == account_id)
+                )
+            ).all()
+        )
+        for part in (
+            await session.exec(
+                select(CallMember).where(CallMember.user_id == guest_id_)
+            )
+        ).all():
+            if part.call_id not in in_calls:
+                part.user_id = account_id
+                session.add(part)
 
         # The guest's reactions follow its messages; a duplicate of one the
         # account already made goes with the guest below.
@@ -1042,7 +1072,7 @@ _KEEP_IF_OWNS = {
 }
 # Tables other rows depend on that remove_guest clears itself (conversations
 # and their messages) before the general pass.
-_HANDLED_PARENTS = {"conversation", "directmessage", "encrypted_message"}
+_HANDLED_PARENTS = {"conversation", "directmessage", "encrypted_message", "call"}
 
 
 def _references_to_user() -> List[Tuple[Any, Any]]:
@@ -1080,12 +1110,24 @@ async def _delete_messages(session: AsyncSession, dm_ids: List[int]) -> None:
     )
 
 
+async def _delete_calls(session: AsyncSession, where) -> None:
+    """Delete the calls matching ``where``, with their members."""
+    ids = list((await session.exec(select(Call.id).where(where))).all())
+    if not ids:
+        return
+    await session.exec(sa_delete(CallMember).where(col(CallMember.call_id).in_(ids)))
+    await session.exec(sa_delete(Call).where(col(Call.id).in_(ids)))
+
+
 async def _delete_one_to_one(
     session: AsyncSession, conv_id: int, guest_id_: int
 ) -> None:
-    """Delete a guest's 1:1 conversation. The guest's messages go with their
-    files; the other side's messages go, but its files stay its own."""
+    """Delete a guest's 1:1 conversation, with its calls. The guest's messages
+    go with their files; the other side's messages go, but its files stay its
+    own."""
     from txwtf.core.social import _hard_delete_dms
+
+    await _delete_calls(session, Call.conversation_id == conv_id)
 
     rows = (
         await session.exec(
@@ -1237,6 +1279,8 @@ async def _remove_guest_rows(session: AsyncSession, guest: User) -> Optional[Lis
     for conv in (await session.exec(_one_to_one_of(user_id))).all():
         await _delete_one_to_one(session, conv.id, user_id)
     await _leave_groups(session, guest)
+    # Group calls it started (its part in others' calls goes below).
+    await _delete_calls(session, Call.creator_id == user_id)
     for leftover in (
         select(Conversation.id).where(Conversation.creator_id == user_id),
         select(DirectMessage.id).where(DirectMessage.sender_id == user_id),

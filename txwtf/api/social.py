@@ -1209,6 +1209,18 @@ def create_social_router(
         login_hero_file_url: Optional[str] = None
         login_hero_url: Optional[str] = None
         default_theme: Optional[str] = None
+        # As GET /calls/config: {enabled, allow_anonymous, relay_url,
+        # max_members} (CALLS_AND_GUESTS.md).
+        calls: Optional[Dict[str, Any]] = None
+
+    async def _calls_config(session) -> Dict[str, Any]:
+        from txwtf.core.calls import call_settings
+
+        settings = await call_settings(session)
+        return {
+            k: settings[k]
+            for k in ("enabled", "allow_anonymous", "relay_url", "max_members")
+        }
 
     @router.get(
         "/site-info",
@@ -1300,6 +1312,7 @@ def create_social_router(
                     login_hero_file_url=login_hero_file_url,
                     login_hero_url=login_hero_url,
                     default_theme=default_theme,
+                    calls=await _calls_config(session),
                 )
 
     @router.get(

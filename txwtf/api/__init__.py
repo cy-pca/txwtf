@@ -308,6 +308,7 @@ from txwtf.api.country_policy import (
 )
 from txwtf.api.ratelimit import RateLimitMiddleware
 from txwtf.api.guests import guest_merge_offer, guest_refused, guest_route_allowed
+from txwtf.core.call_presence import in_call_for_viewer
 from txwtf.core.retention import (
     RETENTION_DATA_TYPES,
     get_retention_setting,
@@ -1785,6 +1786,7 @@ def get_user_router(
                     status=user.status or "offline",
                     manual_status=user.manual_status,
                     last_activity=user.last_activity,
+                    in_call=await in_call_for_viewer(session, user, user.id),
                 )
 
     @router.put(
@@ -1861,6 +1863,15 @@ def get_user_router(
                     status=public_status,
                     manual_status=None,  # Don't expose others' manual status
                     last_activity=None,  # Don't expose others' last activity
+                    # Only for a mutual follow, and only if the user lets
+                    # mutuals see it (CALLS_AND_GUESTS.md section 3).
+                    in_call=(
+                        None
+                        if public_status == "offline"
+                        else await in_call_for_viewer(
+                            session, user, token_payload["user_id"]
+                        )
+                    ),
                 )
 
     @router.post(
@@ -7413,6 +7424,8 @@ def create_app(
         stop_content_retention_job,
         start_guest_idle_job,
         stop_guest_idle_job,
+        start_call_sweep_job,
+        stop_call_sweep_job,
         start_monetization_payout_job,
         stop_monetization_payout_job,
         start_federation_outbox_job,
@@ -7830,6 +7843,15 @@ def create_app(
                 await start_guest_idle_job(engine, interval_seconds=guest_idle_interval)
             )
 
+            # Start the call sweep (CALLS_AND_GUESTS.md, C1c): rings that ran
+            # out, and calls nobody answered.
+            call_sweep_interval = int(
+                config("TXWTF_CALL_SWEEP_JOB_INTERVAL", default="5")
+            )
+            _gate(
+                await start_call_sweep_job(engine, interval_seconds=call_sweep_interval)
+            )
+
             # Start monetization revenue-share payout job (POST_TYPES feature 16)
             monetization_interval = int(
                 config("TXWTF_MONETIZATION_JOB_INTERVAL", default="3600")
@@ -7967,6 +7989,9 @@ def create_app(
 
             # Stop the guest idle-removal job
             await stop_guest_idle_job()
+
+            # Stop the call sweep
+            await stop_call_sweep_job()
 
             # Stop monetization payout job
             await stop_monetization_payout_job()

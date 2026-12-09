@@ -649,6 +649,69 @@ async def stop_guest_idle_job() -> None:
         _guest_idle_job_manager = None
 
 
+# ==================== Call Sweep Job ====================
+
+
+class CallSweepJobManager(BaseJobManager):
+    """Every 5 s: members who haven't answered within ``calls.ring_seconds``
+    are missed, and calls nobody accepted end ``no_answer``
+    (CALLS_AND_GUESTS.md, C1c). The rows are the truth, so any worker may
+    run it."""
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 5,
+        initial_delay_seconds: int = 5,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="call_sweep",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+            # Every 5 s: only failures go to the system log.
+            quiet=True,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core.calls import sweep
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            return await sweep(session)
+
+
+_call_sweep_job_manager: Optional[CallSweepJobManager] = None
+
+
+async def start_call_sweep_job(
+    engine: AsyncEngine, interval_seconds: int = 5
+) -> CallSweepJobManager:
+    """Start the global call sweep job manager."""
+    global _call_sweep_job_manager
+
+    if _call_sweep_job_manager is not None:
+        await _call_sweep_job_manager.stop()
+    _call_sweep_job_manager = CallSweepJobManager(
+        engine, interval_seconds=interval_seconds
+    )
+    await _call_sweep_job_manager.start()
+    return _call_sweep_job_manager
+
+
+async def stop_call_sweep_job() -> None:
+    """Stop the global call sweep job manager."""
+    global _call_sweep_job_manager
+
+    if _call_sweep_job_manager is not None:
+        await _call_sweep_job_manager.stop()
+        _call_sweep_job_manager = None
+
+
 # ==================== Monetization Payout Job ====================
 
 

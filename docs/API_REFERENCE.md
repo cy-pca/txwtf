@@ -1251,6 +1251,49 @@ per-account scoped.
 
 ---
 
+## Call Endpoints
+
+Audio and video calls ([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md)).
+A call belongs to a conversation and is rung to its other members' devices
+over `/ws/events`. The media goes through the arisrv relay beside the instance
+(`relay_url`), end-to-end encrypted by the clients; TX.WTF only rings, and
+signs a short-lived token for each member who accepts.
+
+| Route | Does |
+|---|---|
+| `POST /calls {conversation_id, video}` | Starts a call and rings the conversation's other members; a live call there is returned as it is (`created: false`). `403 CallUnavailable` when refused as a whole, whatever the reason |
+| `GET /calls?live=1` | The caller's live calls (without `live`, its recent ones) |
+| `GET /calls/{id}` | A call the caller is a member of (`404` otherwise) |
+| `POST /calls/{id}/accept {device_key, media}` | Accepts on this device: `{call, token, relay_url, expires}`. `device_key` is the device's key for the relay (libcvc `relay-device-key`), `media` `audio` or `video`. `409 CallFull` past `calls.max_members` |
+| `POST /calls/{id}/decline` | Declines on every device |
+| `POST /calls/{id}/leave` | Leaves; the call ends when fewer than two members are left in it |
+| `POST /calls/{id}/token {device_key}` | A new token for a member still in the call |
+| `GET /calls/keys` | The call-signing public keys, a JWK Set. No login |
+| `GET /calls/config` | `{enabled, allow_anonymous, relay_url, max_members}`. No login; `/social/site-info` carries the same as `calls` |
+| `GET/PUT /calls/policy` | The user's own call and DM rules (see above) |
+
+A call is `ringing` until someone other than the caller accepts, then
+`active`, then `ended` with a reason: `hangup`, `no_answer`, `declined` or
+`failed`. A member is `ringing`, `accepted`, `declined`, `missed` (no answer
+within `calls.ring_seconds`, 45), `left`, `busy` (already in another live call;
+not rung) or `refused` (not rung). Blocks either way between caller and member
+refuse the member; a 1:1 call with a refused member is `403 CallUnavailable`.
+
+Events (`category: call`), each on the member's own `events.user.<id>`:
+
+- `call.ringing`: `{call, conversation, from: {id, name, guest}, video, group,
+  members, expires_in, blocked_present}`. `blocked_present` is true when the
+  member being rung has blocked someone in the call or rung for it; warn them
+  before they accept.
+- `call.updated`: `{call, state, members: [{id, name, guest, state}]}`.
+- `call.answered_elsewhere`: `{call, state, session}` to a member's devices
+  once the device on session `session` accepted or declined.
+- `call.ended`: `{call, reason}`.
+- `user.in_call`: `{user_id, username, in_call}` to a user's mutual follows
+  when they join or leave a call, if their `in_call` rule is `mutuals`. With
+  `busy`, nobody is told, and their status reads `busy` during the call.
+  `GET /user/{username}/status` carries `in_call` for a mutual (null otherwise).
+
 ## Error Responses
 
 All errors return JSON with a `detail` field:
