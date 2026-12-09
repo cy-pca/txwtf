@@ -820,6 +820,8 @@ async def merge_guest(
     - The guest's blocks move, except one the account already has; and a
       block of the guest becomes a block of the account, so merging can't
       shed one.
+    - Its call and DM rules (``CallPolicy``) move, unless the account has its
+      own.
 
     The caller has checked the guest's device proof (:func:`verify_merge_proof`).
     """
@@ -828,7 +830,7 @@ async def merge_guest(
 
     if not guest.is_guest or account.is_guest or guest.id == account.id:
         raise GuestError(ErrorCode.InvalidInput, "Nothing to merge")
-    moved = {"conversations": 0, "blocks": 0}
+    moved = {"conversations": 0, "blocks": 0, "policy": False}
     guest_name, guest_id_ = guest.username, guest.id
     account_name, account_id = account.username, account.id
 
@@ -965,6 +967,20 @@ async def merge_guest(
             block.blocked_id = account_id
             session.add(block)
             blocked_by.add(block.blocker_id)
+
+        # Its call and DM rules, unless the account has its own.
+        from txwtf.core.model import CallPolicy
+
+        if (
+            await session.get(CallPolicy, guest_id_) is not None
+            and await session.get(CallPolicy, account_id) is None
+        ):
+            await session.exec(
+                sa_update(CallPolicy)
+                .where(CallPolicy.user_id == guest_id_)
+                .values(user_id=account_id)
+            )
+            moved["policy"] = True
         await session.flush()
 
         sessions = await _remove_guest_rows(session, guest)

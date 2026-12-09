@@ -8514,6 +8514,14 @@ def create_app(
         prefix="/guest",
     )
 
+    # Each user's call and DM rules (CALLS_AND_GUESTS.md section 4).
+    from txwtf.api.call_policy import get_call_policy_router
+
+    app.include_router(
+        get_call_policy_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/calls",
+    )
+
     # Calls: the call-signing public keys (CALLS_AND_GUESTS.md, C1e).
     from txwtf.api.calls import get_calls_router
 

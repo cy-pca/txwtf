@@ -63,10 +63,11 @@ GUEST_ROUTES = (
     _route("POST", r"^/social/dm/conversations/[^/]+/leave$"),
     _route("GET POST", r"^/social/dm/messages/[^/]+/reactions$"),
     _route("DELETE", r"^/social/dm/messages/[^/]+/reactions/[^/]+$"),
-    # Blocking.
+    # Blocking, and its own call and DM rules.
     _route("POST DELETE", r"^/social/block/[^/]+$"),
     _route("GET", r"^/social/block/check/[^/]+$"),
     _route("GET", r"^/social/blocks$"),
+    _route("GET PUT", r"^/calls/policy$"),
 )
 
 

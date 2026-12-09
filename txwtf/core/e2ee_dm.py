@@ -464,6 +464,13 @@ async def send_encrypted_message(
                 ErrorCode.GuestNotAllowed, "Guests can't send paid messages"
             )
 
+    # As for a plaintext DM: in a 1:1 conversation, someone the other side
+    # has blocked can read but not send (CALLS_AND_GUESTS.md section 2).
+    from txwtf.core.social import _conversation_refused, blocked_in_conversation
+
+    if await blocked_in_conversation(session, conversation_id, sender_id):
+        raise _conversation_refused()
+
     if not conv.is_encrypted:
         if not auto_encrypt:
             raise E2EEError(

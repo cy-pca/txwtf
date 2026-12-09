@@ -5942,7 +5942,12 @@ async def get_or_create_conversation(
     conv = result.first()
 
     if conv:
+        # An existing conversation stays readable even after a block; sending
+        # in it is what send_direct_message refuses.
         return conv
+
+    if not await may_start_conversation(session, user_id, other_user_id):
+        raise _conversation_refused()
 
     # Create new conversation
     conv = Conversation(
@@ -5998,6 +6003,18 @@ async def create_group_conversation(
         await authorize_database_session(
             session, PermissionCode.SocialConversationCreate
         )
+
+    # A guest can be added to a group DM, but can't create one
+    # (CALLS_AND_GUESTS.md section 2).
+    creator = await session.get(User, creator_id)
+    if creator is not None and creator.is_guest:
+        raise SocialError(
+            ErrorCode.GuestNotAllowed, "Guests can't create group conversations"
+        )
+
+    # Someone who has blocked the creator isn't added.
+    blockers = await _blockers_of(session, creator_id, participant_ids)
+    participant_ids = [u for u in participant_ids if u not in blockers]
 
     if creator_id not in participant_ids:
         participant_ids.append(creator_id)
@@ -6086,6 +6103,11 @@ async def send_direct_message(
         raise SocialError(
             ErrorCode.ConversationAccessDenied, "Not a participant in this conversation"
         )
+
+    # In a 1:1 conversation, someone the other side has blocked can read but
+    # not send (CALLS_AND_GUESTS.md section 2).
+    if await blocked_in_conversation(session, conversation_id, sender_id):
+        raise _conversation_refused()
 
     # Validate content
     if not content or not content.strip():
@@ -7033,9 +7055,11 @@ async def add_group_participants(
     added: List[int] = []
     create_notification = _get_create_notification()
     inviter_name = await _username_for(session, inviter_id)
+    # Someone who has blocked the inviter isn't added.
+    blockers = await _blockers_of(session, inviter_id, user_ids)
 
     for uid in user_ids:
-        if uid == SYSTEM_USER_ID:
+        if uid == SYSTEM_USER_ID or uid in blockers:
             continue
         # Skip users who are already active participants.
         existing = (
@@ -8758,6 +8782,73 @@ async def _emit_dm_event(
 # =============================================================================
 # User Blocking
 # =============================================================================
+
+
+def _conversation_refused() -> SocialError:
+    # One answer for a block and for dms.guests, so it says neither.
+    return SocialError(
+        ErrorCode.ConversationAccessDenied, "You can't message this user"
+    )
+
+
+async def _blockers_of(
+    session: AsyncSession, user_id: int, candidate_ids: List[int]
+) -> Set[int]:
+    """Which of ``candidate_ids`` have blocked ``user_id``."""
+    from txwtf.core.model import UserBlock
+
+    ids = [c for c in set(candidate_ids) if c != user_id]
+    if not ids:
+        return set()
+    rows = (
+        await session.exec(
+            select(UserBlock.blocker_id).where(
+                UserBlock.blocked_id == user_id,
+                col(UserBlock.blocker_id).in_(ids),
+            )
+        )
+    ).all()
+    return set(rows)
+
+
+async def may_start_conversation(
+    session: AsyncSession, starter_id: int, other_id: int
+) -> bool:
+    """Whether ``starter_id`` may start a 1:1 conversation with ``other_id``.
+
+    A block stops the blocked user from starting a conversation with the user
+    who blocked them, and a guest starts one only with someone whose
+    ``dms.guests`` allows it (CALLS_AND_GUESTS.md section 2).
+    """
+    if await is_blocked(session, other_id, starter_id):
+        return False
+    starter = await session.get(User, starter_id)
+    if starter is not None and starter.is_guest:
+        from txwtf.core.call_policy import guests_may_dm
+
+        if not await guests_may_dm(session, other_id):
+            return False
+    return True
+
+
+async def blocked_in_conversation(
+    session: AsyncSession, conversation_id: int, sender_id: int
+) -> bool:
+    """Whether the other side of a 1:1 conversation has blocked ``sender_id``.
+
+    Blocks among a group's members don't stop anyone sending there.
+    """
+    conv = await session.get(Conversation, conversation_id)
+    if conv is None or conv.is_group:
+        return False
+    other = (
+        conv.participant_2_id
+        if conv.participant_1_id == sender_id
+        else conv.participant_1_id
+    )
+    if other is None:
+        return False
+    return await is_blocked(session, other, sender_id)
 
 
 async def block_user(
