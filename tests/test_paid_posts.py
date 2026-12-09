@@ -350,6 +350,109 @@ class TestPaidPostsAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(after.status_code, 200, after.text)
                 self.assertTrue(after.json()["unlocked"])
 
+    async def _add_image_and_link(self, post_id, author_id, url):
+        """Give ``post_id`` an image attachment and a stored link row with OG
+        metadata, as upload and link processing would, without fetching
+        anything. Returns ``(image_storage_key, short_code)``."""
+        from txwtf.core.model import (
+            PostAttachment,
+            PostLink,
+            ShortenedUrl,
+            StorageBackendType,
+            UserFile,
+        )
+
+        image_key = f"2026/12/09/{author_id}/{uuid4().hex[:8]}_cover.png"
+        short_code = uuid4().hex[:8]
+        async with get_session(self._app._engine) as session:
+            post = (await session.exec(select(Post).where(Post.id == post_id))).first()
+            post.content = f"{post.content} {url}"
+            session.add(post)
+            image = UserFile(
+                user_id=author_id,
+                original_name="cover.png",
+                mime_type="image/png",
+                file_size=5,
+                storage_backend=StorageBackendType.FILESYSTEM,
+                storage_key=image_key,
+                checksum_sha256="0" * 64,
+            )
+            link = ShortenedUrl(
+                short_code=short_code,
+                original_url=url,
+                domain="example.com",
+                user_id=author_id,
+                post_id=post_id,
+                og_title="Linked article",
+                og_description="What the post links to.",
+                og_image_url="https://example.com/linked-cover.png",
+                og_site_name="Example",
+                metadata_fetched=True,
+                enabled=True,
+            )
+            session.add(image)
+            session.add(link)
+            await session.flush()
+            session.add(PostAttachment(post_id=post_id, user_file_id=image.id))
+            session.add(PostLink(post_id=post_id, shortened_url_id=link.id))
+            await session.commit()
+        return image_key, short_code
+
+    async def test_permalink_and_embed_follow_lock(self):
+        """The public permalink and embed pages and the oEmbed thumbnail show a
+        paid post locked (placeholder, no media, no link previews) and a free
+        post in full."""
+        url = "https://example.com/linked-article"
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            await self._register_user(manager)  # throwaway admin (id==1)
+            author_headers, author_id, _ = await self._register_user(manager)
+            paid = await self._create_paid_post(
+                manager, author_headers, price="100", content="paid permalink body"
+            )
+            async with get_client(manager.app, author_headers) as ac:
+                resp = await ac.post(
+                    "/social/posts",
+                    json={"content": "free permalink body", "visibility": "public"},
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                free = resp.json()
+            cases = [
+                (paid["id"], "paid permalink body", True),
+                (free["id"], "free permalink body", False),
+            ]
+
+            async with get_client(manager.app) as ac:
+                for post_id, body, locked in cases:
+                    image_key, short_code = await self._add_image_and_link(
+                        post_id, author_id, url
+                    )
+                    shown = [body, image_key, f"/l/{short_code}", "Linked article"]
+                    for path in (f"/social/p/{post_id}", f"/social/p/{post_id}/embed"):
+                        with self.subTest(path=path, locked=locked):
+                            resp = await ac.get(path)
+                            self.assertEqual(resp.status_code, 200, resp.text)
+                            page = resp.text
+                            if locked:
+                                self.assertIn("This post is locked", page)
+                                for text in shown + [url, "linked-cover.png"]:
+                                    self.assertNotIn(text, page)
+                            else:
+                                self.assertNotIn("This post is locked", page)
+                                for text in shown:
+                                    self.assertIn(text, page)
+
+                    with self.subTest(path="/social/oembed", locked=locked):
+                        resp = await ac.get(
+                            "/social/oembed",
+                            params={"url": f"http://localhost/social/p/{post_id}"},
+                        )
+                        self.assertEqual(resp.status_code, 200, resp.text)
+                        thumbnail = resp.json().get("thumbnail_url")
+                        if locked:
+                            self.assertIsNone(thumbnail)
+                        else:
+                            self.assertIn(image_key, thumbnail)
+
     async def test_paid_reply_locked_in_replies_list(self):
         """A paid-content reply must be locked for non-owners when fetched via
         the replies endpoints, and unlock once paid (POST_TYPES gap G3)."""
