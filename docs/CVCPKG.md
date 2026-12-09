@@ -82,7 +82,12 @@ cvcpkg's versions, and the parts are kept in step like this:
   `depends.runtime` for every package the lock installs with the production
   extras (`postgres s3 mail geo perf`). The list between the
   `# >>> poetry.lock` and `# <<< poetry.lock` markers is generated.
-  Windows-only packages (colorama, tzdata) are left out.
+  Windows-only packages (colorama, tzdata) are left out. Above the list,
+  `pycvc-cp312` and `libcvc` aren't on PyPI, so the lock can't name them: they
+  are pinned by hand to the exact builds in `deploy/libcvc.pins`, which CI and
+  the Docker images install too (`scripts/cvcpkg-pycvc.sh`).
+  Their recipes are transfix/libcvc's, which `cvcpkg-validate.yml` overlays
+  from the matching libcvc tag.
 - **[`scripts/cvcpkg_pins.py`](../scripts/cvcpkg_pins.py)** writes and checks
   all of the above. Its docstring has the details.
 

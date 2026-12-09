@@ -1,0 +1,8 @@
+# TX.WTF's server document, run by arisrvx beside share/txwtf/arisrvx_main.py
+# (docs/roadmap/LIBCVC_INTEGRATION.md, section 1). Clients receive the txwtf
+# namespace, which the Python side writes (txwtf.version). Settings published
+# under site.public come with LC3.
+meta: { name: txwtf, min_libcvc: 4.0.14 }
+requires: [relay, python]
+server:
+  publish: [txwtf]

@@ -496,6 +496,18 @@ RUN spa="${TXWTF_SPA_VERSION:-$(tr -d '[:space:]' < /tmp/txwtf-spa.version)}" &&
     printf '%s\n' "$spa" > /opt/txwtf-spa/VERSION && \
     rm -rf /tmp/cvcpkg /tmp/txwtf-spa /tmp/txwtf-spa.version /var/lib/apt/lists/*
 
+# pycvc, libcvc's Python bindings (docs/roadmap/LIBCVC_INTEGRATION.md, LC0):
+# from cvcpkg.org at deploy/libcvc.pins' versions into /opt/cvc, with a .pth
+# that puts it beside this image's Python (scripts/cvcpkg-pycvc.sh).
+# The image grows by its closure (about 900 MB: CPython, numpy, libcvc and
+# their libraries).
+COPY deploy/libcvc.pins /tmp/pycvc/deploy/libcvc.pins
+COPY scripts/cvcpkg-pycvc.sh /tmp/pycvc/scripts/cvcpkg-pycvc.sh
+RUN python3 -m venv /tmp/cvcpkg && \
+    /tmp/cvcpkg/bin/pip install --quiet "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" && \
+    CVCPKG=/tmp/cvcpkg/bin/cvcpkg /tmp/pycvc/scripts/cvcpkg-pycvc.sh /opt/cvc "$(command -v python3)" && \
+    rm -rf /tmp/cvcpkg /tmp/pycvc
+
 # Production stage
 FROM python:3.12-slim
 
@@ -520,6 +532,8 @@ COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/pytho
 COPY --from=builder /usr/local/bin /usr/local/bin
 # The web app (/opt/txwtf-spa/VERSION says which txwtf-spa release).
 COPY --from=builder /opt/txwtf-spa /opt/txwtf-spa
+# pycvc and its closure; site-packages above holds the .pth that points here.
+COPY --from=builder /opt/cvc /opt/cvc
 
 # Copy application code
 COPY --chown=txwtf:txwtf . .

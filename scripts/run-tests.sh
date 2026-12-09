@@ -380,6 +380,18 @@ COPY clients/python ./clients/python
 # pip-installed here outside the lock.
 RUN poetry install --no-interaction --no-ansi --with dev --all-extras --no-root
 
+# pycvc, libcvc's Python bindings (docs/roadmap/LIBCVC_INTEGRATION.md, LC0):
+# from cvcpkg.org at deploy/libcvc.pins' versions into /opt/cvc, with a .pth
+# that puts it beside this image's Python (scripts/cvcpkg-pycvc.sh).
+# The cvcpkg CLI, pinned as .github/workflows/cvcpkg-publish.yml pins it.
+ARG CVCPKG_SHA=77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+COPY deploy/libcvc.pins /tmp/pycvc/deploy/libcvc.pins
+COPY scripts/cvcpkg-pycvc.sh /tmp/pycvc/scripts/cvcpkg-pycvc.sh
+RUN python3 -m venv /tmp/cvcpkg && \
+    /tmp/cvcpkg/bin/pip install --quiet "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" && \
+    CVCPKG=/tmp/cvcpkg/bin/cvcpkg /tmp/pycvc/scripts/cvcpkg-pycvc.sh /opt/cvc "$(command -v python3)" && \
+    rm -rf /tmp/cvcpkg /tmp/pycvc
+
 # Copy application code
 COPY . .
 

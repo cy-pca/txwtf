@@ -1,0 +1,14 @@
+# libcvc, pycvc and arisrvx from cvcpkg.org, pinned together to the builds
+# TX.WTF is tested on (docs/roadmap/LIBCVC_INTEGRATION.md, "Packaging").
+#
+# Move all three together, in a PR of their own. Each pin names the cvcpkg
+# build too: pycvc-cp312 and arisrvx are built against one libcvc build, and
+# a libcvc republished under the same upstream version has dropped symbols
+# before. Without the libcvc pin a resolve may pick libcvc-cuda instead.
+# recipes/txwtf-cp312 pins the same upstream version (tests/test_libcvc_pins.py).
+#
+# Read by scripts/cvcpkg-pycvc.sh (CI, Dockerfile.test, Dockerfile.production,
+# docs/DEVELOPMENT.md).
+libcvc==4.0.14+cvc.2
+pycvc-cp312==4.0.14+cvc.1
+arisrvx==4.0.14+cvc.1

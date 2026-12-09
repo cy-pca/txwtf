@@ -1651,6 +1651,14 @@ def backend(
             scrip_grace_days=scrip_grace_days,
         )
 
+        from txwtf import cvc
+
+        cvc.require()  # pycvc is how TX.WTF reaches libcvc: no start without it
+        if cvc.mode() == cvc.HOSTED:
+            # In arisrvx (txwtf.arisrvx): on the relay's loop, until SIGTERM.
+            from txwtf.arisrvx import serve
+
+            return serve(app, host, port)
         uvicorn.run(app, host=host, port=port)
 
 
