@@ -152,9 +152,13 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
+      - name: pycvc and arisrvx from cvcpkg, and the venv on cvcpkg's CPython
+        uses: ./.github/actions/cvcpkg-pycvc
+        with:
+          arisrvx: "true"
+
       - name: Create virtual environment
         run: |
-          python3 -m venv .venv
           source .venv/bin/activate
           # retry.sh reruns an install that a cut-short PyPI download failed;
           # `poetry install` is idempotent against the same .venv.
@@ -564,9 +568,11 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
+      - name: pycvc from cvcpkg, and the venv on cvcpkg's CPython
+        uses: ./.github/actions/cvcpkg-pycvc
+
       - name: Create virtual environment
         run: |
-          python3 -m venv .venv
           source .venv/bin/activate
           # retry.sh reruns an install that a cut-short PyPI download failed;
           # `poetry install` is idempotent against the same .venv.
@@ -662,9 +668,11 @@ jobs:
       - name: Scratch on the ramdisk
         uses: ./.github/actions/ramdisk-scratch
 
+      - name: pycvc from cvcpkg, and the venv on cvcpkg's CPython
+        uses: ./.github/actions/cvcpkg-pycvc
+
       - name: Create virtual environment
         run: |
-          python3 -m venv .venv
           source .venv/bin/activate
           # retry.sh reruns an install that a cut-short PyPI download failed;
           # `poetry install` is idempotent against the same .venv.
@@ -970,9 +978,11 @@ jobs:
           "$CI_SCRATCH/cvcpkg-cli/bin/cvcpkg" --version
           echo "CVCPKG=$CI_SCRATCH/cvcpkg-cli/bin/cvcpkg" >> "$GITHUB_ENV"
 
+      - name: pycvc from cvcpkg, and the venv on cvcpkg's CPython
+        uses: ./.github/actions/cvcpkg-pycvc
+
       - name: Create virtual environment
         run: |
-          python3 -m venv .venv
           source .venv/bin/activate
           .github/scripts/retry.sh pip install --upgrade pip
           .github/scripts/retry.sh pip install poetry

@@ -1,0 +1,54 @@
+name: pycvc from cvcpkg
+description: >-
+  Install pycvc (libcvc's Python bindings) from cvcpkg.org at deploy/libcvc.pins'
+  versions into $CI_SCRATCH/cvc, and make the job's virtualenv from that
+  prefix's CPython 3.12 with pycvc beside it (scripts/cvcpkg-pycvc.sh;
+  docs/roadmap/LIBCVC_INTEGRATION.md, LC0). The venv must come from cvcpkg's
+  interpreter: ubuntu-24.04's own Python links OpenSSL 3.0, and pycvc's libcurl
+  needs 3.2, so it can't load once `ssl` is imported. Run it after the
+  ramdisk-scratch action and before `poetry install` into the same venv.
+
+inputs:
+  venv:
+    description: The virtualenv to make (or reuse).
+    default: .venv
+  arisrvx:
+    description: >-
+      "true" installs arisrvx too and makes tests/test_arisrvx.py run TX.WTF
+      under it (TXWTF_TEST_ARISRVX, TXWTF_REQUIRE_ARISRVX).
+    default: "false"
+  cvcpkg-sha:
+    description: cy-pca/cvcpkg commit for the CLI, as the other cvcpkg steps pin it.
+    default: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VENV: ${{ inputs.venv }}
+        WITH_ARISRVX: ${{ inputs.arisrvx }}
+        CLI_SHA: ${{ inputs.cvcpkg-sha }}
+      run: |
+        set -euo pipefail
+        : "${CI_SCRATCH:?run the ramdisk-scratch action first}"
+        cli="$CI_SCRATCH/cvcpkg-cli/bin/cvcpkg"
+        if [ ! -x "$cli" ]; then
+          python3 -m venv "$CI_SCRATCH/cvcpkg-cli"
+          .github/scripts/retry.sh "$CI_SCRATCH/cvcpkg-cli/bin/pip" install --quiet \
+            "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CLI_SHA}"
+        fi
+        "$cli" --version
+        arisrvx=0
+        [ "$WITH_ARISRVX" = true ] && arisrvx=1
+        # An install a cut-short download failed is reused by the rerun.
+        CVCPKG="$cli" ARISRVX="$arisrvx" .github/scripts/retry.sh \
+          scripts/cvcpkg-pycvc.sh "$CI_SCRATCH/cvc" "$VENV"
+        {
+          echo "CVCPKG=$cli"
+          echo "CVC_PREFIX=$CI_SCRATCH/cvc"
+          if [ "$arisrvx" = 1 ]; then
+            echo "TXWTF_TEST_ARISRVX=$CI_SCRATCH/cvc/bin/arisrvx"
+            echo "TXWTF_REQUIRE_ARISRVX=1"
+          fi
+        } >> "$GITHUB_ENV"

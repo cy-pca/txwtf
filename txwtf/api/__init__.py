@@ -26,6 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 import txwtf.core
+import txwtf.cvc
 from txwtf.core.bank import Bank
 from txwtf.core.mkt import Market
 from txwtf.core.loan import LoanService, InterestType, LoanStatus, LoanOfferStatus
@@ -8036,8 +8037,9 @@ def create_app(
 
     @app.get("/health", tags=["root"])
     async def health_check():
-        """Health check endpoint for container orchestration."""
-        return {"status": "healthy"}
+        """Health check endpoint for container orchestration. ``mode`` is how this
+        process reaches libcvc (txwtf.cvc): ``plain`` or ``hosted`` (in arisrvx)."""
+        return {"status": "healthy", "mode": txwtf.cvc.mode()}
 
     @app.get("/healthz", tags=["root"])
     async def liveness_check():

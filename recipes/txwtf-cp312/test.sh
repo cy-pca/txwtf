@@ -69,3 +69,20 @@ files="$(find "${CVC_INSTALL_DIR}/share/txwtf/migrations/versions" -name '*.py' 
 # history prints one "<down> -> <rev>" line per revision ("<base> -> ..." first).
 [ "${revs}" = "${files}" ] || { echo "FAIL: ${files} revision files, history lists ${revs}"; exit 1; }
 echo "ok: alembic -c share/txwtf/alembic.ini: ${files} revisions, head $(awk '{print $1}' heads.txt)"
+
+# 4. libcvc through pycvc (docs/roadmap/LIBCVC_INTEGRATION.md, LC0): the adapter
+#    imports in plain mode and runs a state_exec program, and arisrvx's entry
+#    point and server document ship.
+"${PY}" - <<'PY'
+import asyncio
+
+import txwtf.cvc
+
+assert txwtf.cvc.mode() == "plain", txwtf.cvc.mode()
+assert asyncio.run(txwtf.cvc.run_dsl("(+ 1 2)")) == "3"
+print("ok: txwtf.cvc in plain mode runs state_exec")
+PY
+for f in arisrvx_main.py server.ari; do
+  [ -f "${CVC_INSTALL_DIR}/share/txwtf/${f}" ] || { echo "FAIL: share/txwtf/${f} is not staged"; exit 1; }
+done
+echo "ok: share/txwtf/arisrvx_main.py and server.ari"

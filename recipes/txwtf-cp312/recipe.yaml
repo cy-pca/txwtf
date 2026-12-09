@@ -16,8 +16,10 @@ recipe:
     backend, `txwtf` CLI, alembic migrations), with the optional features the
     production image installs (postgres, s3, mail, geo, perf). Built from this
     repository with the prefix's own CPython 3.12; every Python dependency is
-    its own cvcpkg package, at the version poetry.lock pins. The web app is
-    the separate txwtf-spa package; txwtf-full installs both.
+    its own cvcpkg package, at the version poetry.lock pins, and libcvc comes
+    through pycvc-cp312. share/txwtf/arisrvx_main.py runs it inside arisrvx
+    (libcvc's relay). The web app is the separate txwtf-spa package;
+    txwtf-full installs both.
 
 # The source is this repository. cvcpkg resolves a vendored path against the
 # directory that holds recipes/, i.e. the repository root.
@@ -39,6 +41,14 @@ depends:
     - name: poetry-core-cp312
   runtime:
     - name: python312
+    # libcvc, through pycvc (docs/roadmap/LIBCVC_INTEGRATION.md, LC0). Not on
+    # PyPI, so not in poetry.lock: pinned to deploy/libcvc.pins' upstream
+    # version (tests/test_libcvc_pins.py), both names, or the resolve may pick
+    # libcvc-cuda.
+    - name: pycvc-cp312
+      version: "==4.0.14"
+    - name: libcvc
+      version: "==4.0.14"
     # Everything poetry.lock installs for `--only main --extras "postgres s3
     # mail geo perf"` on CPython 3.12 linux, txwtf-client included. Written
     # and checked by scripts/cvcpkg_pins.py (recipe-write / recipe-check);
@@ -142,6 +152,9 @@ package:
     - { glob: "lib/python3.12/site-packages/txwtf/assets/img/atxcf_logo_small.jpg", platforms: [any] }
     # Registry Lua scripts, loaded by name at runtime.
     - { glob: "lib/python3.12/site-packages/txwtf/core/registry/lua/", platforms: [any] }
+    # Hosted mode: arisrvx --python share/txwtf/arisrvx_main.py --doc share/txwtf/server.ari
+    - { glob: "share/txwtf/arisrvx_main.py", platforms: [any] }
+    - { glob: "share/txwtf/server.ari", platforms: [any] }
     # Migrations: python -m alembic -c <prefix>/share/txwtf/alembic.ini upgrade head
     - { glob: "share/txwtf/alembic.ini", platforms: [any] }
     - { glob: "share/txwtf/migrations/env.py", platforms: [any] }

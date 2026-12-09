@@ -6,9 +6,12 @@ changes and releases, see [CVCPKG.md](CVCPKG.md).
 
 ## Prerequisites
 
-- **Python 3.11 to 3.13.** `requires-python` still allows 3.10, but the lock is
-  pinned to cvcpkg's versions only from 3.11 up. Production, the Docker images
-  and the cvcpkg package all use 3.12.
+- **Python 3.12, cvcpkg's.** TX.WTF reaches libcvc through pycvc, which is not on
+  PyPI: it ships in a cvcpkg prefix built for cvcpkg's CPython 3.12, and the setup
+  below makes the virtualenv from that interpreter. (`requires-python` still
+  allows 3.10, and the lock is pinned to cvcpkg's versions from 3.11 up.)
+  Production, the Docker images and the cvcpkg package all use 3.12.
+- **The cvcpkg CLI** ([cvcpkg.org](https://cvcpkg.org/guide)), to install pycvc.
 - **Poetry 2.x.** `pyproject.toml` uses PEP 621 `[project]` metadata, which
   Poetry 1.x can't read. The Docker images pin Poetry 2.4.1.
 - **Optional:**
@@ -21,8 +24,19 @@ changes and releases, see [CVCPKG.md](CVCPKG.md).
 ```bash
 git clone https://github.com/cy-pca/txwtf.git
 cd txwtf
+scripts/cvcpkg-pycvc.sh ~/.cache/txwtf-cvc .venv
+. .venv/bin/activate
 poetry install --with dev --all-extras
 ```
+
+`scripts/cvcpkg-pycvc.sh` installs libcvc and pycvc from cvcpkg.org, at the
+versions `deploy/libcvc.pins` names, into the prefix (about 900 MB: CPython,
+numpy, libcvc and their libraries), makes `.venv` from the prefix's
+`python3.12`, and adds a `.pth` file that puts pycvc beside the venv's own
+packages. Poetry then installs into the active venv. Use cvcpkg's interpreter,
+not the system's: on Ubuntu 24.04 the system Python links OpenSSL 3.0, and
+pycvc's libraries need 3.2 or later, so `import pycvc` fails once `ssl` is
+imported. With `ARISRVX=1` the script installs arisrvx too (below).
 
 `--all-extras` installs every optional feature. The extras and what each one
 enables are listed in [CLI.md](CLI.md#installation). Poetry installs
@@ -67,6 +81,27 @@ Notes:
 - **PostgreSQL:** pass `--db-url postgresql+asyncpg://user:pass@host/txwtf`.
   This needs the `postgres` extra.
 - Every command and option is in [CLI.md](CLI.md).
+
+### Hosted: under arisrvx
+
+`txwtf backend` runs **plain**: pycvc gives it a private state tree, and there is
+no relay. **Hosted**, arisrvx (libcvc's relay, with CPython inside) runs TX.WTF on
+its own loop, configured by the same `TXWTF_*` variables
+(docs/roadmap/LIBCVC_INTEGRATION.md, section 1):
+
+```bash
+ARISRVX=1 scripts/cvcpkg-pycvc.sh ~/.cache/txwtf-cvc .venv
+PYTHONPATH=$PWD/clients/python:$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])') \
+TXWTF_DB_URL=sqlite+aiosqlite:///$PWD/dev.db ~/.cache/txwtf-cvc/bin/arisrvx \
+  --python share/txwtf/arisrvx_main.py --doc share/txwtf/server.ari
+```
+
+arisrvx passes its program no arguments, so every `backend` option comes from its
+environment variable, and the ones without one (`--db-file`, `--init-db`) aren't
+available: point `TXWTF_DB_URL` at a database the plain command above created.
+`GET /health` says which mode a process runs in
+(`"mode": "plain"` or `"hosted"`). Without arisrvx, `python -m txwtf.arisrvx`
+runs the same way on a standalone pycvc Host.
 
 ## Tests
 
