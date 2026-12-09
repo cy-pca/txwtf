@@ -4660,8 +4660,9 @@ async def get_hashtag_timeline(
         session: Database session
         tag_name: The hashtag name
         viewer_user_id: Count and list only the posts this viewer may see
-            (see ``_post_visible_condition``); if provided, also filter out
-            posts from blocked users
+            (see ``_post_visible_condition``), leaving out other authors'
+            unlisted posts; if provided, also filter out posts from blocked
+            users
         limit: Max posts to return
         offset: Pagination offset
     """
@@ -4680,8 +4681,13 @@ async def get_hashtag_timeline(
 
     # Visibility is filtered in SQL for both the count and the page, so the
     # total (and the caller's ``has_more``) only counts posts the viewer can
-    # see, and offsets page through visible posts alone.
-    visible_cond = _post_visible_condition(viewer_user_id)
+    # see, and offsets page through visible posts alone. Unlisted posts are
+    # reachable by link but, as in the other timelines, are not listed here
+    # except to their author.
+    listed_cond = Post.visibility != PostVisibility.UNLISTED
+    if viewer_user_id is not None:
+        listed_cond = or_(listed_cond, Post.user_id == viewer_user_id)
+    visible_cond = and_(_post_visible_condition(viewer_user_id), listed_cond)
 
     # Count (excluding blocked). Must apply the SAME filters as the page query
     # below — in particular ``Post.deleted == False`` — so the total does not
