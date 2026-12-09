@@ -479,6 +479,35 @@ def _is_secret_setting_var(var: Optional[str], parents: Sequence[str] = ()) -> b
     return path in _SECRET_SETTING_PATHS
 
 
+async def _setting_row(
+    session: AsyncSession, var: str, parent_id: Optional[int]
+) -> Optional[GlobalSettings]:
+    """The settings row named ``var`` under ``parent_id``, or None.
+
+    Two callers creating the same setting at once can leave two rows (tx.wtf
+    had two root ``retention`` rows from 2026-02-11, which made every read
+    raise "Multiple rows were found" and stopped the retention and traffic
+    rollup jobs). The oldest row (lowest id) is the setting; reads and writes
+    both go through here, so they agree on it, and a duplicate is logged.
+    """
+    statement = (
+        select(GlobalSettings)
+        .where(GlobalSettings.var == var, GlobalSettings.parent_id == parent_id)
+        .order_by(GlobalSettings.id)
+    )
+    rows = (await session.exec(statement)).all()
+    if len(rows) > 1:
+        logger.warning(
+            "settings: %d rows for %r under parent %s (ids %s); using id %s",
+            len(rows),
+            var,
+            parent_id,
+            [r.id for r in rows],
+            rows[0].id,
+        )
+    return rows[0] if rows else None
+
+
 async def get_setting_record(
     session: AsyncSession,
     *args,
@@ -553,15 +582,7 @@ async def get_setting_record(
             # Convert default value to string since GlobalSettings.val is VARCHAR
             val = str(default) if default is not None else None
 
-        statement = select(GlobalSettings).where(
-            GlobalSettings.var == var, GlobalSettings.parent_id == parent_id
-        )
-        results = await session.exec(statement)
-        setting = None
-        try:
-            setting = results.one()
-        except NoResultFound:
-            pass
+        setting = await _setting_row(session, var, parent_id)
 
         # Check ownership permissions on the setting
         if setting is not None and check_ownership and not can_read_all:
@@ -667,15 +688,7 @@ async def has_setting(
         raise PermissionError(ErrorCode.AccessDenied, "No permission to check settings")
 
     for idx, var in enumerate(args):
-        statement = select(GlobalSettings).where(
-            GlobalSettings.var == var, GlobalSettings.parent_id == parent_id
-        )
-        results = await session.exec(statement)
-        setting = None
-        try:
-            setting = results.one()
-        except NoResultFound:
-            pass
+        setting = await _setting_row(session, var, parent_id)
 
         if setting is None:
             return False

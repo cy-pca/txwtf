@@ -232,6 +232,37 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await get_setting(session, var), val)
             self.assertTrue(await has_setting(session, var))
 
+    async def test_duplicate_setting_rows_use_the_oldest(self):
+        """
+        Two rows for one setting (two callers created it at once) must not
+        break reads: the oldest row is the setting, for reads and writes.
+        """
+        async with get_session(self._engine) as session:
+            now = datetime.now()
+            rows = []
+            for val in ("first", "second"):
+                row = GlobalSettings(
+                    var="dup_setting",
+                    val=val,
+                    parent_id=None,
+                    created_time=now,
+                    modified_time=now,
+                    accessed_time=now,
+                )
+                session.add(row)
+                await session.commit()
+                rows.append(row)
+
+            self.assertEqual(await get_setting(session, "dup_setting"), "first")
+            self.assertTrue(await has_setting(session, "dup_setting"))
+            record = await get_setting_record(session, "dup_setting")
+            self.assertEqual(record.id, min(r.id for r in rows))
+
+            await set_setting(session, "dup_setting", "updated")
+            self.assertEqual(await get_setting(session, "dup_setting"), "updated")
+            other = await session.get(GlobalSettings, max(r.id for r in rows))
+            self.assertEqual(other.val, "second")
+
     async def test_get_setting_record_recursive(self):
         """
         Test that we can get child settings.
