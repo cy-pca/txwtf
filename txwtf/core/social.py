@@ -4659,7 +4659,9 @@ async def get_hashtag_timeline(
     Args:
         session: Database session
         tag_name: The hashtag name
-        viewer_user_id: If provided, filter out posts from blocked users
+        viewer_user_id: Count and list only the posts this viewer may see
+            (see ``_post_visible_condition``); if provided, also filter out
+            posts from blocked users
         limit: Max posts to return
         offset: Pagination offset
     """
@@ -4676,13 +4678,18 @@ async def get_hashtag_timeline(
     if viewer_user_id:
         blocked_ids = await get_blocked_user_ids(session, viewer_user_id)
 
+    # Visibility is filtered in SQL for both the count and the page, so the
+    # total (and the caller's ``has_more``) only counts posts the viewer can
+    # see, and offsets page through visible posts alone.
+    visible_cond = _post_visible_condition(viewer_user_id)
+
     # Count (excluding blocked). Must apply the SAME filters as the page query
     # below — in particular ``Post.deleted == False`` — so the total does not
     # leak the existence of deleted (or otherwise non-listed) posts (#security).
     count_stmt = (
         select(func.count(PostTag.id))
         .join(Post, PostTag.post_id == Post.id)
-        .where(PostTag.tag_id == tag.id, Post.deleted == False)
+        .where(PostTag.tag_id == tag.id, Post.deleted == False, visible_cond)
     )
     if blocked_ids:
         count_stmt = count_stmt.where(Post.user_id.not_in(blocked_ids))
@@ -4704,6 +4711,7 @@ async def get_hashtag_timeline(
             PostTag.tag_id == tag.id,
             Post.deleted == False,
             read_cond,
+            visible_cond,
         )
     )
 
@@ -4716,7 +4724,8 @@ async def get_hashtag_timeline(
     result = await session.exec(statement)
     posts = list(result.all())
 
-    # Filter by visibility
+    # visible_cond already narrowed the page; _can_view_post stays the
+    # authoritative per-post check.
     visible_posts = []
     for post in posts:
         if await _can_view_post(session, post, viewer_user_id):
@@ -8132,6 +8141,46 @@ async def _can_view_post(
         return viewer_follows_author and author_follows_viewer
 
     return False
+
+
+def _post_visible_condition(viewer_user_id: Optional[int]):
+    """SQL predicate matching ``_can_view_post`` for ``viewer_user_id``.
+
+    Lets list queries count and page only the posts the viewer may see.
+    Keep the two in step: public and unlisted posts for everyone; for a
+    signed-in viewer also their own posts, followers-only posts by authors
+    they follow, and private posts by mutual follows. Group posts are not
+    visible to others (``_can_view_post`` has no group check yet).
+    """
+    open_cond = Post.visibility.in_([PostVisibility.PUBLIC, PostVisibility.UNLISTED])
+    if viewer_user_id is None:
+        return open_cond
+    viewer_follows_author = (
+        select(Follow.id)
+        .where(
+            Follow.follower_id == viewer_user_id,
+            Follow.following_id == Post.user_id,
+        )
+        .exists()
+    )
+    author_follows_viewer = (
+        select(Follow.id)
+        .where(
+            Follow.follower_id == Post.user_id,
+            Follow.following_id == viewer_user_id,
+        )
+        .exists()
+    )
+    return or_(
+        open_cond,
+        Post.user_id == viewer_user_id,
+        and_(Post.visibility == PostVisibility.FOLLOWERS, viewer_follows_author),
+        and_(
+            Post.visibility == PostVisibility.PRIVATE,
+            viewer_follows_author,
+            author_follows_viewer,
+        ),
+    )
 
 
 async def _process_hashtags(
