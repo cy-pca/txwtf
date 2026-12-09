@@ -19,6 +19,7 @@ from sqlalchemy import (
     TypeDecorator,
     false,
     func,
+    Index,
     UniqueConstraint,
 )
 
@@ -547,6 +548,10 @@ class EventLog(ClientTracking):
 
 
 class SystemLog(EventLog, table=True):
+    # The log is read newest first, in time windows; at millions of rows
+    # (tx.wtf) those reads need the index.
+    __table_args__ = (Index("ix_systemlog_event_time", "event_time"),)
+
     user_id: Optional[int] = Field(default=None, foreign_key="user.id")
     auth_user_id: Optional[int] = Field(default=None, foreign_key="user.id")
 

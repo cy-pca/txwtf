@@ -2643,6 +2643,64 @@ class TestAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(data["offset"], 0)
                 self.assertLessEqual(len(data["entries"]), 5)
 
+    async def test_system_log_time_window(self):
+        """
+        GET /logs/?from=...&to=... bounds entries and the total by event_time.
+        """
+        from datetime import datetime, timedelta, timezone
+
+        fakeuser = gen_user()
+
+        def iso(t):
+            return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        async with LifespanManager(
+            self._app, startup_timeout=30, shutdown_timeout=60
+        ) as manager:
+            async with get_client(manager.app) as ac:
+                await ac.post(
+                    "/user/register",
+                    json={
+                        "username": fakeuser.username,
+                        "password": fakeuser.password,
+                        "verify_password": fakeuser.password,
+                        "name": fakeuser.name,
+                        "email": fakeuser.email,
+                    },
+                )
+                response = await ac.post(
+                    "/user/login",
+                    json={
+                        "username": fakeuser.username,
+                        "password": fakeuser.password,
+                    },
+                )
+                token = response.json()["token"]
+
+            now = datetime.now(timezone.utc)
+            async with get_client(
+                manager.app, headers={"Authorization": f"Bearer {token}"}
+            ) as ac:
+                # The registration and login just now are in the last hour.
+                response = await ac.get(
+                    f"/logs/?from={iso(now - timedelta(hours=1))}"
+                    f"&to={iso(now + timedelta(minutes=5))}"
+                )
+                self.assertEqual(response.status_code, 200)
+                recent = response.json()
+                self.assertGreater(recent["total_count"], 0)
+                self.assertEqual(recent["total_count"], len(recent["entries"]))
+
+                # Nothing before a day ago, nothing in the future.
+                for query in (
+                    f"to={iso(now - timedelta(days=1))}",
+                    f"from={iso(now + timedelta(hours=1))}",
+                ):
+                    response = await ac.get(f"/logs/?{query}")
+                    self.assertEqual(response.status_code, 200, query)
+                    self.assertEqual(response.json()["total_count"], 0, query)
+                    self.assertEqual(response.json()["entries"], [], query)
+
     async def test_system_log_read_self_only(self):
         """
         Test that users with SystemLogReadSelf permission can only read their own logs.
