@@ -42,13 +42,13 @@ depends:
   runtime:
     - name: python312
     # libcvc, through pycvc (docs/roadmap/LIBCVC_INTEGRATION.md, LC0). Not on
-    # PyPI, so not in poetry.lock: pinned to deploy/libcvc.pins' upstream
-    # version (tests/test_libcvc_pins.py), both names, or the resolve may pick
-    # libcvc-cuda.
+    # PyPI, so not in poetry.lock: pinned to deploy/libcvc.pins' builds
+    # (tests/test_libcvc_pins.py), both names, or the resolve may pick
+    # libcvc-cuda or a libcvc build pycvc wasn't built against.
     - name: pycvc-cp312
-      version: "==4.0.14"
+      version: "==4.0.14+cvc.1"
     - name: libcvc
-      version: "==4.0.14"
+      version: "==4.0.14+cvc.2"
     # Everything poetry.lock installs for `--only main --extras "postgres s3
     # mail geo perf"` on CPython 3.12 linux, txwtf-client included. Written
     # and checked by scripts/cvcpkg_pins.py (recipe-write / recipe-check);

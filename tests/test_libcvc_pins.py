@@ -1,6 +1,6 @@
 """libcvc, pycvc and arisrvx move together (docs/roadmap/LIBCVC_INTEGRATION.md,
 "Packaging"): deploy/libcvc.pins names one upstream version for all three, and
-recipes/txwtf-cp312 pins pycvc-cp312 and libcvc to it."""
+recipes/txwtf-cp312 pins pycvc-cp312 and libcvc to the same builds."""
 
 import re
 from pathlib import Path
@@ -27,13 +27,13 @@ def test_the_three_are_pinned_to_one_upstream_version():
     assert len({v.split("+")[0] for v in pins.values()}) == 1, pins
 
 
-def test_the_recipe_pins_pycvc_and_libcvc_to_it():
-    upstream = _pins()["libcvc"].split("+")[0]
+def test_the_recipe_pins_pycvc_and_libcvc_to_the_same_builds():
+    pins = _pins()
     raw = yaml.safe_load((ROOT / "recipes" / "txwtf-cp312" / "recipe.yaml").read_text())
     runtime = {
         d["name"]: d.get("version")
         for d in raw["depends"]["runtime"]
         if isinstance(d, dict)
     }
-    assert runtime["pycvc-cp312"] == f"=={upstream}"
-    assert runtime["libcvc"] == f"=={upstream}"
+    assert runtime["pycvc-cp312"] == f"=={pins['pycvc-cp312']}"
+    assert runtime["libcvc"] == f"=={pins['libcvc']}"

@@ -84,8 +84,8 @@ cvcpkg's versions, and the parts are kept in step like this:
   `# >>> poetry.lock` and `# <<< poetry.lock` markers is generated.
   Windows-only packages (colorama, tzdata) are left out. Above the list,
   `pycvc-cp312` and `libcvc` aren't on PyPI, so the lock can't name them: they
-  are pinned by hand to `deploy/libcvc.pins`' upstream version, which also pins
-  the exact builds CI and the Docker images install (`scripts/cvcpkg-pycvc.sh`).
+  are pinned by hand to the exact builds in `deploy/libcvc.pins`, which CI and
+  the Docker images install too (`scripts/cvcpkg-pycvc.sh`).
   Their recipes are transfix/libcvc's, which `cvcpkg-validate.yml` overlays
   from the matching libcvc tag.
 - **[`scripts/cvcpkg_pins.py`](../scripts/cvcpkg_pins.py)** writes and checks
