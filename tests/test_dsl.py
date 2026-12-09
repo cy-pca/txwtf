@@ -5,6 +5,7 @@ caller's session) and the client backend (the API itself), with the same results
 and the same refusals.
 """
 
+import asyncio
 from decimal import Decimal
 from uuid import uuid4
 
@@ -18,6 +19,7 @@ from txwtf.client import TxwtfClient
 from txwtf.core import gen_user, register_user
 from txwtf.core.bank import Bank
 from txwtf.core.db import get_session
+from txwtf.core.errors import PermissionError as CorePermissionError
 from txwtf.cvc import DslError
 from txwtf.dsl import VERBS, ClientBackend, CoreBackend, natives, run
 
@@ -135,11 +137,20 @@ async def test_the_callers_permissions_apply(world):
                 (catch (PythonError e) "refused"))"""
     core, api = await _both(world, "bob", src)
     assert core == api == "refused"
-    with pytest.raises(Exception):
+    # Uncaught, each way in raises its own refusal: the core's PermissionError,
+    # and the API's answer for it (map_txwtf_errors maps AccessDenied to 401).
+    with pytest.raises(CorePermissionError):
         await run(
             f'(bank-transfer {a} {b} 1 "{sym}")',
             CoreBackend(world["engine"], world["bob"]["id"]),
         )
+    client = await _client(world, "bob")
+    try:
+        with pytest.raises(httpx.HTTPStatusError) as e:
+            await run(f'(bank-transfer {a} {b} 1 "{sym}")', ClientBackend(client))
+        assert e.value.response.status_code == 401
+    finally:
+        await client.close()
     core, api = await _both(world, "alice", f'(bank-balance {a} "{sym}")')
     assert Decimal(core) == Decimal(api) == 100
 
@@ -173,6 +184,46 @@ async def test_arguments_are_checked(world):
         (f'(bank-transfer {a} {a} true "{sym}")', "amount is a string or a number"),
         (f'(bank-transfer {a} {a} "lots" "{sym}")', "is not an amount"),
         (f'(bank-transfer {a} {a} "NaN" "{sym}")', "is not an amount"),
+        (f'(bank-transfer {a} {a} "0" "{sym}")', "must be positive"),
+        (f'(bank-transfer {a} {a} -5 "{sym}")', "must be positive"),
     ]:
         with pytest.raises((TypeError, ValueError, DslError), match=why):
             await run(src, backend)
+
+
+def test_core_backend_acts_only_for_a_user():
+    for bad, err in [
+        (0, ValueError),  # SYSTEM_USER_ID: its sessions skip the permission checks
+        (-1, ValueError),
+        (None, TypeError),
+        (True, TypeError),
+        ("7", TypeError),
+    ]:
+        with pytest.raises(err):
+            CoreBackend(object(), bad)
+
+
+async def test_two_users_at_once(world):
+    """Programs of two users, run together, each act as their own user only."""
+    a, b, sym = world["alice"]["account"], world["bob"]["account"], world["sym"]
+    async with get_session(world["engine"]) as session:
+        bank = Bank(session)
+        mint = await bank.account(f"mint_{uuid4().hex[:8]}")
+        await bank.allow_negative(mint, sym, True, Decimal(1000))
+        await bank.transfer(mint, b, Decimal(50), sym)
+    alice = CoreBackend(world["engine"], world["alice"]["id"])
+    bob = CoreBackend(world["engine"], world["bob"]["id"])
+    pay = '(set i 0) (while (< i {n}) (begin (bank-transfer {src} {dst} "{amt}" "{sym}") (set i (+ i 1)))) i'
+    peek = f"""(try (bank-balance {a} "{sym}") (catch (PythonError e) "refused"))"""
+    results = await asyncio.gather(
+        run(pay.format(n=10, src=a, dst=b, amt="1", sym=sym), alice),
+        run(pay.format(n=5, src=b, dst=a, amt="2", sym=sym), bob),
+        run(peek, bob),
+        run(peek, alice),
+    )
+    assert results[:3] == ["10", "5", "refused"]
+    assert Decimal(results[3]) > 0
+    core, _ = await _both(world, "alice", f'(bank-balance {a} "{sym}")')
+    assert Decimal(core) == 100
+    core, _ = await _both(world, "bob", f'(bank-balance {b} "{sym}")')
+    assert Decimal(core) == 50

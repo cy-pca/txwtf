@@ -15,8 +15,10 @@ carry them out:
 Values cross as the JSON API returns them: amounts and prices are decimal strings
 (state_exec has no decimal type, and a float would round them), and records are
 dicts. An amount argument may be a string, an int or a float (written as its
-shortest repr). A refusal (an account that isn't the caller's, a balance too
-small) is a ``PythonError`` the program can catch.
+shortest repr), and must be positive. A refusal (an account that isn't the
+caller's, a balance too small) is a ``PythonError`` the program can catch. Each
+verb also has an ``-async`` form, ``(bank-balance-async ...)``, returning a future
+for ``await``; ``DslPolicy.native_concurrency`` bounds how many run at once.
 
 =====================================================  ==============================
 verb                                                   API
@@ -51,6 +53,8 @@ def _amount(value) -> Decimal:
         amount = None
     if amount is None or not amount.is_finite():
         raise ValueError(f"{value!r} is not an amount")
+    if amount <= 0:
+        raise ValueError(f"an amount must be positive, not {value!r}")
     return amount
 
 
@@ -68,9 +72,20 @@ def _str(value, what: str) -> str:
 
 class CoreBackend:
     """The verbs as the API's routes run them: the same core calls, in a session
-    for ``user_id``."""
+    for ``user_id``.
+
+    ``user_id`` must be a user the caller has authenticated, as the API's
+    ``JWTBearer`` does before a route opens its session: this class trusts it. It
+    refuses the system user (``SYSTEM_USER_ID``, whose sessions bypass the
+    permission checks), and anything that isn't a user id."""
 
     def __init__(self, engine, user_id: int):
+        from txwtf.core.db import SYSTEM_USER_ID
+
+        if isinstance(user_id, bool) or not isinstance(user_id, int):
+            raise TypeError(f"CoreBackend: user_id must be an int, not {user_id!r}")
+        if user_id == SYSTEM_USER_ID or user_id < 0:
+            raise ValueError(f"CoreBackend: {user_id} is not a user to act for")
         self.engine = engine
         self.user_id = user_id
 

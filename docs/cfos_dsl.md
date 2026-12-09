@@ -27,32 +27,55 @@ await run_dsl("(+ 1 2)")                              # "3"
 await run('(bank-balance 7 "USD")', CoreBackend(engine, user_id))
 ```
 
-- **`txwtf.cvc.run_dsl(src, policy, natives)`** runs a program and returns its
-  result as the DSL prints it: a string as itself, nil as `""`, a list as
-  `(1 2 3)`.
-  - Each run gets a fresh state_exec `Exec` over a fresh pycvc app. Its state tree
-    is its own: a program sees none of TX.WTF's, and nothing carries over from one
-    run to the next.
-  - It runs on a worker thread, so the event loop (and, hosted, the relay) never
-    waits on it.
+- **`txwtf.cvc.run_dsl(src, policy, natives, output)`** runs a program and
+  returns its result as the DSL prints it: a string as itself, nil as `""`, a list
+  as `(1 2 3)`.
+  - Each run gets a fresh state_exec `Exec` over a fresh, private pycvc app tree,
+    with no access to server state. Nothing carries over from one run to the next.
+  - It runs on one of `MAX_CONCURRENT_RUNS` (4) threads of its own, so the event
+    loop (and, hosted, the relay) never waits on it. More runs wait their turn.
+  - `(print ...)` appends a line to `output`, if it's given.
 - **`txwtf.dsl.run(src, backend)`** is `run_dsl` with TX.WTF's verbs, below.
 
 ### Limits
 
-`DslPolicy` sets them. Passing one kills the program, and `run_dsl` raises
-`DslLimitError` naming it (`max_steps_exceeded`, `time_limit_exceeded`,
-`memory_limit_exceeded`).
+`DslPolicy` sets them. Passing one ends the program, and `run_dsl` raises
+`DslLimitError` naming it: `max_steps_exceeded`, `time_limit_exceeded`,
+`memory_limit_exceeded`, `wall_time_exceeded` or `output_limit_exceeded`. A
+program can't catch its way past one.
 
 | Field | Default | Meaning |
 |---|---|---|
 | `max_steps` | 10,000,000 | evaluator steps (about 2 million a second) |
-| `max_time` | 10 s | time while running, not while waiting on a verb |
+| `max_time` | 10 s | evaluation time, not counting waits on verbs or `sleep` |
 | `max_memory` | 64 MiB | the program's heap: its lists, dicts and strings |
+| `max_wall_time` | 60 s | start to finish, waits included; every verb call and `sleep` checks it |
 | `idle_timeout` | 30 s | waiting with nothing pending |
 | `native_timeout` | 30 s | one verb call |
+| `native_concurrency` | 4 | verb calls running at once (`-async` forms can start many) |
+| `max_output` | 64 KiB | what `print` writes |
+| `max_source` | 64 KiB | the program's text |
 
 Other errors raise `DslError`: a syntax error, or a DSL error the program didn't
-catch.
+catch. A run can't be cancelled from outside once it starts (pycvc's `Exec` has no
+cancel yet), so every wait it can make is bounded instead.
+
+### What a program can't do
+
+A program is one state_exec process, and the limits hold because nothing leaves
+it. Every state_exec intrinsic except those in `txwtf.cvc.RUN_INTRINSICS` is
+refused with a `PermissionError` (deny by default, so one a later libcvc adds is
+refused too):
+
+- starting, forking, signalling or listing processes (`spawn`, `spawn-isolated`,
+  `fork`, `kill`, `ps`, ...);
+- messages and locks (`msg-send`, `msg-recv`, `with-lock`, ...);
+- writing or watching its tree (`state-set`, `state-delete`, `state-watch`, ...).
+
+It keeps the language and its library, `await` and `await-all` for its verbs'
+futures, its own accounting (`step-count`, `memory-usage`, `time-elapsed`, ...),
+and reads of its private tree. `sleep` is `run_dsl`'s own, bounded by
+`max_wall_time`.
 
 ## TX.WTF's verbs
 
@@ -60,6 +83,10 @@ Each verb does what the API does, as the caller. `CoreBackend(engine, user_id)`
 calls the same core functions as the API's routes, in that user's session, so the
 same permission checks apply. `ClientBackend(client)` calls the API through
 txwtf-client, as its logged-in user.
+
+`CoreBackend` trusts its `user_id`. The caller must have authenticated that user,
+as the API's `JWTBearer` does before a route opens its session. It refuses the
+system user, whose sessions skip the permission checks.
 
 | Verb | Returns | API |
 |---|---|---|
@@ -73,9 +100,12 @@ txwtf-client, as its logged-in user.
 | `(market-limit-order account currency exchange-currency amount exchange-amount)` | the order | `POST /market/limit_order` |
 | `(market-cancel-order order-id)` | nil | `POST /market/limit_order/cancel` |
 
+- **Each verb has an `-async` form** too, `(bank-balance-async account currency)`,
+  which returns a future for `await` or `await-all`. That makes 18 callable names.
+  At most `native_concurrency` calls run at once.
 - **Amounts and prices** are decimal strings, since state_exec has no decimal type
   and a float would round them. An amount argument may be a string, an int or a
-  float.
+  float, and must be positive.
 - **Refusals**, such as an account that isn't yours or a balance that's too small,
   raise a `PythonError` the program can catch:
 
