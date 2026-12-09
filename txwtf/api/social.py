@@ -6254,11 +6254,21 @@ def create_social_router(
 
                     author_avatar = await resolve_user_avatar_url(session, author)
 
+                # A paid post is shown as anonymous viewers see it: the
+                # placeholder, with no media and no link previews.
+                content, content_html, _, is_locked = await _lock_view(
+                    session, post, None
+                )
+
                 # Get first image/video attachment for featured image
                 featured_image = None
                 featured_video = None
 
-                attachments = await social.get_post_attachments(session, post_id)
+                attachments = (
+                    []
+                    if is_locked
+                    else await social.get_post_attachments(session, post_id)
+                )
                 for att in attachments:
                     mime_type = att.get("mime_type", "")
                     if mime_type.startswith("image/") and not featured_image:
@@ -6267,7 +6277,9 @@ def create_social_router(
                         featured_video = att.get("url")
 
                 # Get link previews for URLs in the post
-                link_previews = await build_link_previews(session, post_id)
+                link_previews = (
+                    [] if is_locked else await build_link_previews(session, post_id)
+                )
 
                 # Build the permalink URL
                 base_url = str(request.base_url).rstrip("/")
@@ -6283,9 +6295,9 @@ def create_social_router(
                 # tags or escaped entities in the preview description (#369).
                 import re as _re
 
-                content_text = post.content or ""
-                if not content_text and post.content_html:
-                    content_text = post.content_html
+                content_text = content or ""
+                if not content_text and content_html:
+                    content_text = content_html
                 content_text = _re.sub(r"<[^>]+>", " ", content_text)
                 content_text = _re.sub(r"\s+", " ", content_text).strip()
                 if len(content_text) > 200:
@@ -6297,7 +6309,7 @@ def create_social_router(
                 import html
 
                 safe_description = html.escape(meta_description)
-                safe_content = html.escape(post.content or "")
+                safe_content = html.escape(content or "")
                 safe_author_name = html.escape(author_name)
 
                 # Escape every user-derived URL before it is interpolated into
@@ -6609,7 +6621,7 @@ def create_social_router(
                 </div>
             </header>
             
-            <div class="post-content">{post.content_html or safe_content}</div>
+            <div class="post-content">{content_html or safe_content}</div>
             """
 
                 # Add media
@@ -6803,11 +6815,23 @@ def create_social_router(
 
                     author_avatar = await resolve_user_avatar_url(session, author)
 
+                # A paid post is shown as anonymous viewers see it: the
+                # placeholder, with no media and no link previews.
+                content, content_html, _, is_locked = await _lock_view(
+                    session, post, None
+                )
+
                 # Get attachments
-                attachments = await social.get_post_attachments(session, post_id)
+                attachments = (
+                    []
+                    if is_locked
+                    else await social.get_post_attachments(session, post_id)
+                )
 
                 # Get link previews
-                link_previews = await build_link_previews(session, post_id)
+                link_previews = (
+                    [] if is_locked else await build_link_previews(session, post_id)
+                )
 
                 # Build URLs
                 base_url = str(request.base_url).rstrip("/")
@@ -7030,7 +7054,7 @@ def create_social_router(
             </div>
         </header>
         
-        <div class="post-content">{post.content_html or html.escape(post.content or "")}</div>
+        <div class="post-content">{content_html or html.escape(content or "")}</div>
 """
 
                 # Add media attachments
@@ -7213,8 +7237,13 @@ def create_social_router(
                 width = min(maxwidth or 600, 600)
                 height = min(maxheight or 400, 400)
 
-                # Get featured image
-                attachments = await social.get_post_attachments(session, post_id)
+                # Get featured image (none while a paid post is locked)
+                _, _, _, is_locked = await _lock_view(session, post, None)
+                attachments = (
+                    []
+                    if is_locked
+                    else await social.get_post_attachments(session, post_id)
+                )
                 thumbnail = None
                 for att in attachments:
                     if att.get("mime_type", "").startswith("image/"):
