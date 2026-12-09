@@ -1,8 +1,8 @@
 # Guest accounts, calls and call policy
 
-> **Status: PROPOSED (2026-12-09), nothing built.** This is TX.WTF's half of phase C0 of
-> [cy-pca/sublevels](https://github.com/cy-pca/sublevels) D21 (its `docs/CALLS.md`), and the plan
-> for phase C1. The owner asked on 2026-12-09 for audio and video calls between users, rung the way
+> **Status: AGREED (Joe, 2026-12-09), nothing built; C1 is starting.** This is TX.WTF's half of
+> phase C0 of [cy-pca/sublevels](https://github.com/cy-pca/sublevels) D21 (its `docs/CALLS.md`),
+> and the plan for phase C1. The owner asked on 2026-12-09 for audio and video calls between users, rung the way
 > a DM is sent, in nicotina alone or in a sublevels hub, end-to-end encrypted from the start, with
 > guests by the client's hash id and per-user call blocking. The owner's decisions are in
 > [Decisions](#decisions).
@@ -113,7 +113,8 @@ token as `guest_token` in the login body.
   meant. Existing conversations stay, read-only for the blocked side. Guests are `User` rows, so
   they can be blocked the same way.
 - **A guest starts only 1:1 conversations,** and only with someone whose policy takes them (§4,
-  `dms.guests`).
+  `dms.guests`). An account can add a guest to a group DM, but a guest can't create one (Joe,
+  2026-12-09).
 - **NMDC.** In a sublevels hub, the hub bridges NMDC private messages to the TX.WTF conversation
   between the same two identities (sublevels CALLS.md §4). That needs nothing new here beyond
   `GuestLoginAsHub`.
@@ -142,7 +143,9 @@ token as `guest_token` in the login body.
 **The events**, in a new `EventCategory.CALL`, are sent on `events.user.<id>` with
 `target_user_ids`, so they reach every device of each member:
 - `call.ringing`: `{call, conversation, from: {id, name, guest}, video, group, members,
-  expires_in}`;
+  expires_in, blocked_present}`. `blocked_present` is true when the member being rung has blocked
+  someone already in the call, or rung for it. It goes to that member only, and their client warns
+  them before they accept (Joe, 2026-12-09);
 - `call.updated`: `{call, state, members: [{id, name, guest, state}]}`;
 - `call.answered_elsewhere`: to a member's other devices once one device has accepted or declined;
 - `call.ended`: `{call, reason}`, with reason `hangup`, `no_answer`, `declined` or `failed`.
@@ -157,12 +160,15 @@ token as `guest_token` in the login body.
 - In a group larger than `calls.max_members` (default 8), everyone allowed is rung, and the first to
   accept fill the call. A later accept gets `CallFull`.
 
-**"In a call".** `in_call` is a presence flag, not a new status.
-- It is shown to the user's DM partners (anyone who shares a conversation with them):
-  - as a `user.in_call` event on each partner's `events.user.<id>`;
-  - in `GET /user/{username}/status` when such a partner asks.
-- It isn't on the open `events.user.*.status` channel, which any account can read.
-- A user can turn it off (`show_in_call`, §4).
+**"In a call"** (Joe, 2026-12-09: "mutual follows by default but users should be able to hide the
+fact that they are in calls and just show busy"). The user's `in_call` setting (§4) decides:
+- `mutuals`, the default: their mutual follows (`are_friends`) see "in a call":
+  - as a `user.in_call` event on each mutual's `events.user.<id>`;
+  - in `GET /user/{username}/status` when a mutual asks.
+  - It isn't on the open `events.user.*.status` channel, which any account can read.
+- `busy`: nobody sees "in a call". While the call lasts, their status reads `busy` wherever their
+  status is shown now, unless they have set `invisible` or `dnd` themselves.
+- Either way, a caller who rings them during a call gets `busy` (above).
 
 ### 4. Policy (C1d)
 
@@ -191,7 +197,7 @@ codes, as the country policy is.
 | `anonymous` | `allow`, `block`: guests may ring me. |
 | `countries_mode` | `off`, `deny`, `allow`. |
 | `countries` | ISO 3166 codes, at most 250. |
-| `show_in_call` | `true`, `false`. |
+| `in_call` | `mutuals`, `busy`: mutual follows see "in a call", or nobody does and the status shows busy (§3). |
 | `dms.guests` | `allow`, `block`: guests may start a DM with me. |
 
 **The check**, at `POST /calls`, for each member the caller would ring, in order:
@@ -210,6 +216,8 @@ Then:
 - In a 1:1 call that means 403 `CallUnavailable`. The caller isn't told why, or whether the other
   side exists.
 - In a group, the refused are skipped, and the call goes ahead if anyone is left to ring.
+- Blocks among the other members don't stop a member being rung. A member who has blocked someone
+  in the call is rung with `blocked_present` (§3) and warned first.
 
 **Limits.** A new `calls_start` rule: 10 calls a minute per account and 3 per guest. It is keyed by
 user, which is new (today's HTTP limits are per IP only), and applies on top of the per-IP tiers.
@@ -277,7 +285,8 @@ A sublevels hub uses its own relay, and its embedded TX.WTF writes the key file 
 3. **C1c, call signalling:** `Call` and `CallMember`, the routes, the events, the sweep, busy and
    `in_call`, and the SDK's `CallsAPI`.
    - Tests: ring, accept on one device and `answered_elsewhere` on the other, decline, the 45 s
-     miss, `no_answer`, busy, `CallFull` in a group of 10, and leaving down to one member.
+     miss, `no_answer`, busy, `CallFull` in a group of 10, leaving down to one member,
+     `blocked_present`, and `in_call` seen by a mutual but not by others, or as busy.
 4. **C1d, policy:** the admin settings and route, `CallPolicy` and its route, the check, and
    `calls_start`.
    - Tests: each rule refuses on its own; a group goes ahead without the refused; a 1:1 refusal is
@@ -304,14 +313,17 @@ The owner's answers of 2026-12-09, from sublevels CALLS.md §1 and §8:
   `guests.offer_merge_on_signin`.
 - Calls have up to 8 members at first.
 
+Answers of 2026-12-09 to this document's first draft:
+- **Blocks inside a group call:** ring the member, and warn them first when someone they blocked is
+  in the call (`blocked_present`).
+- **Guests and group DMs:** an account can add a guest to one; a guest can't create one.
+- **"In a call":** mutual follows see it by default, and a user can hide it and show busy instead
+  (`in_call`: `mutuals`, `busy`).
+- **Building:** C1 starts now, alongside libcvc's CR1.
+
 ## Open questions
 
-- **Q1: blocks between members of a group call.** Policy is checked against the caller only. If B
-  has blocked C and both are in a group, B is still rung for C's group call when it isn't C ringing,
-  and they meet in the call. Proposed: ring B, and show B that a blocked user is in the call before
-  B accepts.
-- **Q2: guests and group DMs.** Proposed: a guest can be added to a group DM but can't create one.
-- **Q3: who sees "in a call".** Proposed: DM partners only, with `show_in_call` to turn it off.
+- **Q1, Q2 and Q3** of the first draft are decided (see [Decisions](#decisions)).
 - **Q4: guests across instances.** A guest on one instance is a stranger on another, since the id is
   salted per instance. Federated calls are out of scope until the call relay can admit another
   instance's tokens.
