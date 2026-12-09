@@ -1301,6 +1301,46 @@ Events (`category: call`), each on the member's own `events.user.<id>`:
   `busy`, nobody is told, and their status reads `busy` during the call.
   `GET /user/{username}/status` carries `in_call` for a mutual (null otherwise).
 
+### Who gets rung
+
+At `POST /calls`, for each member the caller would ring, in order:
+
+1. calls are on (`calls.enabled`, and `calls.relay_url` set);
+2. a guest caller needs `calls.allow_anonymous`, and the member's `anonymous`
+   set to `allow` (a guest member isn't rung with `allow_anonymous` off);
+3. no block either way between caller and member;
+4. the member's `from`: `everyone`; `accounts` (no guests); `contacts` (mutual
+   follows, or someone the member has written to, plainly or encrypted, in a
+   1:1 conversation);
+5. the member's countries against the caller's country at that request:
+   under `deny` a listed country is refused, under `allow` anything unlisted
+   is, unknown (`ZZ`) included. The country is never stored with the call.
+
+A member who fails is `refused` and never rung. A 1:1 call with a refused
+member is `403 CallUnavailable`, the same whatever the reason; a group call
+goes ahead without them if anyone is left to ring. Starting calls is limited
+per user: 10 a minute for an account and 3 for a guest (`calls_start`), on
+top of the per-address tiers.
+
+### Calls and guest settings (admin)
+
+`GET /admin/calls/settings` (`CallSettingsGet`) and `PUT
+/admin/calls/settings` (`CallSettingsSet`, any subset by name):
+
+| Setting | Default | |
+|---|---|---|
+| `calls.enabled` | true | Calls at all |
+| `calls.allow_anonymous` | true | Guests may start calls and be rung |
+| `calls.max_members` | 8 | 2 to 8 (libcvc's limit) |
+| `calls.ring_seconds` | 45 | |
+| `calls.relay_url` | none | The arisrv beside this instance (`ws://` or `wss://`); empty turns calls off |
+| `calls.history_days` | 90 | Ended calls older than this are deleted |
+| `guests.enabled` | true | Guest sign-in at all |
+| `guests.offer_merge_on_signin` | true | |
+| `guests.idle_days` | 30 | |
+
+An unknown name or a bad value is `400`, and nothing is stored.
+
 ## Error Responses
 
 All errors return JSON with a `detail` field:

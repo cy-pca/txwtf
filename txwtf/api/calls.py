@@ -142,6 +142,19 @@ def get_calls_router(
             raise HTTPException(status_code=401, detail="Unknown user")
         return user
 
+    async def _charge_calls_start(user: User) -> None:
+        # Per user, not per address: 10 a minute, 3 for a guest.
+        from txwtf.core import ratelimit as rl
+
+        policy = rl.get_policy("calls_start_guest" if user.is_guest else "calls_start")
+        decision = await rl.check_rate_limit("user:{}".format(user.id), policy)
+        if not decision.allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many calls started; try again shortly",
+                headers=decision.headers,
+            )
+
     @router.get("/config", summary="Whether calls are on, and the relay")
     async def call_config() -> Dict[str, Any]:
         """``{enabled, allow_anonymous, relay_url, max_members}``. No login."""
@@ -177,6 +190,7 @@ def get_calls_router(
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
             async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 me = await _me(session, token_payload)
+                await _charge_calls_start(me)
                 call, created = await calls.start_call(
                     session,
                     me,

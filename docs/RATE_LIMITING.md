@@ -53,6 +53,8 @@ limiting off.
 | `auth_identifier` | 50/min | — | Password surfaces, **per targeted account**, failures only |
 | `auth_email` | 5/min | — | Endpoints that send mail or create accounts |
 | `guest_create` | 10/hour | — | New guest rows, **per client address**, charged by `/guest/login` only when it makes one (not by `/guest/login/hub`, whose caller is a hub's service account) |
+| `calls_start` | 10/min | — | Starting calls (`POST /calls`), **per account** |
+| `calls_start_guest` | 3/min | — | Starting calls, **per guest** |
 | `search` | 120/min | 20/10s | Interactive search (debounced typeahead) |
 | `expensive` | 60/min | 20/10s | Outbound fetches, media processing, external APIs |
 | `write` | 120/min | 20/10s | Authenticated mutations (default for non-GET) |

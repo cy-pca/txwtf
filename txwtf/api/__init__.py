@@ -8547,6 +8547,11 @@ def create_app(
         prefix="/calls",
     )
 
+    # The calls and guest settings (CALLS_AND_GUESTS.md, C1d).
+    from txwtf.api.admin_calls import get_admin_calls_router
+
+    app.include_router(get_admin_calls_router(engine, jwt_secret, jwt_algorithm))
+
     # Calls: the call-signing public keys (CALLS_AND_GUESTS.md, C1e).
     from txwtf.api.calls import get_calls_router
 

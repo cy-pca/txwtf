@@ -64,6 +64,7 @@ DEFAULT_ENABLED = True
 DEFAULT_ALLOW_ANONYMOUS = True
 DEFAULT_MAX_MEMBERS = 8
 DEFAULT_RING_SECONDS = 45
+DEFAULT_HISTORY_DAYS = 90
 
 END_HANGUP = "hangup"
 END_NO_ANSWER = "no_answer"
@@ -145,7 +146,117 @@ async def call_settings(session: AsyncSession) -> Dict[str, Any]:
         "ring_seconds": _int(
             await _setting(session, "ring_seconds"), DEFAULT_RING_SECONDS, 5, 600
         ),
+        "history_days": _int(
+            await _setting(session, "history_days"), DEFAULT_HISTORY_DAYS, 1, 3650
+        ),
     }
+
+
+# The admin view of calls.* and guests.* (C1d). guests.salt is a secret and is
+# never shown or set here.
+_ADMIN_FIELDS = {
+    # name: (group, key, kind, low, high)
+    "calls.enabled": ("calls", "enabled", bool, None, None),
+    "calls.allow_anonymous": ("calls", "allow_anonymous", bool, None, None),
+    "calls.max_members": ("calls", "max_members", int, 2, 8),
+    "calls.ring_seconds": ("calls", "ring_seconds", int, 5, 600),
+    "calls.relay_url": ("calls", "relay_url", str, None, None),
+    "calls.history_days": ("calls", "history_days", int, 1, 3650),
+    "guests.enabled": ("guests", "enabled", bool, None, None),
+    "guests.offer_merge_on_signin": (
+        "guests",
+        "offer_merge_on_signin",
+        bool,
+        None,
+        None,
+    ),
+    "guests.idle_days": ("guests", "idle_days", int, 1, 3650),
+}
+
+
+async def admin_settings(session: AsyncSession) -> Dict[str, Any]:
+    """Every ``calls.*`` and ``guests.*`` setting, as stored or defaulted.
+
+    ``calls.enabled`` here is the switch itself; calls are on only when it is
+    and ``calls.relay_url`` is set (:func:`call_settings`).
+    """
+    from txwtf.core import guests
+
+    settings = await call_settings(session)
+    return {
+        "calls.enabled": _bool(await _setting(session, "enabled"), DEFAULT_ENABLED),
+        "calls.allow_anonymous": settings["allow_anonymous"],
+        "calls.max_members": settings["max_members"],
+        "calls.ring_seconds": settings["ring_seconds"],
+        "calls.relay_url": settings["relay_url"],
+        "calls.history_days": settings["history_days"],
+        "guests.enabled": await guests.guests_enabled(session),
+        "guests.offer_merge_on_signin": await guests.offer_merge_on_signin(session),
+        "guests.idle_days": await guests.idle_days(session),
+    }
+
+
+async def set_admin_settings(
+    session: AsyncSession, changes: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Store the given settings (any subset). ValueError for an unknown name
+    or a value out of range; nothing is stored then."""
+    from urllib.parse import urlparse
+
+    from txwtf.core import set_setting
+    from txwtf.core.content_retention import _as_root
+
+    staged = []
+    for name, value in changes.items():
+        if name not in _ADMIN_FIELDS:
+            raise ValueError("unknown setting: {}".format(name))
+        group, key, kind, low, high = _ADMIN_FIELDS[name]
+        if kind is bool:
+            if not isinstance(value, bool):
+                raise ValueError("{} must be true or false".format(name))
+            stored = "true" if value else "false"
+        elif kind is int:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("{} must be a whole number".format(name))
+            if not low <= value <= high:
+                raise ValueError("{} must be {} to {}".format(name, low, high))
+            stored = str(value)
+        else:
+            stored = (value or "").strip()
+            if stored:
+                parsed = urlparse(stored)
+                if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+                    raise ValueError("{} must be a ws:// or wss:// URL".format(name))
+        staged.append((group, key, stored))
+    with _as_root(session):
+        for group, key, stored in staged:
+            await set_setting(session, group, key, stored)
+    return await admin_settings(session)
+
+
+async def prune_history(session: AsyncSession, now: Optional[datetime] = None) -> int:
+    """Delete ended calls older than ``calls.history_days``, with their
+    members. Returns how many calls."""
+    from sqlalchemy import delete as sa_delete
+
+    now = now or _now()
+    days = (await call_settings(session))["history_days"]
+    cutoff = now - timedelta(days=days)
+    ids = list(
+        (
+            await session.exec(
+                select(Call.id).where(
+                    Call.state == CallState.ENDED.value, Call.created_at < cutoff
+                )
+            )
+        ).all()
+    )
+    if not ids:
+        return 0
+    await session.exec(sa_delete(CallMember).where(col(CallMember.call_id).in_(ids)))
+    await session.exec(sa_delete(Call).where(col(Call.id).in_(ids)))
+    await session.commit()
+    return len(ids)
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +560,54 @@ async def _blocks_among(
     return {(a, b) for a, b in rows}
 
 
+def caller_country(request: Optional[Any]) -> str:
+    """The caller's country at this request, ``ZZ`` when unknown. Computed
+    for the check and never stored with the call."""
+    from txwtf.core import geo
+    from txwtf.core import ratelimit as rl
+
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return "ZZ"
+    client = getattr(request, "client", None)
+    peer = client.host if client is not None else None
+    try:
+        identity = rl.client_identity(peer, headers.get("x-forwarded-for"))
+        return geo.country_code(identity) or "ZZ"
+    except Exception:
+        return "ZZ"
+
+
+async def _contacts(session: AsyncSession, member_id: int, caller_id: int) -> bool:
+    """``from: contacts``: a mutual follow, or someone the member has written
+    to, plainly or encrypted, in a 1:1 conversation. (Every call is rung
+    inside a conversation the two share, so "shares a conversation" alone
+    would admit everyone.)"""
+    from txwtf.core.model import DirectMessage, EncryptedMessage
+    from txwtf.core.social import are_friends
+
+    if await are_friends(session, member_id, caller_id):
+        return True
+    p1, p2 = sorted([member_id, caller_id])
+    for model in (DirectMessage, EncryptedMessage):
+        wrote = (
+            await session.exec(
+                select(model.id)
+                .join(Conversation, Conversation.id == model.conversation_id)
+                .where(
+                    Conversation.is_group == False,  # noqa: E712
+                    Conversation.participant_1_id == p1,
+                    Conversation.participant_2_id == p2,
+                    model.sender_id == member_id,
+                )
+                .limit(1)
+            )
+        ).first()
+        if wrote is not None:
+            return True
+    return False
+
+
 async def refused_by_check(
     session: AsyncSession,
     caller: User,
@@ -459,12 +618,46 @@ async def refused_by_check(
     country: Optional[str] = None,
     check_country: bool = True,
 ) -> bool:
-    """Whether the check refuses ringing ``member_id`` for ``caller``.
+    """Whether the check refuses ringing ``member_id`` for ``caller``
+    (docs/roadmap/CALLS_AND_GUESTS.md section 4), in order:
 
-    C1c checks blocks either way; C1d adds the guest rules, the member's
-    ``from`` and countries (docs/roadmap/CALLS_AND_GUESTS.md section 4).
+    1. calls on (checked by :func:`start_call` for the whole call);
+    2. a guest caller needs ``calls.allow_anonymous`` and the member's
+       ``anonymous`` set to ``allow`` (and a guest member isn't rung while
+       ``calls.allow_anonymous`` is off);
+    3. no block either way;
+    4. the member's ``from``;
+    5. the member's countries against the caller's country: under ``deny`` a
+       listed country is refused, under ``allow`` anything unlisted is, ``ZZ``
+       (unknown) included.
     """
-    return (caller.id, member_id) in blocks or (member_id, caller.id) in blocks
+    from txwtf.core.call_policy import get_call_policy
+
+    settings = settings or await call_settings(session)
+    policy = await get_call_policy(session, member_id)
+    member = await session.get(User, member_id)
+    if member is None:
+        return True
+    if (caller.is_guest or member.is_guest) and not settings["allow_anonymous"]:
+        return True
+    if caller.is_guest and policy is not None and policy.anonymous != "allow":
+        return True
+    if (caller.id, member_id) in blocks or (member_id, caller.id) in blocks:
+        return True
+    ring_from = policy.ring_from if policy is not None else "everyone"
+    if ring_from == "accounts" and caller.is_guest:
+        return True
+    if ring_from == "contacts" and not await _contacts(session, member_id, caller.id):
+        return True
+    mode = policy.countries_mode if policy is not None else "off"
+    if mode != "off" and check_country:
+        listed = {c for c in (policy.countries or "").split(",") if c}
+        where = country or caller_country(request)
+        if mode == "deny" and where in listed:
+            return True
+        if mode == "allow" and where not in listed:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1011,8 +1204,8 @@ async def sweep(
 
 
 def _caller_country_for(request: Optional[Any]) -> Optional[str]:
-    """The caller's country for the check, computed once per call (C1d)."""
-    return None
+    """The caller's country for the check, computed once per call."""
+    return caller_country(request)
 
 
 def _presence_changed(session: AsyncSession, user_id: int) -> None:
