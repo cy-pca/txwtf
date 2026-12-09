@@ -26,22 +26,15 @@ Integration tests validate:
 
 # Exercise the SeaweedFS-backed S3 storage backend
 ./scripts/run-tests.sh --seaweedfs tests/test_storage_s3.py -v
-
-# Run the backend pytest suite plus Jest/Playwright smoke tests
-./scripts/run-tests.sh --frontend
-
-# Skip pytest and run the frontend smoke tests only
-./scripts/run-tests.sh --frontend-only
 ```
 
-## Frontend Smoke Tests
+## Frontend tests
 
-Passing `--frontend` to `scripts/run-tests.sh` keeps the existing pytest workflow but adds two browser-focused layers, while `--frontend-only` skips pytest and executes just these checks:
-
-- **Jest + JSDOM** unit coverage lives in `frontend/__tests__` and can import the production browser code (for example `txwtf/static/js/api.js`).
-- **Playwright smoke tests** under `frontend/playwright` hit the FastAPI backend that the script now exposes on [http://localhost:8087](http://localhost:8087). This container stays internal to Docker when you skip `--frontend`.
-
-Both suites run inside the `test-runner` image, which now bundles Node.js 20 and the Chromium browser. You can point Playwright at a different environment by overriding `PLAYWRIGHT_TEST_BASE_URL` before invoking the script regardless of which flag you use.
+The web app and its Jest and Playwright suites moved to
+[cy-pca/txwtf-spa](https://github.com/cy-pca/txwtf-spa) (docs/roadmap/SPA_SPLIT.md). Its CI
+runs Playwright against a stub backend, and nightly against a released `txwtf-cp312`. To run
+them against a backend from this repository, start one and set `PLAYWRIGHT_TEST_BASE_URL`
+in a txwtf-spa checkout.
 
 For QA scenarios where you want an interactive backend plus the same dependencies:
 

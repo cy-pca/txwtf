@@ -95,7 +95,7 @@ and move the cvcpkg pin.
 | `migrations/` | Alembic migrations |
 | `recipes/` | cvcpkg recipes for `txwtf-cp312` and `txwtf-client-cp3*` |
 | `deploy/systemd/` | systemd unit templates and deploy scripts, shipped in the package |
-| `tests/`, `frontend/` | pytest suites; Jest and Playwright frontend tests |
+| `tests/` | pytest suites (the web app and its tests: cy-pca/txwtf-spa) |
 | `scripts/` | Test, deploy and maintenance scripts, including `cvcpkg_pins.py` |
 | `docs/` | Documentation, indexed in [docs/README.md](docs/README.md) |
 

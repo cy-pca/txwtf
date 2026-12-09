@@ -477,21 +477,24 @@ COPY clients/python ./clients/python
 RUN poetry install --no-interaction --no-ansi --no-root --only main \
     --extras "postgres s3 mail geo perf"
 
-# The web app, txwtf-spa, from cvcpkg.org (cy-pca/txwtf-spa) when
-# TXWTF_SPA_VERSION is set; docs/roadmap/SPA_SPLIT.md. Without it the image
-# serves the source tree's txwtf/static/ as before, until the cut-over removes it.
+# The web app, txwtf-spa, from cvcpkg.org (cy-pca/txwtf-spa;
+# docs/roadmap/SPA_SPLIT.md): the release deploy/txwtf-spa.version pins, or
+# TXWTF_SPA_VERSION when given. This repository no longer carries the web app.
 ARG TXWTF_SPA_VERSION=
 # The cvcpkg CLI, pinned as .github/workflows/cvcpkg-publish.yml pins it.
 ARG CVCPKG_SHA=77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
-RUN mkdir -p /opt/txwtf-spa && if [ -n "${TXWTF_SPA_VERSION}" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends git && \
-        python3 -m venv /tmp/cvcpkg && \
-        /tmp/cvcpkg/bin/pip install --quiet "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" && \
-        /tmp/cvcpkg/bin/cvcpkg install "cy-pca/txwtf-spa==${TXWTF_SPA_VERSION}" --prefix /tmp/txwtf-spa && \
-        cp -a /tmp/txwtf-spa/share/txwtf-spa/web /opt/txwtf-spa/web && \
-        test -f /opt/txwtf-spa/web/index.html && \
-        rm -rf /tmp/cvcpkg /tmp/txwtf-spa /var/lib/apt/lists/*; \
-    fi
+COPY deploy/txwtf-spa.version /tmp/txwtf-spa.version
+RUN spa="${TXWTF_SPA_VERSION:-$(tr -d '[:space:]' < /tmp/txwtf-spa.version)}" && \
+    test -n "$spa" && \
+    apt-get update && apt-get install -y --no-install-recommends git && \
+    python3 -m venv /tmp/cvcpkg && \
+    /tmp/cvcpkg/bin/pip install --quiet "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" && \
+    /tmp/cvcpkg/bin/cvcpkg install "cy-pca/txwtf-spa==${spa}" --prefix /tmp/txwtf-spa && \
+    mkdir -p /opt/txwtf-spa && \
+    cp -a /tmp/txwtf-spa/share/txwtf-spa/web /opt/txwtf-spa/web && \
+    test -f /opt/txwtf-spa/web/index.html && \
+    printf '%s\n' "$spa" > /opt/txwtf-spa/VERSION && \
+    rm -rf /tmp/cvcpkg /tmp/txwtf-spa /tmp/txwtf-spa.version /var/lib/apt/lists/*
 
 # Production stage
 FROM python:3.12-slim
@@ -515,9 +518,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy installed packages from builder
 COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
-# The web app, when the build installed one (TXWTF_SPA_VERSION).
-ARG TXWTF_SPA_VERSION=
-ENV TXWTF_SPA_VERSION=${TXWTF_SPA_VERSION}
+# The web app (/opt/txwtf-spa/VERSION says which txwtf-spa release).
 COPY --from=builder /opt/txwtf-spa /opt/txwtf-spa
 
 # Copy application code
@@ -552,10 +553,8 @@ set -e
 CMD_ARGS="--host 0.0.0.0 --port 8086"
 
 # Serve the txwtf-spa this image was built with, unless TXWTF_WEB_DIR says
-# otherwise; without one, the backend serves the source tree's txwtf/static/.
-if [ -z "${TXWTF_WEB_DIR:-}" ] && [ -f /opt/txwtf-spa/web/index.html ]; then
-    export TXWTF_WEB_DIR=/opt/txwtf-spa/web
-fi
+# otherwise.
+export TXWTF_WEB_DIR="${TXWTF_WEB_DIR:-/opt/txwtf-spa/web}"
 
 if [ "${TXWTF_INIT_DB}" = "true" ]; then
     echo "Database initialization enabled (TXWTF_INIT_DB=true)"

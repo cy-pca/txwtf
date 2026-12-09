@@ -68,33 +68,9 @@ class TestResolveWebDir(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TXWTF_WEB_DIR": "/from/env"}):
             self.assertEqual(resolve_web_dir(), Path("/from/env"))
 
-    def _default_with(self, installed, source):
-        with (
-            mock.patch.dict(os.environ, {"TXWTF_WEB_DIR": ""}),
-            mock.patch.object(web, "INSTALLED_WEB_DIR", installed),
-            mock.patch.object(web, "SOURCE_WEB_DIR", source),
-        ):
-            return resolve_web_dir()
-
-    def test_default_prefers_txwtf_spa_in_the_prefix(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            installed, source = Path(tmp, "installed"), Path(tmp, "source")
-            for d in (installed, source):
-                d.mkdir()
-                (d / "index.html").write_text("<html></html>")
-            self.assertEqual(self._default_with(installed, source), installed)
-
-    def test_default_falls_back_to_a_source_checkout(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            installed, source = Path(tmp, "installed"), Path(tmp, "source")
-            source.mkdir()
-            (source / "index.html").write_text("<html></html>")
-            self.assertEqual(self._default_with(installed, source), source)
-
-    def test_default_without_any_web_app_names_the_installed_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            installed, source = Path(tmp, "installed"), Path(tmp, "source")
-            self.assertEqual(self._default_with(installed, source), installed)
+    def test_default_is_txwtf_spa_in_this_prefix(self):
+        with mock.patch.dict(os.environ, {"TXWTF_WEB_DIR": ""}):
+            self.assertEqual(resolve_web_dir(), web.INSTALLED_WEB_DIR)
 
     def test_installed_path_is_in_this_prefix(self):
         self.assertEqual(

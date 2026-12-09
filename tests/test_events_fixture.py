@@ -1,11 +1,12 @@
 """
-The SPA's copy of the backend's event contract, frontend/fixtures/events.json.
+The backend's event contract for the web app, tests/fixtures/events.json.
 
-The SPA's jest tests check that it subscribes to the channels and listens for
-the event types the backend publishes. They read this fixture rather than
-txwtf/core/events.py, so the SPA can be tested without the backend's source
-(docs/roadmap/SPA_SPLIT.md). This test keeps the fixture in step: it fails when
-events.py changes and the fixture doesn't.
+cy-pca/txwtf-spa's jest tests check that the web app subscribes to the channels
+and listens for the event types the backend publishes. They read a copy of this
+fixture (its frontend/fixtures/events.json) rather than txwtf/core/events.py
+(docs/roadmap/SPA_SPLIT.md). This test keeps the fixture in step with events.py:
+it fails when events.py changes and the fixture doesn't. Copy a changed fixture
+to txwtf-spa.
 
 To regenerate it after changing events.py:
 
@@ -20,9 +21,7 @@ from unittest import mock
 
 from txwtf.core import events
 
-FIXTURE = (
-    Path(__file__).resolve().parent.parent / "frontend" / "fixtures" / "events.json"
-)
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "events.json"
 
 # Stand-in ids, swapped back for the placeholders in the exported channel names.
 _USER_ID = 424242
@@ -86,6 +85,6 @@ class TestEventsFixture(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             json.loads(FIXTURE.read_text(encoding="utf-8")),
             expected,
-            "frontend/fixtures/events.json is out of date; regenerate it with "
+            "tests/fixtures/events.json is out of date; regenerate it with "
             "TXWTF_UPDATE_FIXTURES=1 pytest tests/test_events_fixture.py",
         )

@@ -48,9 +48,10 @@ env:
 
 jobs:
   # =============================================================================
-  # Lint - Black formatting check (fast, fails fast on style issues), plus the
-  # jest frontend unit suite. The job keeps its name because "Lint (black)" is
-  # a required check on master.
+  # Lint - Black formatting check (fast, fails fast on style issues). The web
+  # app and its jest and Playwright suites live in cy-pca/txwtf-spa
+  # (docs/roadmap/SPA_SPLIT.md). The job keeps its name because "Lint (black)"
+  # is a required check on master.
   # =============================================================================
   lint:
     name: Lint (black)
@@ -111,30 +112,6 @@ jobs:
           .github/scripts/retry.sh .venv-client/bin/pip install --quiet ./clients/python
           .venv-client/bin/python -c "import txwtf_client; txwtf_client.TxwtfClient('http://localhost'); print('txwtf-client', txwtf_client.__version__, 'ws:', txwtf_client.HAS_WEBSOCKETS)"
           .venv-client/bin/pip list --format=freeze
-
-      # frontend/__tests__ pins the SPA's wiring: api.js routes, deep links,
-      # the websocket event contract with txwtf/core/events.py. Nothing else
-      # runs it: the Playwright lane calls `npx playwright test` directly.
-      # Node is not assumed on the runner host, so it runs in the Node major
-      # the test image installs (scripts/run-tests.sh), as the runner's user
-      # so node_modules is not root-owned. --ignore-scripts skips the
-      # Playwright browser download, which jest does not need.
-      - name: Frontend unit tests (jest)
-        env:
-          NODE_IMAGE: node:20-bookworm-slim
-        run: |
-          # Pulls can lose containerd's ingest race on these shared hosts.
-          for attempt in 1 2 3; do
-            docker pull -q "$NODE_IMAGE" && break
-            [ "$attempt" = 3 ] && { echo "::error::could not pull $NODE_IMAGE"; exit 1; }
-            sleep 5
-          done
-          docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            -e HOME=/tmp -e npm_config_cache=/tmp/npm-cache -e CI=true \
-            -v "${GITHUB_WORKSPACE}:/work" -w /work \
-            "$NODE_IMAGE" \
-            sh -c "npm ci --ignore-scripts --no-audit --no-fund && npx jest --ci"
 
       - name: Cleanup
         if: always()
@@ -317,7 +294,7 @@ jobs:
     name: Build test image
     timeout-minutes: 90
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
-    # integration-postgres / integration-seaweedfs-s3 / frontend-tests all run the
+    # integration-postgres / integration-seaweedfs-s3 / the other integration lanes run the
     # identical Dockerfile.test-suite image, and each calls
     # .github/scripts/ensure-test-image.sh before starting containers. A lane on
     # this job's host finds the image this job built; a lane on another host
@@ -328,9 +305,9 @@ jobs:
     # the project's runners cost ~8 min here and ~5 min in each lane.
     # The image excludes the app tree (compose bind-mounts .:/app at runtime), so
     # it is a stable deps/browser environment, not a per-commit artifact. Runs on
-    # every event (frontend-tests, which is not master-gated, needs it) and is
-    # intentionally NOT gated on unit-tests so the frontend lane is not queued
-    # behind the multi-hour backend suite.
+    # every event and is intentionally NOT gated on unit-tests, so a lane that
+    # needs it is not queued behind the multi-hour backend suite. (The
+    # Playwright lane that also used it moved to cy-pca/txwtf-spa.)
     env:
       TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
     steps:
@@ -1045,225 +1022,6 @@ jobs:
           rm -rf .venv
 
   # =============================================================================
-  # Frontend Tests (Optional - if Playwright is configured)
-  # =============================================================================
-  frontend-tests:
-    name: Frontend Tests (Playwright)
-    # 110. The suite is ~182 tests and now runs on a pinned 4 workers
-    # (playwright.config.js) so the result stops depending on which runner
-    # takes the job. That trades wall-clock for determinism: the runner that
-    # produces the good result already takes ~62 minutes.
-    timeout-minutes: 110
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
-    # Needs build-image (the fast, image-only job) but deliberately NOT
-    # unit-tests, unlike the integration lanes. Those gate on the backend suite
-    # so a broken backend does not burn container builds. These test the SPA and
-    # do not depend on the Python suite passing, and queueing them behind a lane
-    # that takes hours is a large part of why the frontend went untested in
-    # practice: by the time the gate opened the run had often already been
-    # cancelled. build-image runs in parallel with unit-tests, so this still
-    # starts promptly.
-    needs: build-image
-    env:
-      # Unique compose project per lane (see integration-postgres for rationale).
-      COMPOSE_PROJECT_NAME: txwtf-${{ github.job }}-${{ github.run_id }}
-      # Match the build-image job's tag so the generated compose resolves
-      # backend/test-runner to the image ensure-test-image.sh provides.
-      TXWTF_TEST_IMAGE: txwtf-test-suite:${{ github.run_id }}
-    steps:
-      - name: Prune docker cache (self-hosted runner disk hygiene)
-        run: |
-          docker container prune -f --filter "until=2h" 2>/dev/null || true
-          docker image prune -af --filter "until=24h" 2>/dev/null || true
-          # NOTE: `docker volume prune -f` and `docker buildx prune` are
-          # deliberately NOT run here. On this shared self-hosted runner the
-          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
-          # in parallel against ONE Docker daemon. An unfiltered volume prune
-          # deletes volumes another lane is mid-setup on (seen as S3
-          # "No such key" and Postgres "unexpected EOF"), and buildx prune
-          # resets an in-flight build in another lane (Playwright "connection
-          # reset by peer"). Each lane already reclaims its own resources via
-          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
-          # left to the scheduled Runner Cleanup workflow, which is guarded so
-          # it does not prune while a run is active.
-
-      - name: Reset workspace (remove root-owned artifacts from prior runs)
-        run: |
-          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
-            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
-              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
-              || true
-          fi
-
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Scratch on the ramdisk
-        uses: ./.github/actions/ramdisk-scratch
-
-      - name: Check if frontend tests exist
-        id: check_frontend
-        run: |
-          if [ -d "frontend/playwright" ] && ls frontend/playwright/*.spec.js 1> /dev/null 2>&1; then
-            echo "has_tests=true" >> $GITHUB_OUTPUT
-          else
-            echo "has_tests=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Generate docker-compose file
-        if: steps.check_frontend.outputs.has_tests == 'true'
-        run: |
-          # The compose file is generated by run-tests.sh, not committed.
-          # No `2>/dev/null || true` and no "if absent" guard: the file is
-          # gitignored and checkout cleans the workspace, so it is ALWAYS
-          # absent, and swallowing stderr here once hid a six-hour stall.
-          # Regeneration is idempotent, so just run it and let it fail loudly.
-          ./scripts/run-tests.sh --generate-only
-
-      - name: Make sure the test image is on this host
-        if: steps.check_frontend.outputs.has_tests == 'true'
-        timeout-minutes: 75
-        run: |
-          # Already here when build-image ran on this host; otherwise built here
-          # once, serialised per host (.github/scripts/ensure-test-image.sh).
-          # Compose resolves `image:` to TXWTF_TEST_IMAGE, and nothing below
-          # passes --build.
-          .github/scripts/ensure-test-image.sh
-
-      - name: Start backend services
-        if: steps.check_frontend.outputs.has_tests == 'true'
-        timeout-minutes: 10
-        run: |
-          # Only the backend (compose starts what it depends on). A bare
-          # `up -d` also started test-runner, whose default command is
-          # `pytest tests/`: the whole Python suite ran against this
-          # PostgreSQL alongside the backend, and its schema setup raced the
-          # backend's create_all (#11's run 45137947698: the backend exited
-          # with a duplicate CREATE TYPE wallettype). The Playwright step runs
-          # test-runner itself, with `run --rm`.
-          docker compose -f docker-compose.test-suite.yml up -d backend
-          sleep 20
-
-      - name: Wait for backend
-        if: steps.check_frontend.outputs.has_tests == 'true'
-        run: |
-          # Probe the backend over the docker-compose network using the same
-          # hostname/port that the Playwright runner will use, so the wait and
-          # the test step agree on the target.
-          ready=0
-          for i in $(seq 1 30); do
-            if docker compose -f docker-compose.test-suite.yml run --rm --no-deps \
-                 test-runner bash -lc "curl -sf http://backend:8086/ > /dev/null"; then
-              echo "Backend is ready"
-              ready=1
-              break
-            fi
-            echo "Waiting for backend... ($i/30)"
-            sleep 3
-          done
-          # A backend that never answers used to fall through to the test
-          # step, which then failed every test with ERR_NAME_NOT_RESOLVED
-          # (the container had exited, so compose DNS dropped it), and
-          # Cleanup's `down -v` removed the container, so its output was never
-          # seen. Show why it died, then fail here instead.
-          if [ "$ready" != 1 ]; then
-            echo "::error title=Backend never became ready::see the backend's state and log below"
-            docker compose -f docker-compose.test-suite.yml ps -a || true
-            for c in $(docker compose -f docker-compose.test-suite.yml ps -aq backend 2>/dev/null || true); do
-              docker inspect -f 'backend {{.Name}}: status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$c" || true
-            done
-            echo "--- backend log (last 300 lines) ---"
-            docker compose -f docker-compose.test-suite.yml logs --no-color --tail=300 backend || true
-            echo "--- host ---"
-            df -h / /var/lib/docker 2>/dev/null || true
-            free -m || true
-            exit 1
-          fi
-
-      - name: Run Playwright tests in test-runner container
-        id: playwright
-        # 75. The 20-minute bound originally killed the first run that
-        # actually executed, mid-suite at test 73 of 180. 60 then proved too
-        # tight once workers were pinned to 4 -- a run was killed at test 147
-        # of 182, which tells us less than a noisy result does. Still a bound,
-        # not an invitation to hang: the job timeout backstops it.
-        timeout-minutes: 75
-        if: steps.check_frontend.outputs.has_tests == 'true'
-        # A failing Playwright run now fails this step. It used to exit 0
-        # unconditionally so a flaky UI test could not block merges, but
-        # combined with the runaway above that meant the lane reported success
-        # while executing no tests at all -- the worst of both worlds.
-        #
-        # This does not block merges: "Frontend Tests" is not a required check
-        # on master (only "Lint (black)" and "Unit Tests" are), so a red run
-        # marks the PR UNSTABLE and stays mergeable. The difference is that the
-        # result is now honest. The report artifact is still uploaded on
-        # failure by the step below, which runs on `always()`.
-        run: |
-          set +e
-          docker compose -f docker-compose.test-suite.yml run --rm \
-            -e PLAYWRIGHT_TEST_BASE_URL="http://backend:8086" \
-            test-runner \
-            bash -lc "npx playwright test --reporter=list"
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            echo "::error title=Playwright tests failed::Playwright exited with status $status. See the playwright-report artifact for details."
-            echo "PLAYWRIGHT_STATUS=$status" >> "$GITHUB_ENV"
-          fi
-          exit "$status"
-
-      - name: Make Playwright artifacts readable
-        # Gated only on the tests having run. It used to also require
-        # env.PLAYWRIGHT_STATUS, which is set by the test step -- but that step
-        # now exits non-zero on failure, and the variable did not survive to be
-        # visible here, so both this and the upload below were skipped on the
-        # one run that actually had failures to report. Dropping the condition
-        # means the report exists exactly when there is something to look at.
-        # Only when there is something to diagnose. Uploading on every run
-        # cost 2.7GB of Actions storage in three days: a failing run retains
-        # a trace per failed test, and the 37-failure runs produced
-        # 300-560MB each. Keyed off the step's real outcome rather than an
-        # env var set inside it, which is what silently never fired before.
-        if: always() && steps.check_frontend.outputs.has_tests == 'true' && steps.playwright.outcome == 'failure'
-        run: |
-          # Make root-owned playwright artifacts (created inside the container)
-          # readable to the runner so actions/upload-artifact can read them.
-          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
-            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
-              sh -c "chmod -R a+rX /work/frontend/playwright-report /work/test-results 2>/dev/null || true" \
-              || true
-          fi
-
-      - name: Upload Playwright report artifact
-        # Only when there is something to diagnose. Uploading on every run
-        # cost 2.7GB of Actions storage in three days: a failing run retains
-        # a trace per failed test, and the 37-failure runs produced
-        # 300-560MB each. Keyed off the step's real outcome rather than an
-        # env var set inside it, which is what silently never fired before.
-        if: always() && steps.check_frontend.outputs.has_tests == 'true' && steps.playwright.outcome == 'failure'
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report
-          path: |
-            frontend/playwright-report/
-            test-results/
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Cleanup
-        if: always()
-        run: |
-          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
-          docker compose -f docker-compose.test-suite.yml down -v --remove-orphans 2>/dev/null || true
-          # Remove root-owned Playwright artifacts so the next checkout on
-          # this self-hosted runner does not hit EACCES on unlink.
-          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
-            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
-              sh -c "rm -rf /work/test-results /work/frontend/playwright-report /work/node_modules /work/.pytest_cache" \
-              || true
-          fi
-
-  # =============================================================================
   # Summary Job - Reports overall status
   # =============================================================================
   ci-summary:
@@ -1281,7 +1039,6 @@ jobs:
       - integration-mysql
       - integration-seaweedfs-s3
       - integration-traffic-cvcpkg
-      - frontend-tests
     if: always()
     steps:
       - name: Check job results
@@ -1296,7 +1053,6 @@ jobs:
           MYSQL: ${{ needs.integration-mysql.result }}
           SEAWEEDFS: ${{ needs.integration-seaweedfs-s3.result }}
           TRAFFIC_PG18: ${{ needs.integration-traffic-cvcpkg.result }}
-          FRONTEND: ${{ needs.frontend-tests.result }}
           IS_MASTER_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: |
           echo "=== CI Pipeline Summary ==="
@@ -1311,7 +1067,6 @@ jobs:
           echo "Integration (MySQL):      $MYSQL"
           echo "Integration (SeaweedFS):  $SEAWEEDFS"
           echo "Traffic (cvcpkg PG 18.4): $TRAFFIC_PG18"
-          echo "Frontend Tests:           $FRONTEND"
           echo ""
 
           failed=0
@@ -1342,7 +1097,7 @@ jobs:
           require_pass "Lint (black)" "$LINT"
           require_pass "Unit Tests" "$UNIT"
 
-          # build-image runs on every event (frontend-tests consumes it), so it
+          # build-image runs on every event, so it
           # must succeed -- if it did not, the image-consuming lanes were skipped
           # for lack of an image and their status is not trustworthy on its own.
           require_pass "Build test image" "$BUILD_IMAGE"
@@ -1357,17 +1112,6 @@ jobs:
             require_pass_or_skip "Integration (SeaweedFS S3)" "$SEAWEEDFS"
           fi
 
-          # frontend-tests is no longer report-only. It used to exit 0 come
-          # what may, which combined with the runaway in the generate step
-          # meant the lane could report success having run no tests at all.
-          # It runs on every event (no master-only gate), so `skipped` is not
-          # an expected state here.
-          #
-          # This still does not block merges: neither this summary nor
-          # "Frontend Tests" is a required check on master, so a red SPA run
-          # marks the PR UNSTABLE and leaves it mergeable. It just stops
-          # reporting green for work that never happened.
-          require_pass "Frontend Tests" "$FRONTEND"
 
           if [ "$failed" -ne 0 ]; then
             echo "::error::CI Summary: one or more required jobs did not pass"

@@ -4,7 +4,9 @@
 > **Status:** Approved (Joe, 2026-12-06).
 > - Phase 1: done (#40).
 > - Phase 2: done in cy-pca/txwtf-spa (#1, #2). The packages are published on its first `v*` tag.
-> - Phase 3: under way (this repository's part).
+> - Phase 3: done (#53).
+> - Phase 4: done (cy-pca/ops#20, cy-pca/txwtf-fleet#9, cy-pca/provisioning#133, cy-pca/nicotina#80, cy-pca/sublevels#185).
+> - Phase 5: this cut-over. `txwtf/static/`, `frontend/` and the Node tooling are gone; web app changes go to cy-pca/txwtf-spa.
 > **Decided:**
 > - The package is `txwtf-spa`, in its own repository, `cy-pca/txwtf-spa`.
 > - It deploys either on its own, pointed at a separate backend, or with the backend as today.

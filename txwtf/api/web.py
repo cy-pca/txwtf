@@ -9,10 +9,11 @@ Two directories are served at ``/static``:
   directory always comes first.
 * The SPA's web directory, ``TXWTF_WEB_DIR``. Without it, the backend uses
   txwtf-spa's web directory in its own prefix (``<sys.prefix>/share/txwtf-spa/web``,
-  as ``txwtf-full`` installs it) when there is one, else the package's
-  ``static/``, which only a source checkout still has (docs/roadmap/SPA_SPLIT.md).
-  It may be absent, in which case the API and the backend pages work as usual
-  and ``/app`` answers 404.
+  as ``txwtf-full`` installs it). The web app is its own project,
+  cy-pca/txwtf-spa (docs/roadmap/SPA_SPLIT.md); in a source checkout, point
+  ``TXWTF_WEB_DIR`` at a txwtf-spa checkout's ``web/``. It may be absent, in
+  which case the API and the backend pages work as usual and ``/app``
+  answers 404.
 
 The SPA's half of the contract (the ``/app`` routes and the branding IDs) is
 in docs/FRONTEND.md.
@@ -29,8 +30,6 @@ PACKAGE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = PACKAGE_DIR / "assets"
 # txwtf-spa's web directory when it is installed into this interpreter's prefix.
 INSTALLED_WEB_DIR = Path(sys.prefix) / "share" / "txwtf-spa" / "web"
-# The SPA's files in a source checkout (until the cut-over removes them).
-SOURCE_WEB_DIR = PACKAGE_DIR / "static"
 
 # Element IDs in the SPA's index.html that ``_rendered_index()`` fills with the
 # site's branding before first paint (docs/FRONTEND.md#branding).
@@ -53,14 +52,10 @@ NO_SPA_NOTE = (
 
 
 def default_web_dir() -> Path:
-    """txwtf-spa in this prefix, else a source checkout's ``static/``.
+    """txwtf-spa's web directory in this prefix, whether or not it is installed.
 
-    When neither has an index.html, the installed path is returned, so the 404
-    note names where the web app would go.
+    When it isn't, ``/app`` answers the 404 note.
     """
-    for candidate in (INSTALLED_WEB_DIR, SOURCE_WEB_DIR):
-        if (candidate / "index.html").is_file():
-            return candidate
     return INSTALLED_WEB_DIR
 
 

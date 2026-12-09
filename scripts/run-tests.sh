@@ -21,10 +21,6 @@ COMPOSE_FILE="$PROJECT_DIR/docker-compose.test-suite.yml"
 SEAWEEDFS_COMPOSE_FILE="$PROJECT_DIR/docker-compose.test-suite-seaweedfs.yml"
 USE_SEAWEEDFS=false
 COMPOSE_ARGS=()
-RUN_FRONTEND_TESTS=false
-RUN_PYTEST=true
-FRONTEND_BASE_URL_CONTAINER="http://backend:8086"
-FRONTEND_BASE_URL_HOST="http://localhost:8087"
 
 # Colors for output
 RED='\033[0;31m'
@@ -175,7 +171,7 @@ services:
         networks:
             - txwtf-testsuite
 
-    # FastAPI backend used by Playwright browser tests
+    # FastAPI backend: a running server for clients (txwtf-spa's Playwright suite can use it)
     backend:
         # Explicit, stable tag so CI can build this image ONCE (in the
         # build-image job), docker-save it, and have every lane docker-load and
@@ -225,10 +221,10 @@ services:
             IMAP_USER: ${IMAP_USER:-qa-inbox@txwtf.test}
             IMAP_PASSWORD: ${IMAP_PASSWORD:-readerpass}
             IMAP_USE_SSL: ${IMAP_USE_SSL:-false}
-        # Ephemeral host port (see postgres). Playwright inside the compose
-        # network hits http://backend:8086 directly, so no fixed host port is
-        # needed. For host-based access (e.g. a local `--frontend` run driving
-        # the API from the host) discover the mapped port with:
+        # Ephemeral host port (see postgres): a client inside the compose
+        # network reaches http://backend:8086 directly. For host-based access
+        # (e.g. txwtf-spa's Playwright suite against this backend) discover
+        # the mapped port with:
         #   docker compose -f docker-compose.test-suite.yml port backend 8086
         ports:
             - "8086"
@@ -337,12 +333,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Node.js 20.x for frontend tooling
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && npm install -g npm@10.8.2 \
-    && rm -rf /var/lib/apt/lists/*
-
 # Install poetry using official installer
 ENV POETRY_HOME=/opt/poetry
 # Matches the version developers use locally. It must be >= 2.0 to read the
@@ -361,7 +351,6 @@ ENV POETRY_VIRTUALENVS_CREATE=false
 COPY pyproject.toml poetry.lock ./
 # txwtf-client is a path dependency (pyproject), so poetry needs it here too
 COPY clients/python ./clients/python
-COPY package*.json ./
 
 # Install dependencies from the lock file.
 #
@@ -390,13 +379,9 @@ COPY package*.json ./
 # drivers (asyncpg, and psycopg2 built against libpq-dev above) that used to be
 # pip-installed here outside the lock.
 RUN poetry install --no-interaction --no-ansi --with dev --all-extras --no-root
-RUN npm ci
 
 # Copy application code
 COPY . .
-
-# Install Node-based browser dependencies for Playwright tests
-RUN npx playwright install --with-deps chromium
 
 # Install package
 RUN pip install -e .
@@ -427,9 +412,6 @@ start_infrastructure() {
     if [ "$USE_SEAWEEDFS" = true ]; then
         log_info "SeaweedFS S3 backend enabled"
     fi
-    if [ "$RUN_FRONTEND_TESTS" = true ]; then
-        log_info "Frontend browser smoke tests enabled (API at $FRONTEND_BASE_URL_HOST)"
-    fi
     
     # Stop any existing containers but don't fail if they don't exist
     $DOCKER_COMPOSE "${COMPOSE_ARGS[@]}" down 2>/dev/null || true
@@ -439,10 +421,6 @@ start_infrastructure() {
     if [ "$USE_SEAWEEDFS" = true ]; then
         services+=(seaweedfs seaweedfs-init)
         health_services+=(seaweedfs)
-    fi
-    if [ "$RUN_FRONTEND_TESTS" = true ]; then
-        services+=(backend)
-        health_services+=(backend)
     fi
     
     # Start services
@@ -518,27 +496,6 @@ run_tests() {
         log_error "Tests failed with exit code $exit_code"
     fi
     
-    return $exit_code
-}
-
-# Run Jest + Playwright frontend suite
-run_frontend_tests() {
-    log_test "Running frontend tests (Jest + Playwright)..."
-    echo ""
-
-    $DOCKER_COMPOSE "${COMPOSE_ARGS[@]}" run --rm \
-        -e PLAYWRIGHT_TEST_BASE_URL="$FRONTEND_BASE_URL_CONTAINER" \
-        test-runner \
-        bash -lc "npm run test:frontend"
-
-    local exit_code=$?
-
-    if [ $exit_code -eq 0 ]; then
-        log_success "Frontend tests passed!"
-    else
-        log_error "Frontend tests failed with exit code $exit_code"
-    fi
-
     return $exit_code
 }
 
@@ -636,8 +593,6 @@ Options:
     --build             Force rebuild test runner image
     --local             Run tests locally (not in container)
     --seaweedfs         Enable SeaweedFS S3 backend for storage tests
-    --frontend          Run Jest + Playwright smoke tests after pytest
-    --frontend-only     Skip pytest and run only the frontend smoke tests
     --logs [SERVICE]    Show logs
     --shell             Start a shell in test runner
 
@@ -665,12 +620,6 @@ Examples:
 
     # Stop services when done
     $(basename "$0") --down
-
-    # Backend pytest suite plus frontend smoke tests
-    $(basename "$0") --frontend
-
-    # Frontend smoke tests only (skips pytest)
-    $(basename "$0") --frontend-only
 
 Environment:
     The following environment variables are set in the test container:
@@ -716,15 +665,6 @@ main() {
                 USE_SEAWEEDFS=true
                 shift
                 ;;
-            --frontend)
-                RUN_FRONTEND_TESTS=true
-                shift
-                ;;
-            --frontend-only)
-                RUN_FRONTEND_TESTS=true
-                RUN_PYTEST=false
-                shift
-                ;;
             --shell)
                 do_shell=true
                 shift
@@ -766,11 +706,6 @@ main() {
         esac
     done
     
-    if [ "$RUN_FRONTEND_TESTS" = true ] && [ "$do_local" = true ]; then
-        log_error "--frontend can only be used with the containerized runner (omit --local)"
-        exit 1
-    fi
-
     check_dependencies
     generate_compose_file
     generate_dockerfile
@@ -798,14 +733,7 @@ main() {
     if [ "$do_local" = true ]; then
         run_tests_local "${test_args[@]}"
     else
-        if [ "$RUN_PYTEST" = true ]; then
-            run_tests "${test_args[@]}"
-        else
-            log_info "Skipping pytest (frontend-only mode)"
-        fi
-        if [ "$RUN_FRONTEND_TESTS" = true ]; then
-            run_frontend_tests
-        fi
+        run_tests "${test_args[@]}"
     fi
 }
 

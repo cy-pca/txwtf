@@ -96,11 +96,6 @@ include = [
     "txwtf/assets/**/*",
     "txwtf/core/registry/lua/**/*",
 ]
-# The web app ships as its own package, txwtf-spa (cy-pca/txwtf-spa); a source
-# checkout keeps txwtf/static/ until the cut-over (docs/roadmap/SPA_SPLIT.md).
-exclude = [
-    "txwtf/static/**/*",
-]
 
 [tool.poetry.dependencies]
 # Where Poetry gets txwtf-client during development: this checkout's
@@ -264,7 +259,6 @@ concurrency = ["thread", "greenlet"]
 omit = [
     # Generated/vendored and not meaningfully testable in the unit lane.
     "txwtf/version.py",
-    "txwtf/static/*",
     # The simulation harness drives the app rather than being driven by it; it
     # is exercised by its own integration lane, not the unit lane the gate runs
     # in, so counting it here would only depress a number it cannot move.

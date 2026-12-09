@@ -148,7 +148,6 @@ cvcpkg.
    checks:
    - `version` in `pyproject.toml`
    - `txwtf/version.py`
-   - `package.json`
    - `version` in `clients/python/pyproject.toml`, and `__version__` in
      `clients/python/txwtf_client/__init__.py`
    - `upstream_version` in every `recipes/*/recipe.yaml`
