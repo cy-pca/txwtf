@@ -134,12 +134,15 @@ class TestNotificationAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 page1 = response.json()["notifications"]
                 self.assertEqual(len(page1), 5)
+                # The total counts every match, not just this page.
+                self.assertEqual(response.json()["total_count"], 15)
 
                 # Get second page
                 response = await ac.get("/notifications/?limit=5&offset=5")
                 self.assertEqual(response.status_code, 200)
                 page2 = response.json()["notifications"]
                 self.assertEqual(len(page2), 5)
+                self.assertEqual(response.json()["total_count"], 15)
 
                 # Ensure no duplicates
                 ids1 = {n["id"] for n in page1}
@@ -170,12 +173,14 @@ class TestNotificationAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 data = response.json()
                 self.assertEqual(len(data["notifications"]), 4)
+                self.assertEqual(data["total_count"], 4)
 
                 # Get only viewed
                 response = await ac.get("/notifications/?viewed=true")
                 self.assertEqual(response.status_code, 200)
                 data = response.json()
                 self.assertEqual(len(data["notifications"]), 1)
+                self.assertEqual(data["total_count"], 1)
 
     async def test_get_notification_count(self):
         """Test getting unviewed notification count."""
