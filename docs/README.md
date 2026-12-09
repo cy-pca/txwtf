@@ -69,7 +69,8 @@ says "retired from the roadmap" describes shipped work.
 | [Analytics & Permissions](roadmap/ANALYTICS_AND_PERMISSIONS_ROADMAP.md) | Analytics and permission-family roadmap |
 | [Traffic Analytics](roadmap/TRAFFIC_ANALYTICS.md) | Operator traffic analytics: live connections, requests, bytes, refusals, countries, downsampled history |
 | [Multi-device E2EE](roadmap/MULTI_DEVICE_E2EE.md) | Encrypted DMs on every device of an account: device keys, signed device lists, `dr-v2` |
-| [Guest accounts, calls and call policy](roadmap/CALLS_AND_GUESTS.md) | Ephemeral guests by device key, call ringing over `/ws/events`, call policy, and the Ed25519 call tokens an arisrv relay admits (proposed) |
+| [Guest accounts, calls and call policy](roadmap/CALLS_AND_GUESTS.md) | Ephemeral guests by device key, call ringing over `/ws/events`, call policy, and the Ed25519 call tokens an arisrv relay admits (agreed) |
+| [TX.WTF on libcvc](roadmap/LIBCVC_INTEGRATION.md) | pycvc in TX.WTF: cfos to state_exec, settings on the state tree kept in Postgres, TX.WTF under arisrvx, streams as rooms, worlds, and an app store (agreed) |
 | [Cloud Infrastructure](roadmap/CLOUD_INFRASTRUCTURE_PLAN.md) | Cloud infrastructure platform plan |
 | [Federated Ecosystem](roadmap/FEDERATED_ECOSYSTEM.md) | Running many deployments as one ecosystem (proposal) |
 | [Encrypted Media Store](roadmap/ENCRYPTED_MEDIA_STORE.md) | M5 hardening |
