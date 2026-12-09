@@ -1665,7 +1665,7 @@ def backend(
 @click.pass_obj
 def terminal(obj):
     """
-    txwtf cfos terminal
+    The TX.WTF terminal: a text UI over the API.
     """
     try:
         from txwtf.terminal import launch as launch_terminal

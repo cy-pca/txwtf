@@ -28,6 +28,10 @@ from txwtf.core.notification import (
     notify_order_complete,
 )
 
+# The fee the market API charges (get_market_router), and the DSL's market verbs
+# (txwtf.dsl) with it. TODO: make it a setting.
+MARKET_FEE = Decimal("0.001")
+
 # Supported candlestick intervals in minutes
 CANDLESTICK_INTERVALS = {
     "1m": 1,
