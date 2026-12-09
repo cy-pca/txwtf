@@ -120,6 +120,11 @@ DEFAULT_POLICIES: Dict[str, RatePolicy] = {
     # Endpoints that send mail or create accounts — abuse is someone else's
     # inbox, so these are tighter than the rest.
     "auth_email": RatePolicy("auth_email", limit=5, window_seconds=60),
+    # New guest rows per client address (CALLS_AND_GUESTS.md, C1a). Charged
+    # by /guest/login only when it is about to make a row, on top of the
+    # route's auth_strict: a returning guest costs nothing here, while a
+    # client minting device keys gets ten guests an hour.
+    "guest_create": RatePolicy("guest_create", limit=10, window_seconds=3600),
     # Interactive search. Debounced typeahead legitimately fires several
     # requests per second while someone types, so this needs a real burst
     # allowance even though each query is comparatively costly.

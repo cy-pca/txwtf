@@ -357,6 +357,28 @@ class User(SystemObject, table=True):
         default=None, sa_type=String(253), max_length=253, index=True
     )
 
+    # Guest accounts (docs/roadmap/CALLS_AND_GUESTS.md, C1a). A guest is a row
+    # made for whoever proves it holds an Ed25519 device key, or for a sublevels
+    # hub's client, with no usable password. ``guest_key`` is that device key
+    # (base64url) or ``hub:<client id>``; it is never serialized, since the
+    # salted guest id exists so that the key says nothing to another instance.
+    # ``guest_seen`` is the last sign-in, for the idle-removal job.
+    is_guest: bool = Field(
+        default=False,
+        sa_column=Column(Boolean(), nullable=False, server_default=false(), index=True),
+    )
+    guest_key: Optional[str] = Field(
+        default=None,
+        sa_type=String(160),
+        max_length=160,
+        unique=True,
+        index=True,
+        exclude=True,
+    )
+    guest_seen: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
     invited_by: Optional[int] = None  # Legacy field (user_id who invited)
     invited_by_code_id: Optional[int] = Field(
         default=None,

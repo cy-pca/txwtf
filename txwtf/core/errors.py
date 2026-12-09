@@ -128,6 +128,10 @@ class E2EEDeviceMismatchError(E2EEError):
         self.extra = extra
 
 
+class GuestError(TXWTFError):
+    """Raised for guest-account failures (sign-in, merge, removal)."""
+
+
 class MediaStoreError(TXWTFError):
     """Raised for encrypted media store failures (grants, rotation, access)."""
 

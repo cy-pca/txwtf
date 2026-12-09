@@ -112,6 +112,12 @@ SystemLogEventCode = IntEnum(
         # Call tokens (docs/roadmap/CALLS_AND_GUESTS.md, C1e): a new calls
         # signing key was made, to start signing at its not_before.
         "CallSigningKeyRotated",
+        # Guest accounts (docs/roadmap/CALLS_AND_GUESTS.md, C1a): a guest row
+        # made for a device key or a hub client, removed by the idle job, or
+        # merged into an account on sign-in.
+        "GuestCreated",
+        "GuestRemoved",
+        "GuestMerged",
     ],
 )
 
@@ -329,6 +335,13 @@ ErrorCode = IntEnum(
         # preserve values): no calls key may sign yet (every one is still
         # before its not_before).
         "CallKeyUnavailable",
+        # Guest accounts, C1a of docs/roadmap/CALLS_AND_GUESTS.md (appended to
+        # preserve values). GuestNotAllowed: a guest session on a route only an
+        # account may use. GuestLoginRefused: a bad, reused or expired
+        # challenge or signature. GuestsDisabled: guest sign-in is off here.
+        "GuestNotAllowed",
+        "GuestLoginRefused",
+        "GuestsDisabled",
     ],
 )
 
@@ -748,6 +761,10 @@ PermissionCodeInfo = {
     # /stats/public shows, under /admin/traffic/public.
     "TrafficPublicStatsGet": "ADMIN: View what the public traffic figures show",
     "TrafficPublicStatsSet": "ADMIN: Turn the public traffic figures off or on, or hide sections",
+    # Guest accounts (CALLS_AND_GUESTS.md, C1a): sign a sublevels hub's NMDC
+    # client in as a guest by its relay client id (POST /guest/login/hub).
+    # Meant for the hub's own service account on its embedded TX.WTF.
+    "GuestLoginAsHub": "ADMIN: Sign a hub's client in as a guest (POST /guest/login/hub)",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 
@@ -1051,6 +1068,30 @@ class PermissionGroups:
         PermissionCode.MailboxBidCreate,
         PermissionCode.MailboxBidCancel,
         PermissionCode.MailboxBidList,
+    )
+    # A guest account (docs/roadmap/CALLS_AND_GUESTS.md, C1a): a device key
+    # signed in, with no password. It reads and writes the DMs it is in,
+    # starts a 1:1 DM, blocks, and reads its own record. It has no group
+    # memberships to share with accounts, so it lists no users, and no
+    # storage, wallet, posting or settings codes. Routes refuse a guest
+    # session outside txwtf.api.guests.GUEST_ROUTES whatever it holds; these
+    # codes are what those routes check.
+    guest = (
+        # Reading site settings (the default avatar, for one) as its own
+        # record is shown; no settings route is open to a guest.
+        PermissionCode.SettingReadAsOwner,
+        PermissionCode.SettingHasAsOwner,
+        PermissionCode.UserReadSelf,
+        PermissionCode.SocialDMSendAsUser,
+        PermissionCode.SocialDMReadAsUser,
+        PermissionCode.SocialDMReactionCreateAsUser,
+        PermissionCode.SocialDMReactionDeleteAsUser,
+        PermissionCode.SocialDMReactionReadAsUser,
+        PermissionCode.SocialConversationCreateAsUser,
+        # Blocks are checked with the follow codes (txwtf.core.social).
+        PermissionCode.SocialFollowCreateAsUser,
+        PermissionCode.SocialFollowDeleteAsUser,
+        PermissionCode.SocialFollowReadAsUser,
     )
     site_admin = (
         # Site logo management (admin only for write)
