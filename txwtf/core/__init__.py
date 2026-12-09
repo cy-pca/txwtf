@@ -2842,15 +2842,16 @@ async def get_system_log(
     if event_code is not None:
         statement = statement.where(SystemLog.event_code == event_code)
 
-    # Get total count first (before pagination)
-    count_statement = select(SystemLog)
+    # Get total count first (before pagination). Counted in the database: the
+    # log has millions of rows, and loading them to count them exhausted the
+    # backend's memory and stalled the whole site (tx.wtf, 2026-12-09).
+    count_statement = select(func.count(SystemLog.id))
     if user_id is not None:
         count_statement = count_statement.where(SystemLog.user_id == user_id)
     if event_code is not None:
         count_statement = count_statement.where(SystemLog.event_code == event_code)
 
-    count_results = await session.exec(count_statement)
-    total_count = len(count_results.all())
+    total_count = (await session.exec(count_statement)).one()
 
     # Apply ordering
     if order_desc:
@@ -4594,7 +4595,8 @@ async def get_users_paginated(
 
     # Build the base query
     statement = select(User)
-    count_statement = select(User)
+    # Counted in the database, not by loading every matching user.
+    count_statement = select(func.count(User.id))
 
     # Apply group-based filtering if needed
     if allowed_user_ids is not None:
@@ -4648,8 +4650,7 @@ async def get_users_paginated(
         count_statement = count_statement.where(User.is_monetized == is_monetized)
 
     # Get total count (before pagination)
-    count_results = await session.exec(count_statement)
-    total_count = len(count_results.all())
+    total_count = (await session.exec(count_statement)).one()
 
     # Apply ordering
     order_column = User.id
