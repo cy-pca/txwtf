@@ -2406,6 +2406,34 @@ class DMUnlock(SystemObject, table=True):
     )
 
 
+class CallPolicy(SQLModel, table=True):
+    """One user's rules for who may ring or DM them (CALLS_AND_GUESTS.md §4).
+
+    A row exists only once the user sets something; no row means every
+    default. A country list doesn't fit in a UserPreference, hence a table.
+    """
+
+    __tablename__ = "call_policy"
+
+    user_id: int = Field(primary_key=True, foreign_key="user.id")
+    # Who may ring me: everyone, accounts, contacts (mutual follows and anyone
+    # I share a conversation with). "from" is an SQL keyword, hence the name.
+    ring_from: str = Field(default="everyone", sa_type=String(16), max_length=16)
+    # Whether guests may ring me: allow, block.
+    anonymous: str = Field(default="allow", sa_type=String(8), max_length=8)
+    # Callers by country: off, deny (the listed), allow (only the listed).
+    countries_mode: str = Field(default="off", sa_type=String(8), max_length=8)
+    # ISO 3166-1 alpha-2 codes, comma-separated; at most 250.
+    countries: str = Field(default="", sa_type=Text())
+    # Who sees that I'm in a call: mutuals, or nobody and my status shows busy.
+    in_call: str = Field(default="mutuals", sa_type=String(8), max_length=8)
+    # Whether guests may start a DM with me: allow, block.
+    dms_guests: str = Field(default="allow", sa_type=String(8), max_length=8)
+    updated_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
 class DMReaction(SystemObject, table=True):
     """An emoji reaction on a DM message (POST_TYPES feature)."""
 
@@ -2668,7 +2696,8 @@ class UserBlock(SystemObject, table=True):
     When user A blocks user B:
     - A will not see B's posts in top-level feeds
     - B's posts in reply threads will show a "blocked" placeholder for A
-    - B cannot DM A (future feature)
+    - B cannot start a conversation with A, or send in a 1:1 conversation
+      they share (txwtf.core.social.may_start_conversation)
     """
 
     __table_args__ = (

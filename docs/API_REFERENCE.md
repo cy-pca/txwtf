@@ -1196,6 +1196,33 @@ endpoint groups:
 | Direct messages | `GET/POST /social/dm/conversations`, `POST /social/dm/conversations/group`, `GET/POST /social/dm/conversations/{id}/messages`, participants/role/ownership routes, `POST /social/dm/messages/{id}/unlock`, `GET/POST/DELETE /social/dm/messages/{id}/reactions` |
 | Treasury & monetization | `GET/PUT /admin/billing/treasury/settings`, `GET /admin/billing/treasury/balance`, `GET /admin/billing/treasury/revenue`, `PUT /admin/users/{id}/monetization`, `GET /admin/monetization/accounts\|payouts\|analytics\|events`, `POST /admin/monetization/payout/trigger`, `GET /social/monetization/me`, `GET /social/monetization/me/score` |
 
+**Blocks and DMs** ([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md)
+section 2). A block (`POST /social/block/{id}`) stops the blocked user from
+starting a 1:1 conversation with the user who blocked them, and from sending in
+one they already share (plaintext or encrypted); they can still read it. In a
+group, someone who has blocked the creator or the inviter isn't added, and
+blocks among members don't stop anyone sending. A guest starts a 1:1 DM only
+with someone whose `dms.guests` is `allow`, and can be added to a group DM but
+can't create one (`403 GuestNotAllowed`). Each refusal of a conversation or a
+message is the same `403 ConversationAccessDenied`.
+
+**Call and DM rules.** `GET /calls/policy` and `PUT /calls/policy` (any subset
+of the fields) read and set the signed-in user's own rules, guests included:
+
+```json
+{
+    "from": "everyone",          // everyone | accounts | contacts: who may ring me
+    "anonymous": "allow",        // allow | block: guests may ring me
+    "countries_mode": "off",     // off | deny | allow
+    "countries": [],             // ISO 3166-1 alpha-2, at most 250
+    "in_call": "mutuals",        // mutuals | busy: who sees I'm in a call
+    "dms": {"guests": "allow"}   // allow | block: guests may start a DM with me
+}
+```
+
+`dms.guests` is checked now; the call rules are checked when calls are rung
+(C1c and C1d).
+
 Deleted or expired posts return **HTTP 410 Gone** with a structured
 `post_gone` payload (reason, message, `deleted_at`, `author_username`); see
 [Posts, Feed & Monetization](POSTS_AND_FEED.md#deleted--expired-posts-tombstones).
