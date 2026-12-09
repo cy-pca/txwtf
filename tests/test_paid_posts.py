@@ -12,6 +12,8 @@ Covers:
 - Self-unlock, duplicate unlock, insufficient balance, and unlocking a
   non-paid post are rejected.
 - The unlock-status endpoint reflects access.
+- Link previews follow the lock: hidden from non-buyers, shown to the
+  author and to buyers.
 """
 
 from contextlib import asynccontextmanager
@@ -161,6 +163,108 @@ class TestPaidPostsAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("my secret content", body["content"])
                 self.assertIsNone(body["content_html"])
                 self.assertEqual(Decimal(body["price_scrip"]), Decimal("100"))
+
+    async def _attach_link(self, post_id, author_id, url):
+        """Put ``url`` in the post text with a stored link row carrying OG
+        metadata, as link processing would, without fetching anything."""
+        from txwtf.core.model import PostLink, ShortenedUrl
+
+        async with get_session(self._app._engine) as session:
+            post = (await session.exec(select(Post).where(Post.id == post_id))).first()
+            post.content = f"{post.content} {url}"
+            session.add(post)
+            link = ShortenedUrl(
+                short_code=uuid4().hex[:8],
+                original_url=url,
+                domain="example.com",
+                user_id=author_id,
+                post_id=post_id,
+                og_title="Paid article",
+                og_description="What the post links to.",
+                og_image_url="https://example.com/cover.png",
+                og_site_name="Example",
+                metadata_fetched=True,
+                enabled=True,
+            )
+            session.add(link)
+            await session.commit()
+            await session.refresh(link)
+            session.add(PostLink(post_id=post_id, shortened_url_id=link.id))
+            await session.commit()
+
+    async def test_link_previews_follow_lock(self):
+        url = "https://example.com/paid-article"
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            (
+                author_headers,
+                author_id,
+                buyer_headers,
+                buyer_id,
+            ) = await self._setup_author_and_buyer(manager)
+            other_headers, _, _ = await self._register_user(manager)
+            created = await self._create_paid_post(
+                manager, author_headers, price="100", content="read this"
+            )
+            post_id = created["id"]
+            await self._attach_link(post_id, author_id, url)
+
+            def find(posts):
+                return next(p for p in posts if p["id"] == post_id)
+
+            async def fetch_all(ac):
+                """The post as the single-post route, the author's timeline
+                and the thread return it."""
+                single = await ac.get(f"/social/posts/{post_id}")
+                self.assertEqual(single.status_code, 200, single.text)
+                timeline = await ac.get(f"/social/timeline/user/{author_id}")
+                self.assertEqual(timeline.status_code, 200, timeline.text)
+                thread = await ac.get(f"/social/posts/{post_id}/thread")
+                self.assertEqual(thread.status_code, 200, thread.text)
+                return {
+                    "single": single.json(),
+                    "timeline": find(timeline.json()["posts"]),
+                    "thread": find(thread.json()),
+                }
+
+            def assert_previews(views, expect_locked):
+                for name, view in views.items():
+                    with self.subTest(route=name, locked=expect_locked):
+                        self.assertEqual(view["is_locked"], expect_locked)
+                        if expect_locked:
+                            self.assertIsNone(view["link_previews"])
+                            self.assertNotIn(url, view["content"])
+                        else:
+                            previews = view["link_previews"]
+                            self.assertEqual(len(previews), 1)
+                            self.assertEqual(previews[0]["url"], url)
+                            self.assertEqual(previews[0]["title"], "Paid article")
+
+            # The author always sees the previews.
+            async with get_client(manager.app, author_headers) as ac:
+                assert_previews(await fetch_all(ac), expect_locked=False)
+
+            # A viewer who has not paid gets none.
+            async with get_client(manager.app, buyer_headers) as ac:
+                assert_previews(await fetch_all(ac), expect_locked=True)
+
+            # Anonymous routes lock it too.
+            async with get_client(manager.app) as ac:
+                public = await ac.get(f"/social/posts/{post_id}/public")
+                self.assertEqual(public.status_code, 200, public.text)
+                feed = await ac.get("/social/timeline/public/feed?mode=latest")
+                self.assertEqual(feed.status_code, 200, feed.text)
+                assert_previews(
+                    {"public": public.json(), "feed": find(feed.json()["posts"])},
+                    expect_locked=True,
+                )
+
+            # After paying, the buyer sees them; another viewer still does not.
+            async with get_client(manager.app, buyer_headers) as ac:
+                unlock = await ac.post(f"/social/posts/{post_id}/unlock")
+                self.assertEqual(unlock.status_code, 200, unlock.text)
+                assert_previews(await fetch_all(ac), expect_locked=False)
+            async with get_client(manager.app, other_headers) as ac:
+                assert_previews(await fetch_all(ac), expect_locked=True)
 
     async def test_unlock_transfers_scrip_and_reveals(self):
         async with LifespanManager(self._app, startup_timeout=30) as manager:

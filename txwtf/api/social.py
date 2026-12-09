@@ -1080,6 +1080,20 @@ async def build_link_previews(session, post_id: int) -> Optional[List[Dict[str, 
     return link_previews if link_previews else None
 
 
+async def _link_previews_for(
+    session, post, viewer_id: Optional[int]
+) -> Optional[List[Dict[str, Any]]]:
+    """Link previews for ``post`` as ``viewer_id`` sees it.
+
+    Previews carry the URLs and OG metadata of links in the post text, so they
+    follow the paid-content lock like attachments do: ``None`` while the post
+    is locked for this viewer.
+    """
+    if not (await _lock_view(session, post, viewer_id))[2]:
+        return None
+    return await build_link_previews(session, post.id)
+
+
 async def build_reposted_post(
     session, original_post, viewer_id: Optional[int] = None
 ) -> Optional[Dict[str, Any]]:
@@ -1320,7 +1334,7 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(session, post, None)
 
                     response_posts.append(
                         PostResponse(
@@ -1403,7 +1417,7 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(session, post, None)
 
                     response_posts.append(
                         PostResponse(
@@ -1503,7 +1517,7 @@ def create_social_router(
 
                 author = await social._get_user_brief(session, post.user_id)
                 attachments = await social.get_post_attachments(session, post.id)
-                link_previews = await build_link_previews(session, post.id)
+                link_previews = await _link_previews_for(session, post, None)
 
                 # If this post is a repost, get the original post data
                 reposted_post = None
@@ -1590,7 +1604,7 @@ def create_social_router(
 
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(session, post, None)
 
                     response.append(
                         PostResponse(
@@ -1953,7 +1967,7 @@ def create_social_router(
                     reactions_summary=reactions,
                     attachments=(attachments if _lv[2] else None),
                     reposted_post=reposted_post,
-                    link_previews=link_previews if link_previews else None,
+                    link_previews=(link_previews or None) if _lv[2] else None,
                 )
 
     @router.post(
@@ -2178,13 +2192,19 @@ def create_social_router(
                 response = []
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
                     response.append(
                         PostResponse(
                             id=post.id,
                             user_id=post.user_id,
-                            content=post.content,
-                            content_html=post.content_html,
+                            content=(
+                                _lv := await _lock_view(
+                                    session, post, token_payload["user_id"]
+                                )
+                            )[0],
+                            content_html=_lv[1],
                             visibility=post.visibility.value,
                             reply_to_id=post.reply_to_id,
                             repost_id=post.repost_id,
@@ -2195,6 +2215,13 @@ def create_social_router(
                             view_count=post.view_count,
                             created_at=post.created_at,
                             updated_at=post.updated_at,
+                            is_paid_content=post.is_paid_content,
+                            price_scrip=(
+                                str(post.price_scrip)
+                                if post.price_scrip is not None
+                                else None
+                            ),
+                            is_locked=_lv[3],
                             author=author,
                             link_previews=link_previews,
                         )
@@ -2236,7 +2263,9 @@ def create_social_router(
                         session, token_payload["user_id"], post.id
                     )
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     response.append(
                         PostResponse(
@@ -2833,7 +2862,9 @@ def create_social_router(
                         else None
                     )
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     # If this post is a repost, get the original post data
                     reposted_post = None
@@ -3000,7 +3031,11 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session,
+                        post,
+                        token_payload["user_id"] if token_payload else None,
+                    )
 
                     # Check user repost status if logged in
                     user_reposted = False
@@ -3137,7 +3172,9 @@ def create_social_router(
                         else None
                     )
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     # If this post is a repost, get the original post data
                     reposted_post = None
@@ -3241,7 +3278,9 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     response_posts.append(
                         PostResponse(
@@ -3372,8 +3411,8 @@ def create_social_router(
                             author = await social._get_user_brief(
                                 session, pinned.user_id
                             )
-                            pinned_link_previews = await build_link_previews(
-                                session, pinned.id
+                            pinned_link_previews = await _link_previews_for(
+                                session, pinned, token_payload["user_id"]
                             )
                             pinned_post_response = PostResponse(
                                 id=pinned.id,
@@ -3398,7 +3437,9 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     response_posts.append(
                         PostResponse(
