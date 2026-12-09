@@ -24,6 +24,7 @@ import pytest
 
 import txwtf.arisrvx
 import txwtf.cvc
+from txwtf.cvc import run_dsl
 from txwtf.version import version
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,11 +32,13 @@ STUB = ROOT / "share" / "txwtf" / "arisrvx_main.py"
 DOC = ROOT / "share" / "txwtf" / "server.ari"
 
 
-@pytest.fixture(scope="module")
-def hosted():
+@pytest.fixture(scope="session")
+def hosted_once():
     """``txwtf.arisrvx.main()`` on this process's one Host, as arisrvx runs it, with
     the serving step recorded instead of run (it would run the loop until SIGTERM).
-    Yields (host, harness, served) where served is the backend's (app, host, port)."""
+    Once a process: a program has one Host, and xdist may run this module's tests
+    on one worker in several runs. Yields (host, harness, served), where served is
+    the backend's (app, host, port)."""
     from pycvc.ariadne.testing import ServerHarness
 
     served = {}
@@ -51,13 +54,24 @@ def hosted():
         mp.setenv("LOG_FILE", "")  # no second stdout handler on the root logger
         assert txwtf.arisrvx.main() == 0
     host = txwtf.cvc.relay()
+    txwtf.cvc.attach(None)  # each test attaches it (hosted, below)
+    asyncio.set_event_loop(None)  # the Host's, which it set as this thread's
     harness = ServerHarness(host, publish=["txwtf"])
     try:
         yield host, harness, served
     finally:
         harness.close()
+
+
+@pytest.fixture
+def hosted(hosted_once):
+    """Hosted mode for one test: the Host attached, and detached after it, so other
+    modules' tests on this worker run plain."""
+    txwtf.cvc.attach(hosted_once[0])
+    try:
+        yield hosted_once
+    finally:
         txwtf.cvc.attach(None)
-        asyncio.set_event_loop(None)  # the Host's, which it set as this thread's
 
 
 def test_main_attaches_the_host(hosted):
@@ -99,14 +113,30 @@ def test_clients_read_the_published_txwtf_namespace(hosted):
     assert alice.get("elsewhere.secret") is None
 
 
+def test_run_dsl_runs_hosted_on_the_hosts_loop(hosted):
+    """A program's tree is its own here too, not the relay's, and its natives run on
+    the Host's loop."""
+    host, _, _ = hosted
+    loops = []
+
+    async def where():
+        loops.append(asyncio.get_running_loop())
+        return "here"
+
+    async def go():
+        return [
+            await run_dsl('(state-get "txwtf.version")'),
+            await run_dsl("(where)", natives={"where": where}),
+        ]
+
+    assert host.loop.run_until_complete(go()) == ["", "here"]
+    assert loops == [host.loop]
+
+
 def test_serve_needs_an_attached_host():
-    relay = txwtf.cvc.relay()
     txwtf.cvc.attach(None)
-    try:
-        with pytest.raises(RuntimeError, match="no Host attached"):
-            txwtf.arisrvx.serve(object(), "127.0.0.1", 1)
-    finally:
-        txwtf.cvc.attach(relay)
+    with pytest.raises(RuntimeError, match="no Host attached"):
+        txwtf.arisrvx.serve(object(), "127.0.0.1", 1)
 
 
 # -- end to end ------------------------------------------------------------------------
