@@ -775,6 +775,10 @@ PermissionCodeInfo = {
     # client in as a guest by its relay client id (POST /guest/login/hub).
     # Meant for the hub's own service account on its embedded TX.WTF.
     "GuestLoginAsHub": "ADMIN: Sign a hub's client in as a guest (POST /guest/login/hub)",
+    # Calls and guests settings (CALLS_AND_GUESTS.md, C1d): calls.* and
+    # guests.* under /admin/calls/settings.
+    "CallSettingsGet": "ADMIN: View the calls and guest settings",
+    "CallSettingsSet": "ADMIN: Change the calls and guest settings",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 

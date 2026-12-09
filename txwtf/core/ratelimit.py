@@ -125,6 +125,11 @@ DEFAULT_POLICIES: Dict[str, RatePolicy] = {
     # route's auth_strict: a returning guest costs nothing here, while a
     # client minting device keys gets ten guests an hour.
     "guest_create": RatePolicy("guest_create", limit=10, window_seconds=3600),
+    # Starting calls (POST /calls), per USER rather than per address
+    # (CALLS_AND_GUESTS.md section 4): ringing is cheap to ask for and costly
+    # to receive. On top of the per-address tiers.
+    "calls_start": RatePolicy("calls_start", limit=10, window_seconds=60),
+    "calls_start_guest": RatePolicy("calls_start_guest", limit=3, window_seconds=60),
     # Interactive search. Debounced typeahead legitimately fires several
     # requests per second while someone types, so this needs a real burst
     # allowance even though each query is comparatively costly.

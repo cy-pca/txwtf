@@ -678,11 +678,22 @@ class CallSweepJobManager(BaseJobManager):
             quiet=True,
         )
 
+    #: How often the sweep also deletes call history past calls.history_days.
+    PRUNE_EVERY_SECONDS = 3600
+
     async def _execute_job(self) -> Dict[str, Any]:
-        from txwtf.core.calls import sweep
+        import time
+
+        from txwtf.core.calls import prune_history, sweep
 
         async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
-            return await sweep(session)
+            result = await sweep(session)
+            now = time.monotonic()
+            last = getattr(self, "_last_prune", None)
+            if last is None or now - last >= self.PRUNE_EVERY_SECONDS:
+                self._last_prune = now
+                result["pruned"] = await prune_history(session)
+        return result
 
 
 _call_sweep_job_manager: Optional[CallSweepJobManager] = None

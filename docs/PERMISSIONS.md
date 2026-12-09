@@ -324,7 +324,9 @@ also refuse a guest session outside the guest route list
 (`txwtf.api.guests.GUEST_ROUTES`) with `GuestNotAllowed`, whatever it holds.
 
 `GuestLoginAsHub` (admin) lets a sublevels hub's service account sign its NMDC
-clients in as guests (`POST /guest/login/hub`).
+clients in as guests (`POST /guest/login/hub`). `CallSettingsGet` and
+`CallSettingsSet` (admin) read and change the calls and guest settings
+(`/admin/calls/settings`).
 
 ## Group Admin Functionality
 
