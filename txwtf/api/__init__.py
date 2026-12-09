@@ -8708,7 +8708,8 @@ def create_app(
         from txwtf.core.storage import get_storage_backend
 
         try:
-            async with get_session(engine, user_id=1) as session:
+            # Reads fixed site settings, like /social/site-info.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Try to get site logo small file ID first, then regular logo
                 file_id = await txwtf.core.get_site_logo_small_file_id(session)
                 if file_id is None:
@@ -8770,7 +8771,8 @@ def create_app(
         from txwtf.core.storage import get_storage_backend
 
         try:
-            async with get_session(engine, user_id=1) as session:
+            # Reads fixed site settings, like /social/site-info.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Try to get regular site logo (larger version) for touch icon
                 file_id = await txwtf.core.get_site_logo_file_id(session)
                 if file_id is None:

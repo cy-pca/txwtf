@@ -351,19 +351,25 @@ async def create_system_object(
 
 def remote_addr(request):
     """
-    Get the client address through the proxy if it exists.
+    The client's address, resolved the way the rate limiter, the request log
+    and the country policy resolve it
+    (:func:`txwtf.core.ratelimit.client_identity`).
 
-    X-Forwarded-For can contain multiple comma-separated IPs:
-    "client_ip, proxy1_ip, proxy2_ip"
-    We extract only the first IP (the original client).
+    ``X-Forwarded-For`` is believed only when the immediate peer is a trusted
+    proxy (``TXWTF_TRUSTED_PROXIES``, default loopback and private ranges); the
+    chain is then walked right-to-left to the first address that is not a
+    trusted proxy. From any other peer the header is ignored and the socket
+    address is used. Returns None when there is no address at all.
     """
-    addr = request.headers.get(
-        "X-Forwarded-For", request.headers.get("X-Real-IP", request.remote_addr)
-    )
-    # Handle comma-separated values from X-Forwarded-For
-    if addr and "," in addr:
-        addr = addr.split(",")[0].strip()
-    return addr
+    from txwtf.core.ratelimit import client_identity
+
+    peer = getattr(request, "remote_addr", None)
+    if peer is None:
+        client = getattr(request, "client", None)
+        peer = getattr(client, "host", None)
+    headers = getattr(request, "headers", None) or {}
+    addr = client_identity(peer, headers.get("X-Forwarded-For"))
+    return None if addr == "unknown" else addr
 
 
 def request_compat(request, user_agent):

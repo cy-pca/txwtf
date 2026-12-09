@@ -1038,7 +1038,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
             request = FakeRequest(
                 referrer=referrer,
@@ -1068,7 +1068,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -1136,7 +1136,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1184,7 +1184,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1228,7 +1228,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1279,7 +1279,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1324,7 +1324,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1369,7 +1369,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1414,7 +1414,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1458,7 +1458,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1502,7 +1502,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1567,7 +1567,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/login"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1613,7 +1613,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -1663,7 +1663,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
 
             request = FakeRequest(
                 referrer=referrer,
@@ -1839,7 +1839,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -1913,7 +1913,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -1959,7 +1959,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -2031,7 +2031,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -2083,7 +2083,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(seconds=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -2138,7 +2138,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -2192,7 +2192,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -2249,7 +2249,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             expire_delta = timedelta(hours=1)
             cur_time = datetime.now(timezone.utc)
 
@@ -2318,7 +2318,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -2352,7 +2352,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -2389,7 +2389,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now()
 
             request = FakeRequest(
@@ -3193,7 +3193,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3239,7 +3239,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3292,7 +3292,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3325,7 +3325,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3384,7 +3384,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3445,7 +3445,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3513,7 +3513,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3573,7 +3573,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3638,7 +3638,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
@@ -3688,7 +3688,7 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             user_agent = "mozkilla 420.69"
             endpoint = "/register"
             remote_addr = "127.0.0.1"
-            headers = {"X-Forwarded-For": "192.168.0.1"}
+            headers = {"X-Forwarded-For": "203.0.113.1"}
             cur_time = datetime.now(timezone.utc)
 
             request = FakeRequest(
