@@ -1179,6 +1179,10 @@ async def _remove_guest_rows(session: AsyncSession, guest: User) -> Optional[Lis
     the caller rolls back whatever this did.
     """
     user_id = guest.id
+    # Hold the guest's row first: an insert naming it elsewhere (the request
+    # log's writer, say) then waits for this transaction rather than landing
+    # between clearing the references and deleting the row.
+    await session.exec(select(User.id).where(User.id == user_id).with_for_update())
     parents = _referenced_tables()
     refs = _references_to_user()
     for table, column in refs:

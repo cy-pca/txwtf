@@ -25,6 +25,7 @@ import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from txwtf.core.db import SYSTEM_USER_ID, get_session
@@ -99,6 +100,32 @@ class RequestLogWriter:
     def pending(self) -> int:
         return len(self._queue)
 
+    async def _write(self, batch) -> None:
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            s.add_all([RequestLog(**row) for row in batch])
+            await s.commit()
+
+    async def _known_users_only(self, batch):
+        """The batch with ``user_id`` cleared where that user no longer
+        exists."""
+        from sqlmodel import col, select
+
+        from txwtf.core.model import User
+
+        ids = {row.get("user_id") for row in batch if row.get("user_id")}
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            known = set(
+                (await s.exec(select(User.id).where(col(User.id).in_(ids)))).all()
+            )
+        return [
+            (
+                {**row, "user_id": None}
+                if row.get("user_id") and row["user_id"] not in known
+                else row
+            )
+            for row in batch
+        ]
+
     async def flush(self, final: bool = False) -> int:
         """Write everything queued so far; returns how many rows were written.
 
@@ -115,9 +142,12 @@ class RequestLogWriter:
                 batch = self._queue[: self.max_batch]
                 del self._queue[: self.max_batch]
                 try:
-                    async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
-                        s.add_all([RequestLog(**row) for row in batch])
-                        await s.commit()
+                    try:
+                        await self._write(batch)
+                    except IntegrityError:
+                        # A row names a user deleted since its request (a
+                        # guest removed or merged): keep the row, unattributed.
+                        await self._write(await self._known_users_only(batch))
                     total += len(batch)
                 except Exception as e:
                     self.dropped += len(batch)

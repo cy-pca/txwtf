@@ -77,6 +77,42 @@ class TestWriter(_AppCase):
             sorted(r.endpoint for r in rows), ["/batch/0", "/batch/1", "/batch/2"]
         )
 
+    async def test_a_row_naming_a_deleted_user_is_kept_unattributed(self):
+        """Where foreign keys are enforced (PostgreSQL), a row naming a user
+        removed since its request (a guest merged or removed) fails the
+        batch; it is written again with user_id cleared, and the rest kept."""
+        import tempfile
+
+        from sqlalchemy import event
+
+        from txwtf.core.db import ensure_system_user, get_engine, init_db
+
+        with tempfile.TemporaryDirectory() as d:
+            engine = get_engine(f"sqlite+aiosqlite:///{d}/fk.db")
+
+            @event.listens_for(engine.sync_engine, "connect")
+            def _fk_on(dbapi_conn, _record):
+                cursor = dbapi_conn.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+
+            try:
+                await init_db(engine)
+                await ensure_system_user(engine)
+                writer = RequestLogWriter(engine)
+                writer.record(endpoint="/gone", method="GET", user_id=987654)
+                writer.record(endpoint="/system", method="GET", user_id=SYSTEM_USER_ID)
+                self.assertEqual(await writer.flush(), 2)
+                self.assertEqual(writer.dropped, 0)
+                async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                    rows = {
+                        r.endpoint: r.user_id
+                        for r in (await session.exec(select(RequestLog))).all()
+                    }
+                self.assertEqual(rows, {"/gone": None, "/system": SYSTEM_USER_ID})
+            finally:
+                await engine.dispose()
+
     async def test_a_failed_batch_is_dropped_not_retried(self):
         writer = RequestLogWriter(self.engine)
         writer.record(endpoint="/bad", method="GET", status_code=200)
