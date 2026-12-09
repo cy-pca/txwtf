@@ -1,11 +1,11 @@
 # TX.WTF on libcvc: the state tree, streams, worlds and apps
 
-> **Status: AGREED (owner, 2026-12-09), nothing built.** Requested by the owner on 2026-12-09: TX.WTF
-> should use libcvc, loaded through **pycvc**, so it knows Ariadne's features and can integrate
-> tightly with them: holons and the conference, audio and video calls, the state tree and its
-> DSL, and user-provided applications with an app-store experience. TX.WTF's settings tree moves
-> onto Ariadne's state tree, kept persistent in TX.WTF's database, and TX.WTF's unfinished
-> streams give way to libcvc's. The owner's answers to [Open questions](#open-questions) go in
+> **Status: AGREED (owner, 2026-12-09), nothing built.** Requested by the owner on 2026-12-09:
+> TX.WTF should use libcvc, loaded through **pycvc**, so it knows Ariadne's features and can
+> integrate tightly with them: holons and the conference, audio and video calls, the state tree and
+> its DSL, and user-provided applications with an app-store experience. TX.WTF's settings tree moves
+> onto Ariadne's state tree, kept persistent in TX.WTF's database, and TX.WTF's unfinished streams
+> give way to libcvc's. The owner's answers to [Open questions](#open-questions) go in
 > [Decisions](#decisions).
 >
 > **Related:** [ARIADNE_CLIENT.md](ARIADNE_CLIENT.md) (nicotina, T2 and T3 app hosting),
