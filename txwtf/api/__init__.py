@@ -136,6 +136,7 @@ from txwtf.core.defaults import (
     DEFAULT_JWT_ALGORITHM,
     CORS_ORIGINS,
     ACTIVITY_EXCLUDED_ENDPOINTS,
+    GUESTS_IDLE_JOB_INTERVAL_SECONDS,
     RETENTION_SWEEP_INTERVAL_SECONDS,
 )
 from txwtf.core.codes import ErrorCode, PermissionCode
@@ -306,6 +307,7 @@ from txwtf.api.country_policy import (
     country_refused_handler,
 )
 from txwtf.api.ratelimit import RateLimitMiddleware
+from txwtf.api.guests import guest_merge_offer, guest_refused, guest_route_allowed
 from txwtf.core.retention import (
     RETENTION_DATA_TYPES,
     get_retention_setting,
@@ -488,6 +490,12 @@ class JWTBearer(HTTPBearer):
             raise HTTPException(
                 status_code=401, detail="{} ({})".format(msg, code.name)
             )
+        # A guest (txwtf.core.guests) may use only the routes made for it;
+        # every account route refuses it.
+        if payload.get("guest") and not guest_route_allowed(
+            request.method, request.scope.get("path", "")
+        ):
+            raise guest_refused()
         # The request log (RequestLoggingMiddleware) reads the user from the
         # scope, which the router shares with the middleware.
         request.scope["user_id"] = payload.get("user_id")
@@ -496,7 +504,10 @@ class JWTBearer(HTTPBearer):
     async def verify_jwt(self, jwtoken: str):
         payload = decode_jwt(self._jwt_secret, self._jwt_algorithm, jwtoken)
         async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
-            await authorized_session_verify(session, payload["uuid"], self._jwt_secret)
+            user = await authorized_session_verify(
+                session, payload["uuid"], self._jwt_secret
+            )
+        payload["guest"] = bool(user is not None and user.is_guest)
         return payload
 
 
@@ -528,11 +539,17 @@ class JWTBearerOptional(JWTBearer):
             return None
 
         try:
-            return await self.verify_jwt(credentials.credentials)
+            payload = await self.verify_jwt(credentials.credentials)
         except TXWTFError:
             return None
         except Exception:
             return None
+        # A guest is anonymous on a route that isn't made for guests.
+        if payload.get("guest") and not guest_route_allowed(
+            request.method, request.scope.get("path", "")
+        ):
+            return None
+        return payload
 
 
 class FrontendNoCacheMiddleware:
@@ -821,6 +838,8 @@ async def map_txwtf_errors(default_status_code=400, code_map=None):
         ErrorCode.DMMessageNotFound: 404,
         ErrorCode.ConversationNotFound: 404,
         ErrorCode.ConversationAccessDenied: 403,
+        # A guest on something only an account may do (CALLS_AND_GUESTS.md).
+        ErrorCode.GuestNotAllowed: 403,
         # Wallet errors
         ErrorCode.WalletUnsupportedOperation: 422,
     }
@@ -931,7 +950,11 @@ def get_user_router(
                 # response_model=User would otherwise serialize the new hash.
                 return _scrub_password(new_user)
 
-    def _login_response(user: User, token_payload: Dict[str, Any]) -> LoginResponse:
+    def _login_response(
+        user: User,
+        token_payload: Dict[str, Any],
+        guest_merge: Optional[Dict[str, Any]] = None,
+    ) -> LoginResponse:
         expires = datetime.fromtimestamp(token_payload["expires"])
         return LoginResponse(
             # LoginResponse.user is the table model, so without this every
@@ -941,6 +964,14 @@ def get_user_router(
             token=token_payload["token"],
             session_uuid=token_payload["uuid"],
             force_password_change=user.force_password_change or False,
+            guest_merge=guest_merge,
+        )
+
+    async def _merge_offer(guest_token: Optional[str], user: User):
+        # A guest the client was signed in as (txwtf.core.guests): what
+        # POST /guest/merge would move, when merging is offered.
+        return await guest_merge_offer(
+            engine, guest_token, jwt_secret, jwt_algorithm, user.id
         )
 
     @router.post(
@@ -980,7 +1011,9 @@ def get_user_router(
                 expires_in=token_payload["expires_in"],
                 method=token_payload.get("method", "email"),
             )
-        return _login_response(user, token_payload)
+        return _login_response(
+            user, token_payload, await _merge_offer(login.guest_token, user)
+        )
 
     @router.post(
         "/login/2fa",
@@ -1009,7 +1042,9 @@ def get_user_router(
                     jwt_algorithm,
                     request_compat(request, user_agent),
                 )
-        return _login_response(user, token_payload)
+        return _login_response(
+            user, token_payload, await _merge_offer(body.guest_token, user)
+        )
 
     @router.post(
         "/login/oidc",
@@ -1073,7 +1108,11 @@ def get_user_router(
         # closed by now, so blanking the detached object cannot reach the
         # database.
         user.password = ""
-        return _login_response(user, token_payload)
+        return _login_response(
+            user,
+            token_payload,
+            await _merge_offer(body.guest_token if body is not None else None, user),
+        )
 
     @router.post(
         "/logout",
@@ -1262,6 +1301,7 @@ def get_user_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                     emblems=[
                         UserEmblemInfo(
@@ -1538,6 +1578,7 @@ def get_user_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                     emblems=[
                         UserEmblemInfo(
@@ -1696,6 +1737,7 @@ def get_user_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                     emblems=[
                         UserEmblemInfo(
@@ -2094,6 +2136,7 @@ def get_group_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                 )
 
@@ -7368,6 +7411,8 @@ def create_app(
         stop_post_expiration_job,
         start_content_retention_job,
         stop_content_retention_job,
+        start_guest_idle_job,
+        stop_guest_idle_job,
         start_monetization_payout_job,
         stop_monetization_payout_job,
         start_federation_outbox_job,
@@ -7457,6 +7502,14 @@ def create_app(
                 logger.warning("Default-group backfill failed: %s", exc)
             # Ensure default admin group has all admin permissions (for upgrades).
             await txwtf.core.get_or_create_admin_group(session)
+            # The guests group and the guest salt (CALLS_AND_GUESTS.md, C1a),
+            # made here so concurrent first sign-ins don't race to make them.
+            try:
+                from txwtf.core.guests import ensure_guest_setup
+
+                await ensure_guest_setup(session)
+            except Exception:
+                logger.exception("Failed to set up guest accounts")
 
         # Seed SMTP settings from CLI/env args into DB (CLI takes precedence)
         if any(
@@ -7766,6 +7819,17 @@ def create_app(
                 )
             )
 
+            # Start the guest idle-removal job (CALLS_AND_GUESTS.md, C1a)
+            guest_idle_interval = int(
+                config(
+                    "TXWTF_GUEST_IDLE_JOB_INTERVAL",
+                    default=str(GUESTS_IDLE_JOB_INTERVAL_SECONDS),
+                )
+            )
+            _gate(
+                await start_guest_idle_job(engine, interval_seconds=guest_idle_interval)
+            )
+
             # Start monetization revenue-share payout job (POST_TYPES feature 16)
             monetization_interval = int(
                 config("TXWTF_MONETIZATION_JOB_INTERVAL", default="3600")
@@ -7900,6 +7964,9 @@ def create_app(
 
             # Stop content-retention sweep job
             await stop_content_retention_job()
+
+            # Stop the guest idle-removal job
+            await stop_guest_idle_job()
 
             # Stop monetization payout job
             await stop_monetization_payout_job()
@@ -8436,6 +8503,15 @@ def create_app(
 
     app.include_router(
         get_fed_auth_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Guest sign-in by device key, a hub's guests, and merging a guest into
+    # an account. See docs/roadmap/CALLS_AND_GUESTS.md (C1a).
+    from txwtf.api.guests import get_guest_router
+
+    app.include_router(
+        get_guest_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/guest",
     )
 
     # Calls: the call-signing public keys (CALLS_AND_GUESTS.md, C1e).

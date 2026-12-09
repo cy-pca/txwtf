@@ -311,6 +311,21 @@ Basic user permissions:
 - Market operations (own orders only)
 - Loan operations (as borrower or lender)
 
+### `PermissionGroups.guest`
+The `guests` group, which every guest account is in and nothing else
+([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md)):
+- Its own record (UserReadSelf), and reading site settings as it is shown
+- DMs it is in, and starting a 1:1 DM (SocialDMSendAsUser, SocialDMReadAsUser,
+  the DM reaction codes, SocialConversationCreateAsUser)
+- Blocking (the SocialFollow*AsUser codes, which blocks are checked with)
+
+It has no user-list, posting, storage, wallet or settings-write codes. Routes
+also refuse a guest session outside the guest route list
+(`txwtf.api.guests.GUEST_ROUTES`) with `GuestNotAllowed`, whatever it holds.
+
+`GuestLoginAsHub` (admin) lets a sublevels hub's service account sign its NMDC
+clients in as guests (`POST /guest/login/hub`).
+
 ## Group Admin Functionality
 
 Users can be designated as **group admins** within a group. Group admins can use `*AsGroup` permissions to manage users and resources within their groups.

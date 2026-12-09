@@ -52,6 +52,7 @@ limiting off.
 | `oauth_device_poll` | 60/min | 20/10s | Device-code polls at `/oauth/token` (RFC 8628) |
 | `auth_identifier` | 50/min | — | Password surfaces, **per targeted account**, failures only |
 | `auth_email` | 5/min | — | Endpoints that send mail or create accounts |
+| `guest_create` | 10/hour | — | New guest rows, **per client address**, charged by `/guest/login` only when it makes one (not by `/guest/login/hub`, whose caller is a hub's service account) |
 | `search` | 120/min | 20/10s | Interactive search (debounced typeahead) |
 | `expensive` | 60/min | 20/10s | Outbound fetches, media processing, external APIs |
 | `write` | 120/min | 20/10s | Authenticated mutations (default for non-GET) |
@@ -111,7 +112,10 @@ Highlights:
   `/oauth/authorize/login`, `/oauth/authorize/2fa`, `/oauth/token`,
   `/oauth/device_authorization`, `POST /oauth/device` (the user-code entry,
   which is what makes an 8-character code safe), `/user/password/reset/confirm`,
-  `/email/verify`, `/invite/validate/*`
+  `/email/verify`, `/invite/validate/*`, and guest sign-in: `/guest/challenge`,
+  `/guest/login` and `/guest/merge`. `/guest/login/hub` stays on `write`: it
+  takes no credential, its caller is a hub's signed-in service account, and a
+  hub signs all its NMDC clients in from one address
 - `oauth_device_poll`: `POST /oauth/token` whose form body is a
   `grant_type=urn:ietf:params:oauth:grant-type:device_code` poll. The only
   rule chosen by body rather than path: a device polls every 5 seconds for up

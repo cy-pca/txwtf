@@ -99,6 +99,75 @@ response is identical to a normal login. `401` for an unknown, expired or
 revoked token, `403` for one without the scope or from a client that is not
 first-party. See [OIDC.md](OIDC.md#native-terminal-and-browser-apps-signing-in-to-the-api).
 
+#### Signing in as a guest (a device key, no account)
+
+A client with no account signs in by proving it holds an Ed25519 device key
+([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md), C1a):
+
+```http
+POST /guest/challenge
+```
+```json
+{"challenge": "<32 random bytes, base64url>", "expires_in": 60}
+```
+
+```http
+POST /guest/login
+Content-Type: application/json
+
+{
+    "device_key": "<Ed25519 public key, base64url>",
+    "challenge": "<the challenge>",
+    "signature": "<Ed25519 signature, base64url>"
+}
+```
+
+The signature is over `"txwtf-guest-v1\0"`, this instance's base URL (its
+OIDC issuer, `https://<home domain>`), a NUL byte, and the challenge text as it
+was handed out. The response is identical to a normal login, with
+`user.is_guest` true; the session lasts at most 24 hours (the default), and the
+client signs a new challenge to renew it. A challenge is good once. A bad,
+reused or expired challenge or signature answers `401` (`GuestLoginRefused`),
+whichever it was; `403` (`GuestsDisabled`) when the `guests.enabled` setting is
+off. The same key is always the same guest on this instance.
+
+A guest session may use only the routes made for guests: its own record,
+sessions and status, `/ws/ticket`, the DMs it is in and starting a 1:1 DM, DM
+reactions, and blocking. Every other route answers `403` (`GuestNotAllowed`),
+and a route with an optional login treats it as anonymous. A guest unused for
+`guests.idle_days` (30) is removed with its 1:1 conversations and its messages.
+
+`POST /guest/login/hub {"client_id": "..."}` signs a sublevels hub's NMDC
+client in as the guest keyed by `hub:<client_id>`. Only a caller holding
+`GuestLoginAsHub` may use it. It isn't charged `guest_create`: its caller is the
+hub's own service account, which signs every NMDC client in from one address.
+
+A guest has no wallet: it can't send a paid DM. Usernames starting `guest-`
+are reserved for guests.
+
+**Merging a guest into an account.** Send the guest's session token as
+`guest_token` in the body of `/user/login`, `/user/login/2fa` or
+`/user/login/oidc`. When `guests.offer_merge_on_signin` is on (the default),
+the response carries
+`"guest_merge": {"guest": {"id", "username", "name"}, "conversations": N, "blocks": N}`.
+If the user agrees, the guest's device signs a fresh challenge (exactly as for
+`/guest/login`), and under the account's new session:
+
+```http
+POST /guest/merge
+Authorization: Bearer <account token>
+Content-Type: application/json
+
+{"guest_token": "<the guest's token>", "challenge": "...", "signature": "..."}
+```
+
+The guest's 1:1 conversations (folded into the account's own conversation with
+the same person, where there is one), its group conversations and its blocks
+move to the account, a block of the guest becomes a block of the account, and
+the guest is removed, all in one transaction. Both sessions must be live, and
+the signature is required so that a guest token alone can't make a guest part
+of an account. A hub's guest has no device key, so it isn't offered a merge.
+
 ### Logout
 
 ```http

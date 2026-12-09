@@ -234,3 +234,24 @@ RETENTION_LOCAL_PUBLIC_MEDIA_DAYS = 0
 RETENTION_PEER_MESSAGE_DAYS = 30
 RETENTION_PEER_MEDIA_DAYS = 14
 RETENTION_PEER_OBJECT_DAYS = 30
+
+# ---------------------------------------------------------------------------
+# Guest accounts (docs/roadmap/CALLS_AND_GUESTS.md, C1a)
+# ---------------------------------------------------------------------------
+# Settings group holding the guest switches (guests.enabled and so on) and the
+# secret guest salt.
+GUESTS_SETTINGS_GROUP = "guests"
+# Guest sign-in at all.
+GUESTS_ENABLED = True
+# Offer to merge a guest into the account it signs in to (the login response's
+# guest_merge, then POST /guest/merge).
+GUESTS_OFFER_MERGE_ON_SIGNIN = True
+# A guest unused for this many days is removed by the idle job.
+GUESTS_IDLE_DAYS = 30
+# Name and description of the group every guest is in.
+GUESTS_GROUP_NAME = "guests"
+GUESTS_GROUP_DESCRIPTION = "Guest accounts: signed in with a device key"
+# The longest a guest session lasts; the client signs a new challenge to renew.
+GUESTS_SESSION_HOURS = 24
+# How often the idle-removal job runs.
+GUESTS_IDLE_JOB_INTERVAL_SECONDS = 3600

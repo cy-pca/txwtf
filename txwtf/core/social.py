@@ -6099,6 +6099,12 @@ async def send_direct_message(
     is_paid_content = False
     price_value: Optional[Decimal] = None
     if price_scrip is not None:
+        # A guest has no wallet, so it sells nothing (CALLS_AND_GUESTS.md).
+        sender = await session.get(User, sender_id)
+        if sender is not None and sender.is_guest:
+            raise SocialError(
+                ErrorCode.GuestNotAllowed, "Guests can't send paid messages"
+            )
         price_value = Decimal(str(price_scrip))
         if price_value <= 0:
             raise DMUnlockInvalidPriceError(price_value)

@@ -581,6 +581,74 @@ def get_content_retention_job_manager() -> Optional[ContentRetentionJobManager]:
     return _content_retention_job_manager
 
 
+# ==================== Guest Idle Removal Job ====================
+
+
+class GuestIdleJobManager(BaseJobManager):
+    """Removes guests unused for ``guests.idle_days`` (CALLS_AND_GUESTS.md).
+
+    The rows are the truth, so any worker may run it: a guest another worker
+    removed first is simply not found.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 3600,
+        initial_delay_seconds: int = 60,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="guest_idle",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core.guests import remove_idle_guests
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            removed = await remove_idle_guests(session)
+        if removed:
+            logger.info(
+                f"[{self._job_name}:{self._instance_id}] removed {removed} idle "
+                "guest(s)"
+            )
+        return {"removed": removed}
+
+
+_guest_idle_job_manager: Optional[GuestIdleJobManager] = None
+
+
+async def start_guest_idle_job(
+    engine: AsyncEngine, interval_seconds: int = 3600
+) -> GuestIdleJobManager:
+    """Start the global guest idle-removal job manager."""
+    global _guest_idle_job_manager
+
+    if _guest_idle_job_manager is not None:
+        await _guest_idle_job_manager.stop()
+    _guest_idle_job_manager = GuestIdleJobManager(
+        engine, interval_seconds=interval_seconds
+    )
+    await _guest_idle_job_manager.start()
+    return _guest_idle_job_manager
+
+
+async def stop_guest_idle_job() -> None:
+    """Stop the global guest idle-removal job manager."""
+    global _guest_idle_job_manager
+
+    if _guest_idle_job_manager is not None:
+        await _guest_idle_job_manager.stop()
+        _guest_idle_job_manager = None
+
+
 # ==================== Monetization Payout Job ====================
 
 

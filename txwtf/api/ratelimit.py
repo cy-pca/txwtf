@@ -89,6 +89,15 @@ _RULES: List[Tuple[Pattern, str, Optional[Tuple[str, ...]]]] = [
     _rule(r"^/oauth/token$", "auth_strict", ("POST",)),
     # Exchanging an OIDC access token for an API session is a login.
     _rule(r"^/user/login/oidc$", "auth_strict", ("POST",)),
+    # Guest sign-in (CALLS_AND_GUESTS.md, C1a): each challenge is a sign-in
+    # attempt, each login checks a signature and may make a row (which
+    # guest_create limits as well), and a merge spends a guest's session.
+    # /guest/login/hub is not here: it takes no credential, its caller is a
+    # hub's own signed-in service account, and a hub signs in all of its NMDC
+    # clients from one address, so it stays on the ordinary write tier.
+    _rule(r"^/guest/challenge$", "auth_strict", ("POST",)),
+    _rule(r"^/guest/login$", "auth_strict", ("POST",)),
+    _rule(r"^/guest/merge$", "auth_strict", ("POST",)),
     # Starting a device sign-in authenticates the client (a hash for a
     # confidential or unknown one) and adds a live user code to the space an
     # attacker guesses in; checking a typed user code IS the guess. The budget

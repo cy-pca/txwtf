@@ -204,6 +204,7 @@ class TxwtfClient:
         self.admin_federation: "AdminFederationAPI" = AdminFederationAPI(self)
         self.monetization: "MonetizationAPI" = MonetizationAPI(self)
         self.admin_mail: "AdminMailAPI" = AdminMailAPI(self)
+        self.guest: "GuestAPI" = GuestAPI(self)
         self.ws: WebSocketClient = WebSocketClient(self)
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -352,17 +353,25 @@ class UserAPI:
         return await self.client.request("POST", "/user/register", json=json_data)
 
     async def login(
-        self, username: str, password: str, expire_delta: Optional[int] = None
+        self,
+        username: str,
+        password: str,
+        expire_delta: Optional[int] = None,
+        guest_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Logs in a user.
+        Logs in a user. ``guest_token``: the session token of a guest this
+        client was signed in as; the response may then offer ``guest_merge``
+        (see :meth:`GuestAPI.merge`).
         """
-        json_data = {
+        json_data: Dict[str, Any] = {
             "username": username,
             "password": password,
         }
         if expire_delta is not None:
             json_data["expire_delta"] = expire_delta
+        if guest_token is not None:
+            json_data["guest_token"] = guest_token
         return await self.client.request("POST", "/user/login", json=json_data)
 
     async def login_2fa(self, challenge: str, code: str) -> Dict[str, Any]:
@@ -1326,6 +1335,137 @@ class AuthAPI:
         """
         return await self.client.request(
             "POST", "/auth/deactivate", json={"session_uuid": session_uuid}
+        )
+
+
+class GuestAPI:
+    """Guest accounts: sign in with an Ed25519 device key, no password.
+
+    The SDK carries no crypto library, so the caller signs: pass the device
+    public key and a function that signs bytes with its private key. The
+    signed bytes are :meth:`signed_message` of this instance's base URL (its
+    ``https://<home domain>``, the OIDC issuer) and the challenge::
+
+        key = Ed25519PrivateKey.generate()  # kept by the client
+        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        await client.guest.sign_in(public, key.sign, "https://tx.wtf")
+    """
+
+    CONTEXT = b"txwtf-guest-v1\0"
+
+    def __init__(self, client: TxwtfClient):
+        self.client: TxwtfClient = client
+
+    @staticmethod
+    def b64url(data: bytes) -> str:
+        import base64
+
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    @classmethod
+    def signed_message(cls, instance_url: str, challenge: str) -> bytes:
+        """The bytes a guest signs: context, base URL, NUL, the challenge."""
+        return (
+            cls.CONTEXT
+            + instance_url.encode("utf-8")
+            + b"\0"
+            + challenge.encode("ascii")
+        )
+
+    async def challenge(self) -> Dict[str, Any]:
+        """``{challenge, expires_in}``: single use, good for 60 seconds."""
+        return await self.client.request("POST", "/guest/challenge")
+
+    async def login(
+        self,
+        device_key: str,
+        challenge: str,
+        signature: str,
+        expire_delta: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Sign in with a signed challenge (both base64url). Returns a login
+        response, as :meth:`UserAPI.login` does."""
+        body: Dict[str, Any] = {
+            "device_key": device_key,
+            "challenge": challenge,
+            "signature": signature,
+        }
+        if expire_delta is not None:
+            body["expire_delta"] = expire_delta
+        return await self.client.request("POST", "/guest/login", json=body)
+
+    async def sign_in(
+        self,
+        device_key: bytes,
+        sign: Callable[[bytes], Any],
+        instance_url: Optional[str] = None,
+        expire_delta: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fetch a challenge, sign it with ``sign`` and sign in; the token is
+        set on the client. ``instance_url`` defaults to the client's base URL;
+        pass the instance's own when the client reaches it by another."""
+        issued = await self.challenge()
+        message = self.signed_message(
+            instance_url or self.client.base_url, issued["challenge"]
+        )
+        signature = sign(message)
+        if asyncio.iscoroutine(signature) or isinstance(signature, asyncio.Future):
+            signature = await signature
+        response = await self.login(
+            self.b64url(device_key),
+            issued["challenge"],
+            self.b64url(signature),
+            expire_delta,
+        )
+        if "token" in response:
+            self.client.set_token(response["token"])
+        return response
+
+    async def login_hub(
+        self, client_id: str, expire_delta: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """For a hub's service account (``GuestLoginAsHub``): a session for the
+        guest keyed by the hub client ``client_id``. The client's own token is
+        left as it is."""
+        body: Dict[str, Any] = {"client_id": client_id}
+        if expire_delta is not None:
+            body["expire_delta"] = expire_delta
+        return await self.client.request("POST", "/guest/login/hub", json=body)
+
+    async def merge(
+        self, guest_token: str, challenge: str, signature: str
+    ) -> Dict[str, Any]:
+        """Under an account's session: move the guest whose live session
+        ``guest_token`` is into the account. The guest's device signs a fresh
+        challenge (base64url), as for :meth:`login`. Returns what moved."""
+        return await self.client.request(
+            "POST",
+            "/guest/merge",
+            json={
+                "guest_token": guest_token,
+                "challenge": challenge,
+                "signature": signature,
+            },
+        )
+
+    async def merge_signed(
+        self,
+        guest_token: str,
+        sign: Callable[[bytes], Any],
+        instance_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """:meth:`merge`, fetching and signing the challenge with ``sign`` (the
+        guest device's private key)."""
+        issued = await self.challenge()
+        signature = sign(
+            self.signed_message(
+                instance_url or self.client.base_url, issued["challenge"]
+            )
+        )
+        if asyncio.iscoroutine(signature) or isinstance(signature, asyncio.Future):
+            signature = await signature
+        return await self.merge(
+            guest_token, issued["challenge"], self.b64url(signature)
         )
 
 

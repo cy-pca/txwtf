@@ -437,6 +437,9 @@ _SECRET_SETTING_PATHS = frozenset(
         "square.webhook_signature_key",
         "miab.admin_password",
         "miab.encryption_key",
+        # Keys the guest ids (txwtf.core.guests): with it, a guest's device key
+        # can be matched to its id.
+        "guests.salt",
     }
 )
 
@@ -2333,7 +2336,7 @@ async def authorized_session_verify(
 ):
     """
     Raises an exception if there is a problem with the
-    session or if it has been deactivated.
+    session or if it has been deactivated. Returns the session's user.
     """
     logger.debug(f"Verifying session {session_uuid}")
     statement = select(AuthorizedSession).where(AuthorizedSession.uuid == session_uuid)
@@ -2364,6 +2367,7 @@ async def authorized_session_verify(
         if error._code in (ErrorCode.InvalidSession, ErrorCode.ExpiredSession):
             logger.warning("Session %s refused: %s", session_uuid, error._msg)
         raise error
+    return user
 
 
 def _authorized_session_refusal(
@@ -2961,11 +2965,13 @@ async def backfill_users_into_default_group(
     default_group = await get_default_user_group(session)
     group = await get_group(session, group_name=default_group)
 
-    # Users with no GroupAssociation rows at all.
+    # Users with no GroupAssociation rows at all. Never a guest: one an admin
+    # took out of the guests group must not gain the user permissions.
     stmt = (
         select(User.id)
         .outerjoin(GroupAssociation, User.id == GroupAssociation.user_id)
         .where(GroupAssociation.id.is_(None))
+        .where(User.is_guest == False)  # noqa: E712
     )
     result = await session.execute(stmt)
     user_ids = [row[0] for row in result.all()]
@@ -3064,6 +3070,12 @@ async def register_user(
     if not valid_identifier(username):
         raise RegistrationError(
             ErrorCode.InvalidIdentifier, "Invalid identifier " + username
+        )
+    # guest-... names belong to guest accounts (txwtf.core.guests), so an
+    # account can't pass for a guest or take a name a guest will need.
+    if username.lower().startswith("guest-"):
+        raise RegistrationError(
+            ErrorCode.InvalidIdentifier, "Usernames starting guest- are reserved"
         )
 
     # if this returns a user, then the username already exists in database
@@ -3949,10 +3961,12 @@ async def execute_login(
         await country_policy.check_login(
             session, request, user.id if user is not None else None
         )
-        if user is None or not password_ok or user.home_domain:
+        if user is None or not password_ok or user.home_domain or user.is_guest:
             country_policy.refuse(request)
 
-    if user is None or not password_ok or user.home_domain:
+    # A guest (txwtf.core.guests) has no password either: it signs in with
+    # its device key, at /guest/login.
+    if user is None or not password_ok or user.home_domain or user.is_guest:
         raise LoginError(ErrorCode.InvalidCredentials, "Access denied!")
 
     # Opt-in email second factor (#16). The password is correct, but the

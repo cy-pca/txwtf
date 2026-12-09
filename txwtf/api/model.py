@@ -60,6 +60,10 @@ class Login(SQLModel):
     username: str
     password: str
     expire_delta: Optional[timedelta] = timedelta(seconds=3600)
+    # The session token of a guest this client was signed in as
+    # (txwtf.core.guests). With guests.offer_merge_on_signin on, the response
+    # then carries guest_merge, and POST /guest/merge moves the guest over.
+    guest_token: Optional[str] = Field(default=None, max_length=4096)
 
     class Config:
         json_schema_extra = {
@@ -77,6 +81,9 @@ class LoginResponse(SQLModel):
     token: str
     session_uuid: str
     force_password_change: bool = False
+    # Present when the login sent a live guest's guest_token and merging is
+    # offered: {guest: {id, username, name}, conversations, blocks}.
+    guest_merge: Optional[Dict[str, Any]] = None
 
 
 class LoginChallengeResponse(SQLModel):
@@ -106,6 +113,8 @@ class OIDCLoginReq(SQLModel):
     # Same meaning as Login.expire_delta; capped at the refresh-token lifetime
     # (30 days) so a session cannot outlive the grant it was minted from.
     expire_delta: Optional[timedelta] = timedelta(seconds=3600)
+    # As Login.guest_token.
+    guest_token: Optional[str] = Field(default=None, max_length=4096)
 
     class Config:
         json_schema_extra = {"example": {"expire_delta": 3600}}
@@ -117,6 +126,8 @@ class LoginTwoFactorReq(SQLModel):
 
     challenge: str = Field(min_length=1, max_length=64)
     code: str = Field(min_length=1, max_length=16)
+    # As Login.guest_token.
+    guest_token: Optional[str] = Field(default=None, max_length=4096)
 
     class Config:
         json_schema_extra = {
@@ -457,6 +468,8 @@ class UserProfileResponse(SQLModel):
     post_count: Optional[int] = 0
     status: Optional[str] = "offline"
     is_admin: Optional[bool] = False
+    # A guest account (txwtf.core.guests), signed in with a device key.
+    is_guest: bool = False
     storage_limit: Optional[int] = None  # User's storage limit in bytes
     emblems: List[UserEmblemInfo] = []  # List of user emblems/badges
     groups: List[GroupMembershipInfo] = (
