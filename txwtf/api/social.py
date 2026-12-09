@@ -1302,9 +1302,9 @@ def create_social_router(
         """Get public timeline without authentication."""
         feed_mode = social.normalize_feed_mode(mode)
         async with map_txwtf_errors():
-            async with get_session(
-                engine, user_id=1
-            ) as session:  # Use system user for public access
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 posts = await social.get_public_timeline(
                     session=session,
                     limit=limit + 1,
@@ -1382,13 +1382,16 @@ def create_social_router(
     ) -> TimelineResponse:
         """Get posts by hashtag without authentication."""
         async with map_txwtf_errors():
-            async with get_session(engine, user_id=1) as session:
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 posts, total = await social.get_hashtag_timeline(
                     session=session,
                     tag_name=hashtag,
                     viewer_user_id=None,  # No authenticated user
                     limit=limit,
                     offset=offset,
+                    public_only=True,
                 )
 
                 # Get tag info
@@ -1406,8 +1409,8 @@ def create_social_router(
                         PostResponse(
                             id=post.id,
                             user_id=post.user_id,
-                            content=post.content,
-                            content_html=post.content_html,
+                            content=(_lv := await _lock_view(session, post, None))[0],
+                            content_html=_lv[1],
                             visibility=post.visibility.value,
                             reply_to_id=post.reply_to_id,
                             repost_id=post.repost_id,
@@ -1418,8 +1421,15 @@ def create_social_router(
                             view_count=post.view_count,
                             created_at=post.created_at,
                             updated_at=post.updated_at,
+                            is_paid_content=post.is_paid_content,
+                            price_scrip=(
+                                str(post.price_scrip)
+                                if post.price_scrip is not None
+                                else None
+                            ),
+                            is_locked=_lv[3],
                             author=author,
-                            attachments=attachments,
+                            attachments=(attachments if _lv[2] else None),
                             link_previews=link_previews,
                         )
                     )
@@ -1474,9 +1484,9 @@ def create_social_router(
     ) -> PostResponse:
         """Get a public post without authentication."""
         async with map_txwtf_errors():
-            async with get_session(
-                engine, user_id=1
-            ) as session:  # Use system user for public access
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 post = await social.get_post(
                     session=session,
                     post_id=post_id,
@@ -1551,9 +1561,9 @@ def create_social_router(
     ) -> RepliesResponse:
         """Get replies to a public post without authentication."""
         async with map_txwtf_errors():
-            async with get_session(
-                engine, user_id=1
-            ) as session:  # Use system user for public access
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # First check if the parent post is public
                 parent_post = await social.get_post(session, post_id)
                 if parent_post is None:
@@ -1567,7 +1577,7 @@ def create_social_router(
                 replies = await social.get_direct_replies(
                     session=session,
                     post_id=post_id,
-                    viewer_user_id=1,  # System user
+                    viewer_user_id=None,  # Anonymous viewer
                     limit=limit,
                     offset=offset,
                 )
@@ -5368,10 +5378,11 @@ def create_social_router(
                     required_perms=[PermissionCode.SocialFileReadAsUser],
                 )
             else:
-                # Anonymous read-only path for public global assets. Opened as
-                # the system user (like the other public endpoints).
+                # Anonymous read-only path for public global assets. It needs
+                # no permission, so it opens with no principal: anything that
+                # checks one is refused.
                 current_user_id = None
-                session_cm = get_session(engine, user_id=1)
+                session_cm = get_session(engine, user_id=None)
             async with session_cm as session:
                 user_file = (
                     await session.exec(

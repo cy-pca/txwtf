@@ -4652,6 +4652,7 @@ async def get_hashtag_timeline(
     viewer_user_id: Optional[int] = None,
     limit: int = 50,
     offset: int = 0,
+    public_only: bool = False,
 ) -> Tuple[List[Post], int]:
     """
     Get posts with a specific hashtag.
@@ -4662,6 +4663,8 @@ async def get_hashtag_timeline(
         viewer_user_id: If provided, filter out posts from blocked users
         limit: Max posts to return
         offset: Pagination offset
+        public_only: Count and return only public posts (the anonymous feed),
+            leaving out unlisted ones too
     """
     # Get tag
     tag_stmt = select(Tag).where(Tag.name == tag_name.lower())
@@ -4691,6 +4694,8 @@ async def get_hashtag_timeline(
     read_level = await get_user_read_level(session, viewer_user_id)
     read_cond = _read_level_condition(viewer_user_id, read_level)
     count_stmt = count_stmt.where(read_cond)
+    if public_only:
+        count_stmt = count_stmt.where(Post.visibility == PostVisibility.PUBLIC)
     count_result = await session.exec(count_stmt)
     total = count_result.one()
 
@@ -4710,6 +4715,8 @@ async def get_hashtag_timeline(
     # Filter out blocked users
     if blocked_ids:
         statement = statement.where(Post.user_id.not_in(blocked_ids))
+    if public_only:
+        statement = statement.where(Post.visibility == PostVisibility.PUBLIC)
 
     statement = statement.order_by(Post.created_at.desc()).offset(offset).limit(limit)
 
