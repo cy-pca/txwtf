@@ -1,6 +1,6 @@
 # TX.WTF on libcvc: the state tree, streams, worlds and apps
 
-> **Status: PROPOSED (2026-12-09), nothing built.** Requested by the owner on 2026-12-09: TX.WTF
+> **Status: AGREED (owner, 2026-12-09), nothing built.** Requested by the owner on 2026-12-09: TX.WTF
 > should use libcvc, loaded through **pycvc**, so it knows Ariadne's features and can integrate
 > tightly with them: holons and the conference, audio and video calls, the state tree and its
 > DSL, and user-provided applications with an app-store experience. TX.WTF's settings tree moves
@@ -203,7 +203,7 @@ as it is, and moving it onto the tree is a later question.
 ### 7. Streams: retire TX.WTF's, lean on libcvc's (LC5)
 
 TX.WTF's streams are pub/sub chat channels whose delivery was never wired, not video. libcvc's are
-rooms with chat, media and scenes on the relay. The proposal, pending Q1:
+rooms with chat, media and scenes on the relay. **Streams become rooms** (owner, 2026-12-09):
 
 - **A stream becomes a room** (§6) with chat, and media or a scene when its owner turns them on:
   - `Stream` maps to `Room`;
@@ -243,8 +243,14 @@ rooms with chat, media and scenes on the relay. The proposal, pending Q1:
   pycvc (L1), stores it by content hash, and records an `App` (slug, publisher, title, description,
   icon, visibility, price, `requires:`) and an `AppVersion` (version, hash, signature state,
   review state).
-- **Review.** A version is listed once an admin approves it, or at once for publishers the instance
-  trusts. Users install (`AppInstall`), rate and report.
+- **Who may publish** (owner, 2026-12-09: open publishing by default, with approved publishers and
+  review as an option). An admin setting, `apps.publishing`, decides:
+  - `open`, the default: any account with a registered publisher key can publish. A version is
+    listed at once, and reports and admin removal handle abuse.
+  - `approved`: only publishers an admin has approved can publish, and each version waits in a
+    review queue until an admin lists it.
+  Either way, users install (`AppInstall`), rate and report, and an admin can unlist a version or
+  suspend a publisher.
 - **Running.** An app always runs as a sandboxed `remote:<origin>` principal (libcvc SH11-SH17). It
   sees only the verbs it `requires:`, and the user grants them when it opens.
 - **API access** comes from the app's own OIDC client with scoped grants. TX.WTF adds scopes
@@ -316,19 +322,16 @@ rooms with chat, media and scenes on the relay. The proposal, pending Q1:
 
 ## Open questions
 
-- **Q1, streams.** Which of these did you mean by leaning on libcvc's streams?
-  - Proposed: (a) TX.WTF's streams become rooms, with chat and optional media or a scene, merged
-    with D21's conference rooms (§7).
-  - (b) Keep them as pub/sub channels, delivered over the relay instead of `/ws/events`.
-  - (c) Make them live-video channels, the OSP use case, on libcvc media.
-- **Q2, deploy.** Proposed: TX.WTF runs under arisrvx everywhere (§5). The alternative is plain
-  TX.WTF with pycvc as a library, plus a separate arisrv for live features.
-- **Q3, settings storage.** Proposed: the new path-keyed, typed `state_node` table (§3). The
-  alternative keeps `GlobalSettings` as it is, with the tree as a cache over it.
-- **Q4, the app store's first scope.** Proposed: hosting plus a catalog of signed apps from
-  publishers the admins approve, with SCRIP payments in LC8. The alternative is open publishing
-  from the start.
+None open. The first draft's Q1 to Q4 are answered in [Decisions](#decisions).
 
 ## Decisions
 
-None yet.
+The owner's answers of 2026-12-09:
+- **TX.WTF loads libcvc through pycvc.**
+- **Settings move onto Ariadne's state tree, kept persistent by TX.WTF's database**, in the new
+  path-keyed, typed `state_node` table (§3), not the `GlobalSettings` table with a cache in front.
+- **TX.WTF's streams give way to libcvc's: streams become rooms** (§7), with chat and optional
+  media or a scene, merged with D21's conference rooms.
+- **TX.WTF runs under arisrvx everywhere** (§5), as the sublevels hub already does.
+- **The app store publishes openly by default,** with an admin setting, `apps.publishing:
+  approved`, for approved publishers and review (§8).
