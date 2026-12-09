@@ -15,9 +15,11 @@ in two local legs joined by a signed ``Transfer`` activity:
 
 Reserve balances live entirely in the existing :class:`txwtf.core.bank.Bank`
 ledger — the ``__fed_reserve__`` accounts are a **naming convention**, not a
-new table. All privileged bank operations run under
-:class:`txwtf.core.scrip._root_context` (``__user_id = 0``) so they bypass
-per-user permission checks, exactly like treasury/scrip bootstrap.
+new table. Privileged bank operations (reserve accounts, refunds, transit and
+inbound legs) run under :func:`txwtf.core.scrip._root_context`
+(``__user_id = 0``) so they bypass per-user permission checks, exactly like
+treasury/scrip bootstrap. The outbound escrow debits the sender's own account
+and is authorized as the sender.
 
 Currency swaps reuse published :class:`~txwtf.core.model.SwapRate` rows: when a
 sender's currency is not one the recipient credits directly, a swap leg
@@ -655,9 +657,11 @@ async def send_transfer(
             continue
 
         reserve_id = await ensure_reserve_account(session, hop_domain, currency)
-        with _root_context(session):
-            bank = Bank(session)
-            await bank.transfer(user_acct, reserve_id, Decimal(str(amount)), currency)
+        # The escrow debits the sender's own account, so it is authorized as
+        # the sender (the bank's own-account transfer permission), not as root.
+        await Bank(session).transfer(
+            user_acct, reserve_id, Decimal(str(amount)), currency
+        )
         escrowed_any = True
         if do_commit:
             await session.commit()
