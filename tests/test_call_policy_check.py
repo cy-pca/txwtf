@@ -109,6 +109,102 @@ class TestEachRule(CallCase):
                 self.assertNotIn(b_id, [m["id"] for m in call["members"]])
 
 
+class TestReviewFixes(CallCase):
+    async def _policy(self, ac, token, **changes):
+        if "from_" in changes:
+            changes["from"] = changes.pop("from_")
+        r = await ac.put("/calls/policy", json=changes, headers=_bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+
+    async def test_the_callers_country_comes_from_the_request(self):
+        """Only the GeoIP lookup is stubbed: the address is the request's,
+        through the trusted-proxy rules (the test client is loopback)."""
+        from txwtf.core import geo
+
+        places = {"203.0.113.7": "FR", "198.51.100.9": "DE"}
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b) = await self._users(ac, 2)
+                conv = await self._dm(ac, a, b_id)
+                await self._policy(ac, b, countries_mode="deny", countries=["FR"])
+                with patch.object(geo, "country_code", lambda ip: places.get(ip)):
+                    refused = await ac.post(
+                        "/calls",
+                        json={"conversation_id": conv},
+                        headers={
+                            **_bearer(a),
+                            "X-Forwarded-For": "203.0.113.7",
+                        },
+                    )
+                    self.assertEqual(refused.status_code, 403, refused.text)
+                    ok = await ac.post(
+                        "/calls",
+                        json={"conversation_id": conv},
+                        headers={
+                            **_bearer(a),
+                            "X-Forwarded-For": "198.51.100.9",
+                        },
+                    )
+                    self.assertEqual(ok.status_code, 200, ok.text)
+                    await ac.post(f"/calls/{ok.json()['id']}/leave", headers=_bearer(a))
+                # Unplaced (no forwarded address, nothing in GeoIP) is ZZ:
+                # refused under allow.
+                await self._policy(ac, b, countries_mode="allow", countries=["DE"])
+                with patch.object(geo, "country_code", lambda ip: places.get(ip)):
+                    unknown = await ac.post(
+                        "/calls", json={"conversation_id": conv}, headers=_bearer(a)
+                    )
+                self.assertEqual(unknown.status_code, 403, unknown.text)
+
+    async def test_an_encrypted_message_makes_a_contact(self):
+        from txwtf.core.model import EncryptedMessage
+
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                (a_id, _, _, a), (b_id, _, _, b) = await self._users(ac, 2)
+                conv = await self._dm(ac, a, b_id)
+                await self._policy(ac, b, from_="contacts")
+                await self._start(ac, a, conv, expect=403)
+                async with get_session(self._app._engine) as s:
+                    s.add(
+                        EncryptedMessage(
+                            conversation_id=conv, sender_id=b_id, ciphertext="x"
+                        )
+                    )
+                    await s.commit()
+                call = await self._start(ac, a, conv)
+                self.assertTrue(call["created"])
+
+    async def test_a_member_refused_by_policy_is_refused_the_live_call(self):
+        from txwtf.core import geo
+
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                users = await self._users(ac, 4)
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c) = users[:3]
+                d_id, _, _, d = users[3]
+                grp = await self._group(ac, a, [b_id, c_id, d_id])
+                await self._policy(ac, c, from_="contacts")
+                call = await self._start(ac, a, grp)
+                self.assertEqual(self._sent("call.ringing", c_id), [])
+                refused = await self._start(ac, c, grp, expect=403)
+                none = await self._start(ac, c, 987654, expect=403)
+                self.assertEqual(refused, none)
+                await self._accept(ac, c, call["id"], expect=404)
+                # A late join skips the countries rule (met when rung) but
+                # not the others: B, who left it, may rejoin while D stays.
+                await self._accept(ac, d, call["id"])
+                await self._accept(ac, b, call["id"])
+                await ac.post(f"/calls/{call['id']}/leave", headers=_bearer(b))
+                await self._policy(ac, b, countries_mode="allow", countries=["DE"])
+                with patch.object(geo, "country_code", lambda ip: None):
+                    again = await self._start(ac, b, grp)
+                self.assertEqual(again["id"], call["id"])
+
+
 class TestAdminSettings(CallCase):
     async def test_read_and_set(self):
         async with LifespanManager(self._app, startup_timeout=60) as manager:

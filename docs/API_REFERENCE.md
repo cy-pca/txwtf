@@ -1310,7 +1310,8 @@ At `POST /calls`, for each member the caller would ring, in order:
    set to `allow` (a guest member isn't rung with `allow_anonymous` off);
 3. no block either way between caller and member;
 4. the member's `from`: `everyone`; `accounts` (no guests); `contacts` (mutual
-   follows, or someone the member has written to in a 1:1 conversation);
+   follows, or someone the member has written to, plainly or encrypted, in a
+   1:1 conversation);
 5. the member's countries against the caller's country at that request:
    under `deny` a listed country is refused, under `allow` anything unlisted
    is, unknown (`ZZ`) included. The country is never stored with the call.
