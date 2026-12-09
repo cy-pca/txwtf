@@ -1,11 +1,11 @@
 # Guest accounts, calls and call policy
 
 > **Status: AGREED (Joe, 2026-12-09), nothing built; C1 is starting.** This is TX.WTF's half of
-> phase C0 of [cy-pca/sublevels](https://github.com/cy-pca/sublevels) D21 (its `docs/CALLS.md`),
-> and the plan for phase C1. The owner asked on 2026-12-09 for audio and video calls between users, rung the way
-> a DM is sent, in nicotina alone or in a sublevels hub, end-to-end encrypted from the start, with
-> guests by the client's hash id and per-user call blocking. The owner's decisions are in
-> [Decisions](#decisions).
+> phase C0 of [cy-pca/sublevels](https://github.com/cy-pca/sublevels) D21 (its `docs/CALLS.md`), and
+> the plan for phase C1. The owner asked on 2026-12-09 for audio and video calls between users, rung
+> the way a DM is sent, in nicotina alone or in a sublevels hub, end-to-end encrypted from the
+> start, with guests by the client's hash id and per-user call blocking. The owner's decisions are
+> in [Decisions](#decisions).
 >
 > **Related:** transfix/libcvc `docs/roadmap/ARIADNE_CALLS.md` (CR1-CR4: call rooms on an arisrv
 > relay, token admission, encrypted media, the call components),
