@@ -7,7 +7,6 @@
 .git
 .github
 .gitignore
-.gitlab-ci.yml
 
 # Python virtualenvs / caches
 .venv

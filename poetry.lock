@@ -3778,32 +3778,6 @@ socks = ["pysocks (>=1.5.6,!=1.5.7,<2.0)"]
 zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 
 [[package]]
-name = "urwid"
-version = "3.0.5"
-description = "A full-featured console (xterm et al.) user interface library"
-optional = false
-python-versions = ">=3.9.0"
-groups = ["main", "cvcpkg"]
-files = [
-    {file = "urwid-3.0.5-py3-none-any.whl", hash = "sha256:f188144261224fdfc9b56b4222869bd0eac90fd7895cf1e376129cdc7e13bc84"},
-    {file = "urwid-3.0.5.tar.gz", hash = "sha256:24be27ffafdb68c09cd95dc21b60ccfd02843320b25ce5feee1708b34fad5a23"},
-]
-markers = {main = "extra == \"tui\"", cvcpkg = "python_version >= \"3.11\""}
-
-[package.dependencies]
-wcwidth = ">=0.4"
-
-[package.extras]
-curses = ["windows-curses ; sys_platform == \"win32\""]
-glib = ["PyGObject"]
-lcd = ["pyserial"]
-serial = ["pyserial"]
-tornado = ["tornado (>=5.0)"]
-trio = ["exceptiongroup ; python_version < \"3.11\"", "trio (>=0.24.0)"]
-twisted = ["twisted"]
-zmq = ["zmq"]
-
-[[package]]
 name = "uvicorn"
 version = "0.53.0"
 description = "The lightning-fast ASGI server."
@@ -3888,19 +3862,6 @@ markers = {main = "sys_platform != \"win32\" and extra == \"perf\"", cvcpkg = "p
 dev = ["Cython (>=3.0,<4.0)", "setuptools (>=60)"]
 docs = ["Sphinx (>=4.1.2,<4.2.0)", "sphinx_rtd_theme (>=0.5.2,<0.6.0)", "sphinxcontrib-asyncio (>=0.3.0,<0.4.0)"]
 test = ["aiohttp (>=3.10.5)", "flake8 (>=6.1,<7.0)", "mypy (>=0.800)", "psutil", "pyOpenSSL (>=25.3.0,<25.4.0)", "pycodestyle (>=2.11.0,<2.12.0)"]
-
-[[package]]
-name = "wcwidth"
-version = "0.8.2"
-description = "Measures the displayed width of unicode strings in a terminal"
-optional = false
-python-versions = ">=3.8"
-groups = ["main", "cvcpkg"]
-files = [
-    {file = "wcwidth-0.8.2-py3-none-any.whl", hash = "sha256:d63947694a0539a1d51e01eda7caf800c291020e6cdd7e28ad7b14dd33ad4f85"},
-    {file = "wcwidth-0.8.2.tar.gz", hash = "sha256:91fbef97204b96a3d4d421609b80340b760cf33e26da123ff243d76b1fda8dda"},
-]
-markers = {main = "extra == \"tui\"", cvcpkg = "python_version >= \"3.11\""}
 
 [[package]]
 name = "websockets"
@@ -4433,9 +4394,8 @@ postgres = ["asyncpg", "psycopg2"]
 s3 = ["aiobotocore"]
 sftp = ["asyncssh"]
 sim = ["ccxt", "faker"]
-tui = ["urwid"]
 
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.14"
-content-hash = "55b13615327b4017d3035fbb3d11db6c487331e63b25d9ed736a8b1b351466d3"
+content-hash = "5344bfce9a341f95b7fcbe172ec6a7769b4bd0d5c10bf67be166575049a67091"

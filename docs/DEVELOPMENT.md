@@ -151,6 +151,4 @@ to merge.
 | `llm-gate.yml` | PRs, pushes to `master` and the merge queue | **Required.** Fails when a commit carries AI-assistant attribution: a co-author trailer naming an AI, a "generated with" footer, a session link or a bot author. Keep commits free of these. |
 | `cvcpkg-validate.yml` | PRs that touch `recipes/`, `pyproject.toml`, `poetry.lock`, `clients/python/pyproject.toml`, `alembic.ini`, `scripts/cvcpkg_pins.py` or the cvcpkg workflows | The recipes and the cvcpkg version pins. See [CVCPKG.md](CVCPKG.md). |
 | `systemd-rehearsal.yml` | PRs that touch `deploy/systemd/` or the server recipe | Runs the systemd deployment end to end on a clean Ubuntu runner, including the pre-deploy and daily database dumps |
-| `windows-tests.yaml` | Nightly, or started by hand | Unit tests on Windows. Not a PR gate. |
-| `.gitlab-ci.yml` | Every push to the GitLab mirror (`sync-repos.yaml` pushes there) | Installs txwtf with Poetry, then runs the whole test suite |
 

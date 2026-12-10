@@ -310,7 +310,7 @@ the password-reset flow uses, not the webmail stack above).
 - **Clients**: the SPA reveals a code input on the login screen; the Python
   client's `TxwtfClient.login(..., two_factor_code=callback)` completes the
   second step or raises `TwoFactorRequired`; `UserAPI.login_2fa` is the raw
-  call. The TUI reports that it cannot complete the code step.
+  call.
 - **Logging**: `SystemLogEventCode.LoginTwoFactorChallenged` whenever the
   password check passed (the entry says whether the code was emailed or the
   send failed and the challenge was burned), `LoginTwoFactorFailed` on a
