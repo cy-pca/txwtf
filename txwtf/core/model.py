@@ -541,7 +541,7 @@ class StateNode(SQLModel, table=True):
 
     __tablename__ = "state_node"
 
-    path: str = Field(sa_type=String(1024), max_length=1024, primary_key=True)
+    path: str = Field(sa_type=String(768), max_length=768, primary_key=True)
     value: Optional[str] = Field(default=None, sa_type=Text())
     type: str = Field(default="str", sa_type=String(16), max_length=16)
     secret: bool = Field(
@@ -561,17 +561,18 @@ class StateNode(SQLModel, table=True):
 class StateAcl(SQLModel, table=True):
     """Who may read and write the settings under a path prefix (LC2).
 
-    The longest prefix that covers a path decides. ``read_code`` and
-    ``write_code`` are ``|``-separated permission code names
-    (``PermissionCode``): a holder of any of them may read (or write) the
-    subtree. ``*`` is anyone. The ``...AsOwner`` and ``...AsGroup`` codes are
-    tiers that also follow a node's ``owner_id``
-    (``txwtf.core.settings.can_read``); every other code is full access.
+    The row whose prefix covers a path at a segment boundary, longest first,
+    decides; with none, nobody may. ``read_code`` (which also governs has and
+    list) and ``write_code`` are ``|``-separated tokens, any of which allows a
+    caller: a ``PermissionCode`` name, ``*`` (anyone) or ``@owner`` (the user a
+    ``users.<id>`` path belongs to). Empty is nobody: the service's own setting.
+    ``txwtf.core.settings_schema.acl_allows`` is the rule, and
+    ``default_acl`` the first rows.
     """
 
     __tablename__ = "state_acl"
 
-    prefix: str = Field(sa_type=String(1024), max_length=1024, primary_key=True)
+    prefix: str = Field(sa_type=String(768), max_length=768, primary_key=True)
     read_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
     write_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
 

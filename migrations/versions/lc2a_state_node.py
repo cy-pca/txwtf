@@ -40,7 +40,7 @@ def upgrade() -> None:
     if "state_node" not in tables:
         op.create_table(
             "state_node",
-            sa.Column("path", sa.String(1024), primary_key=True),
+            sa.Column("path", sa.String(768), primary_key=True),
             sa.Column("value", sa.Text(), nullable=True),
             sa.Column("type", sa.String(16), nullable=False),
             sa.Column(
@@ -60,7 +60,7 @@ def upgrade() -> None:
     if "state_acl" not in tables:
         op.create_table(
             "state_acl",
-            sa.Column("prefix", sa.String(1024), primary_key=True),
+            sa.Column("prefix", sa.String(768), primary_key=True),
             sa.Column("read_code", sa.String(512), nullable=True),
             sa.Column("write_code", sa.String(512), nullable=True),
         )
@@ -71,5 +71,6 @@ def downgrade() -> None:
     if "state_acl" in tables:
         op.drop_table("state_acl")
     if "state_node" in tables:
-        op.drop_index("ix_state_node_owner_id", table_name="state_node")
+        # Its index goes with it (MySQL won't drop it first: the owner_id foreign
+        # key needs it).
         op.drop_table("state_node")
