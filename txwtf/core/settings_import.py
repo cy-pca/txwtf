@@ -32,6 +32,9 @@ What it does, on one SQLAlchemy connection, in the caller's transaction:
   joins its children to the root: the tree has its parents implicitly;
 - and writes ``state_acl``'s first rows (``settings_schema.default_acl``).
 
+Two runs at once import once, and a failed write never quotes a value
+(``ImportFailed``).
+
 Nothing is deleted or changed in the old tables. It never logs a value.
 """
 
@@ -144,7 +147,7 @@ def _typed(path: str, val: Optional[str], report: Report) -> Tuple[str, Optional
     if spec.type == "str":
         return "str", val
     try:
-        value = schema.encode(spec.type, val, spec.legacy)
+        value = schema.encode_for(path, val)
     except schema.ValueError_:
         report.untyped.append(path)
         return "str", val
@@ -217,6 +220,9 @@ def build(conn) -> Tuple[List[_Node], Report]:
                 # A flat _fed_* row: its var is a dotted path of its own.
                 add(var, first, bool(kids.get(first.id)), flat)
                 report.flat_merged.append(var)
+            elif "." in var:
+                # Below the root, no code could name it (a var is an identifier).
+                report.invalid.append(f"{parent_path}.{var}")
             else:
                 path = f"{parent_path}.{var}" if parent_path else var
                 add(path, first, bool(kids.get(first.id)), nodes)
@@ -251,12 +257,56 @@ def build(conn) -> Tuple[List[_Node], Report]:
         except ValueError:
             report.invalid.append(f"users.{p.user_id}.prefs.<key {p.id}>")
             continue
-        nodes[path] = _Node(path, p.value, "str", False, p.user_id, _when(p))
+        secret = schema.spec_for(path).secret  # e.g. a key named like an API key
+        nodes[path] = _Node(path, p.value, "str", secret, p.user_id, _when(p))
         report.preferences += 1
 
     report.secrets = sorted(n.path for n in nodes.values() if n.secret)
     report.nodes = len(nodes)
     return sorted(nodes.values(), key=lambda n: n.path), report
+
+
+class ImportFailed(RuntimeError):
+    """Writing the imported rows failed. It names the table and the error's
+    class, never the rows: a database error quotes its parameters, and those
+    hold the secrets."""
+
+
+# The import's lock on PostgreSQL (pg_advisory_xact_lock): two backends starting
+# at once on an empty table would both import.
+_LOCK_KEY = 0x7478774C4332  # "txwLC2" in ASCII
+
+
+def _lock(conn) -> None:
+    if conn.dialect.name == "postgresql":
+        conn.execute(sa.text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
+
+
+def _insert(conn, table, rows) -> None:
+    """Insert ``rows``, skipping any whose key a concurrent writer took first.
+    A failure is re-raised as ImportFailed, outside the handler, so neither the
+    exception nor its context carries the parameters."""
+    dialect = conn.dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+
+        stmt = insert(table).on_conflict_do_nothing()
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+
+        stmt = insert(table).on_conflict_do_nothing()
+    elif dialect in ("mysql", "mariadb"):
+        stmt = table.insert().prefix_with("IGNORE")
+    else:
+        stmt = table.insert()
+    failure = None
+    try:
+        conn.execute(stmt, rows)
+    except sa.exc.StatementError as e:
+        orig = getattr(e, "orig", None)
+        failure = type(e).__name__ + (f", {type(orig).__name__}" if orig else "")
+    if failure is not None:
+        raise ImportFailed(f"settings import: writing {table.name} failed ({failure})")
 
 
 def state_node_empty(conn) -> bool:
@@ -281,14 +331,18 @@ def ensure_acl(conn) -> int:
         {"prefix": p, "read_code": r, "write_code": w}
         for p, r, w in schema.default_acl()
     ]
-    conn.execute(STATE_ACL.insert(), rows)
+    _insert(conn, STATE_ACL, rows)
     return len(rows)
 
 
 def import_legacy(conn, *, force: bool = False) -> Report:
     """Fill state_node from the old tables, unless it has rows already (or
     ``force``, which replaces them; for tests). Also writes state_acl's first rows.
-    Runs in the caller's transaction."""
+    Runs in the caller's transaction. Two runs at once import once: on
+    PostgreSQL the second waits for the first and finds rows; elsewhere its
+    inserts skip the rows the first wrote. A failed write raises ImportFailed,
+    which never quotes a value."""
+    _lock(conn)
     if not force and not state_node_empty(conn):
         report = Report(skipped=True)
         report.acl_rows = ensure_acl(conn)
@@ -297,8 +351,9 @@ def import_legacy(conn, *, force: bool = False) -> Report:
     if force:
         conn.execute(STATE_NODE.delete())
     if nodes:
-        conn.execute(
-            STATE_NODE.insert(),
+        _insert(
+            conn,
+            STATE_NODE,
             [
                 {
                     "path": n.path,

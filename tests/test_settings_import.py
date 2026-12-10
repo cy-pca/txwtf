@@ -3,14 +3,21 @@
 docs/roadmap/LIBCVC_INTEGRATION.md section 3: ``state_node`` is filled from
 ``globalsettings`` and ``userpreference`` (txwtf.core.settings_import). This
 runs it over tests/settings_fixture.py's rows and checks the types, the
-secrets, the ``_fed_*`` merge and the per-user moves, on SQLite and, where one
-is configured (``TXWTF_TEST_POSTGRES_URL``, or a PostgreSQL
-``TXWTF_API_DB_URL`` as in the integration lane), on PostgreSQL.
+secrets, the ``_fed_*`` merge and the per-user moves, and that no secret
+reaches an exception or a log. It runs on SQLite, and on PostgreSQL and MySQL
+where one is configured: the integration lanes' ``TXWTF_API_DB_URL``, or
+``TXWTF_TEST_POSTGRES_URL`` and ``TXWTF_TEST_MYSQL_URL`` locally.
+
+``TestDefaultAccess`` checks ``state_acl``'s first rows against who may read
+and write each setting today, for each kind of caller.
 """
 
+import asyncio
 import json
+import logging
 import os
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 
@@ -29,19 +36,26 @@ ROOT = Path(__file__).resolve().parent.parent
 VERSIONS = ROOT / "migrations" / "versions"
 
 
-def _postgres_url():
-    """The integration lane's PostgreSQL (tests/conftest.py gives each xdist
-    worker its own database), else ``TXWTF_TEST_POSTGRES_URL``."""
+def _server_url(scheme: str, var: str) -> str:
+    """The integration lane's database of this kind (tests/conftest.py gives each
+    xdist worker its own), else the local ``var``."""
     url = os.environ.get("TXWTF_API_DB_URL", "")
-    if url.startswith("postgresql"):
+    if url.startswith(scheme):
         return url
-    return os.environ.get("TXWTF_TEST_POSTGRES_URL", "")
+    return os.environ.get(var, "")
 
 
-async def _worker_postgres_url():
-    """``_postgres_url``, made a database of this xdist worker's own when it came
-    from ``TXWTF_TEST_POSTGRES_URL`` (each test resets the database it uses)."""
-    url = _postgres_url()
+def _postgres_url():
+    return _server_url("postgresql", "TXWTF_TEST_POSTGRES_URL")
+
+
+def _mysql_url():
+    return _server_url("mysql", "TXWTF_TEST_MYSQL_URL")
+
+
+async def _worker_url(url: str) -> str:
+    """``url``, made a database of this xdist worker's own when it's a local one
+    (each test resets the database it uses)."""
     worker = os.environ.get("PYTEST_XDIST_WORKER")
     if url == os.environ.get("TXWTF_API_DB_URL") or not worker:
         return url
@@ -50,14 +64,22 @@ async def _worker_postgres_url():
     admin = sa.ext.asyncio.create_async_engine(url, isolation_level="AUTOCOMMIT")
     try:
         async with admin.connect() as conn:
-            exists = await conn.scalar(
-                sa.text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": name}
-            )
-            if not exists:
-                await conn.execute(sa.text(f'CREATE DATABASE "{name}"'))
+            if base.get_backend_name() == "postgresql":
+                exists = await conn.scalar(
+                    sa.text("SELECT 1 FROM pg_database WHERE datname = :n"),
+                    {"n": name},
+                )
+                if not exists:
+                    await conn.execute(sa.text(f'CREATE DATABASE "{name}"'))
+            else:
+                await conn.execute(sa.text(f"CREATE DATABASE IF NOT EXISTS `{name}`"))
     finally:
         await admin.dispose()
     return base.set(database=name).render_as_string(hide_password=False)
+
+
+async def _worker_postgres_url():
+    return await _worker_url(_postgres_url())
 
 
 def _load_migration(name):
@@ -100,8 +122,46 @@ def _users(conn):
         )
 
 
+class _SecretSpy(logging.Handler):
+    """Every log record's text, to search for secrets."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.text = []
+
+    def emit(self, record):
+        self.text.append(self.format(record))
+
+
+def _assert_no_secret(case, text, where):
+    for path, value in fx.SECRETS.items():
+        lines = [ln for ln in value.splitlines() if "SECRET" in ln] or [value]
+        for piece in lines:
+            case.assertNotIn(piece, text, f"{path}'s value in {where}")
+
+
+class _FailingConn:
+    """A connection whose state_node insert fails, as a duplicate key does: the
+    driver's error, and SQLAlchemy's around it, quote the parameters."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, stmt, *args, **kw):
+        table = getattr(stmt, "table", None)
+        if getattr(table, "name", None) == "state_node" and args:
+            raise sa.exc.IntegrityError(str(stmt), args[0], Exception("duplicate key"))
+        return self._conn.execute(stmt, *args, **kw)
+
+
 class _ImportCase:
     """The checks, run on one database (``make_engine``)."""
+
+    concurrent = True  # two runs at once can be tried here
+    serialized = False  # and the second waits for the first (PostgreSQL)
 
     async def make_engine(self):
         raise NotImplementedError
@@ -313,8 +373,190 @@ class _ImportCase:
         await self._import()
         self.assertGreater(len(self.rows), 150)
 
+    async def _rewrite(self, path, val):
+        """Give the old row at tree ``path`` the text ``val``."""
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                fx.GS.update().where(fx.GS.c.id == self.ids[path]).values(val=val)
+            )
+
+    async def test_booleans_keep_their_meaning(self):
+        # Each is a spelling its reader takes differently from what a generous
+        # parse would: email.enabled's compares with "1", invite_only's with
+        # "true", the retention sweep's knows no "on", backfill's compares with "1".
+        odd = {
+            "email.enabled": "true",
+            "registration.invite_only": "1",
+            "retention.request_logs.enabled": "on",
+            "traffic.backfill.done": "2",
+        }
+        for path, val in odd.items():
+            await self._rewrite(path, val)
+        await self._import()
+        for path, val in odd.items():
+            row = self.rows[path]
+            self.assertEqual((row.type, row.value), ("str", val), path)
+            self.assertIn(path, self.report.untyped)
+        # The spellings they do take are booleans.
+        self.assertEqual(self.rows["email.smtp.use_tls"].value, "true")
+        self.assertEqual(self.rows["registration.invite_only"].type, "str")
+
+    async def test_a_segment_named_like_a_secret_makes_one(self):
+        async with self.engine.begin() as conn:
+            for i, (var, val, parent) in enumerate(
+                [
+                    ("plugins", None, None),
+                    ("api_key", "SECRET-plugin-key", "plugins"),
+                    ("client_secret", None, "oidc"),
+                    ("value", "SECRET-client-secret", "oidc.client_secret"),
+                    ("oidc_refresh_tokens", None, "retention"),
+                    ("days", "30", "retention.oidc_refresh_tokens"),
+                ],
+                start=6000,
+            ):
+                if var == "client_secret":
+                    pid = (
+                        await conn.execute(
+                            sa.select(fx.GS.c.id).where(
+                                fx.GS.c.var == "oidc", fx.GS.c.parent_id.is_(None)
+                            )
+                        )
+                    ).scalar()
+                    if pid is None:
+                        pid = 5999
+                        await conn.execute(
+                            fx.GS.insert().values(
+                                id=pid, var="oidc", created_time=fx.NOW
+                            )
+                        )
+                else:
+                    pid = self.ids.get(parent) if parent else None
+                self.ids[f"{parent}.{var}" if parent else var] = i
+                await conn.execute(
+                    fx.GS.insert().values(
+                        id=i, var=var, val=val, parent_id=pid, created_time=fx.NOW
+                    )
+                )
+            await conn.execute(
+                fx.PREF.insert().values(
+                    id=900, user_id=fx.ALICE, key="openai_api_key", value="SECRET-pref"
+                )
+            )
+        await self._import()
+        for path in (
+            "plugins.api_key",
+            "oidc.client_secret.value",
+            "retention.oidc_refresh_tokens.days",
+            "users.2.prefs.openai_api_key",
+        ):
+            self.assertTrue(self.rows[path].secret, path)
+        self.assertFalse(self.rows["retention.request_logs.days"].secret)
+
+    async def test_cycles_flat_duplicates_and_dotted_vars(self):
+        async with self.engine.begin() as conn:
+            # Two rows that are each other's parent, a second flat
+            # federation.local_domain made after the first, and a dotted var
+            # below the root, which no code could name.
+            await conn.execute(
+                fx.GS.insert().values(
+                    id=7000, var="loop_a", parent_id=7001, created_time=fx.NOW
+                )
+            )
+            await conn.execute(
+                fx.GS.insert().values(
+                    id=7001, var="loop_b", parent_id=7000, created_time=fx.NOW
+                )
+            )
+            await conn.execute(
+                fx.GS.insert().values(
+                    id=7002,
+                    var="federation.local_domain",
+                    val="other.example",
+                    created_time=fx.NOW,
+                )
+            )
+            await conn.execute(
+                fx.GS.insert().values(
+                    id=7003,
+                    var="smtp.host",
+                    val="shadow.example",
+                    parent_id=self.ids["email"],
+                    created_time=fx.NOW,
+                )
+            )
+        await self._import()
+        self.assertIn(7000, self.report.orphans)
+        self.assertIn(7001, self.report.orphans)
+        self.assertFalse([p for p in self.rows if "loop_" in p])
+        self.assertEqual(self.rows["federation.local_domain"].value, "tx.wtf")
+        self.assertIn("federation.local_domain", self.report.duplicates)
+        self.assertIn("email.smtp.host", self.report.invalid)
+        self.assertEqual(self.rows["email.smtp.host"].value, "smtp.example.com")
+
+    async def test_no_secret_reaches_a_log_or_an_exception(self):
+        spy = _SecretSpy()
+        log = logging.getLogger("txwtf")
+        log.addHandler(spy)
+        old_level = log.level
+        log.setLevel(logging.DEBUG)
+        try:
+            await self._import()
+
+            def failing(conn):
+                settings_import.import_legacy(_FailingConn(conn), force=True)
+
+            with self.assertRaises(settings_import.ImportFailed) as ctx:
+                async with self.engine.begin() as conn:
+                    await conn.run_sync(failing)
+        finally:
+            log.removeHandler(spy)
+            log.setLevel(old_level)
+        _assert_no_secret(self, "\n".join(spy.text), "the import's log")
+        exc = ctx.exception
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        shown = "".join(traceback.format_exception(exc)) + repr(exc)
+        _assert_no_secret(self, shown, "the exception")
+        self.assertIn("IntegrityError", str(exc))
+
+    async def test_two_imports_at_once_import_once(self):
+        if not self.concurrent:
+            self.skipTest("SQLite serializes writers by locking the file")
+
+        async def one():
+            async with self.engine.begin() as conn:
+                return await conn.run_sync(settings_import.import_legacy)
+
+        reports = await asyncio.gather(one(), one())
+        if self.serialized:
+            # PostgreSQL: the second waits for the first's lock and finds rows.
+            self.assertEqual(sorted(r.skipped for r in reports), [False, True])
+        async with self.engine.connect() as conn:
+            rows = await conn.run_sync(_rows)
+        # Elsewhere both insert, and the second's rows are the first's, skipped.
+        self.assertEqual(len(rows), max(r.nodes for r in reports))
+
+    async def test_lc2a_downgrades_and_upgrades_again(self):
+        def roundtrip(conn):
+            mod = _load_migration("lc2a_state_node")
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                mod.downgrade()
+                gone = set(sa.inspect(conn).get_table_names())
+                mod.upgrade()
+            return gone, set(sa.inspect(conn).get_table_names())
+
+        async with self.engine.begin() as conn:
+            gone, back = await conn.run_sync(roundtrip)
+        self.assertFalse({"state_node", "state_acl"} & gone)
+        self.assertTrue({"state_node", "state_acl"} <= back)
+        await self._import()
+        self.assertGreater(len(self.rows), 150)
+
 
 class TestImportSQLite(_ImportCase, unittest.IsolatedAsyncioTestCase):
+    concurrent = False
+
     async def make_engine(self):
         self._dir = tempfile.TemporaryDirectory()
         return get_engine(f"sqlite+aiosqlite:///{self._dir.name}/import.db")
@@ -326,7 +568,102 @@ class TestImportSQLite(_ImportCase, unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(_postgres_url(), "no PostgreSQL configured")
 class TestImportPostgres(_ImportCase, unittest.IsolatedAsyncioTestCase):
+    serialized = True
+
     async def make_engine(self):
         engine = get_engine(await _worker_postgres_url(), use_null_pool=True)
         await reset_db(engine)
         return engine
+
+
+@unittest.skipUnless(_mysql_url(), "no MySQL configured")
+class TestImportMySQL(_ImportCase, unittest.IsolatedAsyncioTestCase):
+    async def make_engine(self):
+        engine = get_engine(await _worker_url(_mysql_url()), use_null_pool=True)
+        await reset_db(engine)
+        return engine
+
+
+# Who may read or write each setting today, for each kind of caller, through
+# anything that reads the tree on their behalf. No route lets a user, a guest,
+# a group admin or anyone signed out read or write a setting (the admin routes
+# require admin codes, /site/setting SiteSettingGet and SettingRead); each
+# reads their own preferences and private retention policy. Admins read and
+# write every setting but a user's own (they may set another's preferences, not
+# read them) and the two signing keys, which no route reaches.
+_ME, _OTHER = 41, 42
+_ROLES = {
+    # name: (user_id, codes held; None is every code)
+    "system": (0, None),
+    "is_admin": (1, None),
+    "admin_group": (1, ["SettingRead", "SettingSet", "SettingList", "SiteSettingGet"]),
+    "user": (
+        _ME,
+        [
+            "SettingReadAsOwner",
+            "SettingHasAsOwner",
+            "SettingListAsOwner",
+            "SettingsSetAsOwner",
+        ],
+    ),
+    "group_admin": (
+        _ME,
+        ["SettingReadAsGroup", "SettingsSetAsGroup", "SettingReadAsOwner"],
+    ),
+    "guest": (_ME, ["SettingReadAsOwner", "SettingHasAsOwner"]),
+    "signed_out": (None, []),
+}
+
+
+def _today(role, path, op):
+    uid, codes = _ROLES[role]
+    if uid == 0:
+        return True
+    admin = codes is None or "SettingRead" in codes
+    if path in settings_schema.SERVICE_ONLY:
+        return False
+    owner = settings_schema.user_of(path)
+    if owner is not None:
+        if op == "write":
+            return admin  # SettingSet, as set_user_preference allows
+        return uid is not None and owner == uid
+    return admin
+
+
+class TestDefaultAccess(unittest.TestCase):
+    def test_every_known_setting_for_every_kind_of_caller(self):
+        rows = settings_schema.default_acl()
+        paths = list(settings_schema.known_paths()) + [
+            f"users.{_ME}.prefs.theme",
+            f"users.{_OTHER}.prefs.theme",
+            f"users.{_ME}.retention.content.private.post_days",
+            f"users.{_OTHER}.retention.content.private.post_days",
+            "something.nobody.knows",
+            "site.public.title",
+        ]
+        wrong = []
+        for role, (uid, codes) in _ROLES.items():
+            for path in paths:
+                for op in ("read", "has", "list", "write"):
+                    got = settings_schema.acl_allows(
+                        rows, path, op, user_id=uid, codes=codes
+                    )
+                    if got != _today(role, path, op):
+                        wrong.append((role, op, path, got))
+        self.assertEqual(wrong, [])
+
+    def test_the_rule(self):
+        rows = [("", "SettingRead", ""), ("email", "*", ""), ("emails", "", "")]
+        allows = settings_schema.acl_allows
+        self.assertTrue(allows(rows, "email.smtp.host", "read", user_id=9, codes=[]))
+        # A segment boundary: "emails" isn't under "email".
+        self.assertFalse(
+            allows(rows, "emails.x", "read", user_id=9, codes=["SettingRead"])
+        )
+        # Every code isn't a way past an empty column.
+        self.assertFalse(allows(rows, "emails.x", "read", user_id=1, codes=None))
+        self.assertTrue(allows(rows, "emails.x", "read", user_id=0, codes=[]))
+        # No row: nobody.
+        self.assertFalse(
+            allows([("email", "*", "*")], "other", "read", user_id=9, codes=None)
+        )
