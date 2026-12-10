@@ -523,6 +523,59 @@ class UserPreference(SystemObject, table=True):
     __table_args__ = (UniqueConstraint("user_id", "key", name="uix_user_preference"),)
 
 
+class StateNode(SQLModel, table=True):
+    """One setting on TX.WTF's state tree, keyed by its dotted path.
+
+    docs/roadmap/LIBCVC_INTEGRATION.md section 3 (LC2): this table replaces
+    ``GlobalSettings`` and ``UserPreference``, which stay read-only for a
+    release. The table is the truth; ``txwtf.core.settings`` loads it into an
+    in-memory tree and writes through to it.
+
+    - ``value`` is the value's text in the form ``type`` names
+      (``txwtf.core.settings_schema.encode``); NULL is a node with no value.
+    - ``secret`` rows are never loaded into the tree, only read through the
+      settings service.
+    - ``rev`` goes up by one on every write, so a worker can tell a change it
+      has seen from one it missed.
+    """
+
+    __tablename__ = "state_node"
+
+    path: str = Field(sa_type=String(1024), max_length=1024, primary_key=True)
+    value: Optional[str] = Field(default=None, sa_type=Text())
+    type: str = Field(default="str", sa_type=String(16), max_length=16)
+    secret: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=false())
+    )
+    owner_id: Optional[int] = Field(default=None, foreign_key="user.id", index=True)
+    rev: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=sa_text("0")),
+    )
+    modified_time: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True))
+    )
+    modified_by: Optional[int] = Field(default=None)
+
+
+class StateAcl(SQLModel, table=True):
+    """Who may read and write the settings under a path prefix (LC2).
+
+    The longest prefix that covers a path decides. ``read_code`` and
+    ``write_code`` are ``|``-separated permission code names
+    (``PermissionCode``): a holder of any of them may read (or write) the
+    subtree. ``*`` is anyone. The ``...AsOwner`` and ``...AsGroup`` codes are
+    tiers that also follow a node's ``owner_id``
+    (``txwtf.core.settings.can_read``); every other code is full access.
+    """
+
+    __tablename__ = "state_acl"
+
+    prefix: str = Field(sa_type=String(1024), max_length=1024, primary_key=True)
+    read_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    write_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+
+
 class UserEmblem(SystemObject, table=True):
     """Emblem/badge assigned to a user."""
 
