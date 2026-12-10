@@ -25,7 +25,12 @@ from sqlmodel import SQLModel
 
 from tests import settings_fixture as fx
 from tests.test_guests import GuestAppCase, _bearer, get_client
-from tests.test_settings_import import _postgres_url, _worker_postgres_url
+from tests.test_settings_import import (
+    _mysql_url,
+    _postgres_url,
+    _worker_postgres_url,
+    _worker_url,
+)
 from txwtf.core import (
     content_retention,
     delete_user_preference,
@@ -264,16 +269,33 @@ class TestWrites(SettingsCase):
             with self.assertRaises(SettingsError) as ctx:
                 await set_setting(s, "passwd_minimum_length", "eight")
             self.assertEqual(ctx.exception.args[0], ErrorCode.InvalidInput)
-            await set_setting(s, "email", "enabled", "true")
-            await set_setting(s, "registration", "invite_only", "1")
-            await set_setting(s, "passwd_digit_enabled", True)
+            # A boolean takes the spellings its readers understand, and no other:
+            # email.enabled's compares with "1", so "true" there would mean off.
+            for path, bad in (
+                (("email", "enabled"), "true"),
+                (("registration", "invite_only"), "1"),
+                (("retention", "request_logs", "enabled"), "on"),
+                (("passwd_digit_enabled",), True),  # str(True), as the old code stored
+            ):
+                with self.assertRaises(SettingsError, msg=bad) as ctx:
+                    await set_setting(s, *path, bad)
+                self.assertEqual(ctx.exception.args[0], ErrorCode.InvalidInput)
+                self.assertNotIn(repr(str(bad)), str(ctx.exception))
+            await set_setting(s, "email", "enabled", "1")
+            await set_setting(s, "registration", "invite_only", "True")
+            await set_setting(s, "passwd_digit_enabled", 0)
+            await set_setting(s, "calls", "enabled", " Off ")
             self.assertEqual(await get_setting(s, "email", "enabled"), "1")
             self.assertEqual(
                 await get_setting(s, "registration", "invite_only"), "true"
             )
-            self.assertEqual(await get_setting(s, "passwd_digit_enabled"), "1")
+            self.assertEqual(await get_setting(s, "passwd_digit_enabled"), "0")
+            self.assertEqual(await get_setting(s, "calls", "enabled"), "false")
+            # A file id clears with "None", as its setter writes it.
+            await set_setting(s, "site_logo_file_id", None)
+            self.assertIsNone(await get_setting(s, "site_logo_file_id"))
         self.assertEqual(self.store.node("email.enabled").value, "true")
-        self.assertEqual(self.store.node("passwd_digit_enabled").value, "true")
+        self.assertEqual(self.store.node("passwd_digit_enabled").value, "false")
 
     async def test_an_unchanged_write_writes_nothing(self):
         async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
@@ -486,6 +508,38 @@ class TestWorkersPostgres(_OnPostgres, TestWorkers):
 
 @_PG
 class TestSecretsPostgres(_OnPostgres, TestSecrets):
+    pass
+
+
+class _OnMySQL:
+    async def _database_url(self):
+        url = await _worker_url(_mysql_url())
+        engine = get_engine(url, use_null_pool=True)
+        await reset_db(engine)
+        await engine.dispose()
+        return url
+
+
+_MY = unittest.skipUnless(_mysql_url(), "no MySQL configured")
+
+
+@_MY
+class TestReadsMySQL(_OnMySQL, TestReads):
+    pass
+
+
+@_MY
+class TestWritesMySQL(_OnMySQL, TestWrites):
+    pass
+
+
+@_MY
+class TestWorkersMySQL(_OnMySQL, TestWorkers):
+    pass
+
+
+@_MY
+class TestSecretsMySQL(_OnMySQL, TestSecrets):
     pass
 
 

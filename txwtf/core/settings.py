@@ -20,8 +20,11 @@ module holds it in memory as a tree, typed, and writes through to it.
 - **Secrets never enter the tree.** Their rows stay in ``state_node`` with
   ``secret`` set; ``get_secret`` reads one from the table, and the tree holds
   ``<path>.set`` (true when it has a value), so an admin screen can say so.
-- **Who may read and write** is ``state_acl``, by path prefix
-  (``can_read``, ``can_write``), mapped onto the settings permission codes.
+- **Who may read and write**, for what reads the tree on a caller's behalf
+  (``GET /settings/tree``, and LC3's publishing), is ``state_acl``, by path
+  prefix and deny by default (``can_read``, ``can_write``;
+  ``settings_schema.acl_allows``): admins read and write settings, users their
+  own ``users.<id>``, and only the service its signing keys.
 
 Why the tree TX.WTF reads is its own, not libcvc's: hosted, the Host applies a
 write on the relay's next step, so a read through it right after a write would
@@ -31,8 +34,11 @@ libcvc's tree has every setting, for LC3 to publish.
 The functions in ``txwtf.core`` that predate the tree (``get_setting``,
 ``set_setting``, the preference functions, ``_fed_get`` and ``_fed_set``) are
 shims over the ``legacy_*`` functions here, which keep their behaviour: their
-permission tiers, their errors, and the spelling each setting's readers parse
-(``settings_schema.legacy_text``).
+permission tiers (SettingRead, and the AsOwner and AsGroup tiers following each
+node's owner), their errors, and the spelling each setting's readers parse
+(``settings_schema.legacy_text``). Two things change: ``state_acl`` decides a
+user's ``users.<id>`` and the service's own keys there too, and the tiers no
+longer write a secret.
 
 Each database has its own store (tests make many), found from a session's
 engine. Stores of other engines on the same database in this process take a
@@ -278,14 +284,6 @@ class Store:
         return out
 
     # -- access --
-
-    def acl_for(self, path: str) -> Tuple[str, Optional[str], Optional[str]]:
-        """state_acl's row for ``path``: the longest prefix that covers it."""
-        best = ("", None, None)
-        for row in self.acl:
-            if schema.under(path, row[0]) and len(row[0]) >= len(best[0]):
-                best = row
-        return best
 
     # -- loading --
 
@@ -787,7 +785,6 @@ async def stop(engine) -> None:
 # -- permissions -----------------------------------------------------------------------
 
 ALL = None  # a principal that holds every code: root, an admin, or bootstrap
-_TIERS = ("AsOwner", "AsGroup")
 
 
 @dataclass
@@ -825,59 +822,51 @@ async def principal(session) -> Principal:
     return Principal(uid, frozenset(names))
 
 
-def _family(codes: Optional[str], op: str) -> List[str]:
-    """An ACL entry's codes for ``op`` (read, has, list or write): the read codes
-    name the SettingRead family, which has and list follow."""
-    if not codes:
-        return []
-    out = []
-    for c in codes.split("|"):
-        c = c.strip()
-        if op in ("has", "list") and c.startswith("SettingRead"):
-            c = ("SettingHas" if op == "has" else "SettingList") + c[
-                len("SettingRead") :
-            ]
-        out.append(c)
-    return out
+# The old functions' codes (txwtf.core.codes), for each operation: the one that
+# reaches any setting, then the AsOwner and AsGroup tiers.
+_LEGACY_CODES = {
+    "read": ("SettingRead", "SettingReadAsOwner", "SettingReadAsGroup"),
+    "has": ("SettingHas", "SettingHasAsOwner", "SettingHasAsGroup"),
+    "list": ("SettingList", "SettingListAsOwner", "SettingListAsGroup"),
+    "write": ("SettingSet", "SettingsSetAsOwner", "SettingsSetAsGroup"),
+}
 
 
 @dataclass
 class Grant:
-    """What a principal's codes give it over one path."""
+    """What a caller's settings codes give it through the old functions."""
 
-    full: bool = False  # any node, secrets too
-    owner: bool = False  # the ...AsOwner tier: its own nodes and unowned ones
-    group: bool = False  # the ...AsGroup tier: nodes of users in groups it admins
+    full: bool = False  # any setting, secrets too
+    owner: bool = False  # the ...AsOwner tier: its own settings and unowned ones
+    group: bool = False  # the ...AsGroup tier: settings of users in groups it admins
 
     @property
     def any(self) -> bool:
         return self.full or self.owner or self.group
 
 
-def grant(s: Store, who: Principal, path: str, op: str) -> Grant:
+def legacy_grant(who: Principal, op: str) -> Grant:
     if who.codes is ALL:
         return Grant(full=True)
-    _, read, write = s.acl_for(path)
-    codes = _family(write if op == "write" else read, op)
-    g = Grant()
-    for c in codes:
-        if c == schema.ANYONE and op != "write":
-            g.full = True
-        elif who.holds(c):
-            if c.endswith("AsOwner"):
-                g.owner = True
-            elif c.endswith("AsGroup"):
-                g.group = True
-            else:
-                g.full = True
-    if (
-        not g.full
-        and op != "write"
-        and who.user_id is not None
-        and schema.user_of(path) == who.user_id
-    ):
-        g.full = True  # users.<id> is readable by its user
-    return g
+    full, owner, group = _LEGACY_CODES[op]
+    return Grant(who.holds(full), who.holds(owner), who.holds(group))
+
+
+def acl_governed(path: str) -> bool:
+    """Whether ``path``'s access is state_acl's alone, through the old functions
+    too: a user's own data (``users.<id>``), and the service's own keys."""
+    return schema.user_of(path) is not None or path in schema.SERVICE_ONLY
+
+
+def acl_allows(s: Store, who: Principal, path: str, op: str) -> bool:
+    """state_acl's answer (``settings_schema.acl_allows``) for ``who``."""
+    return schema.acl_allows(
+        s.acl,
+        path,
+        op,
+        user_id=who.user_id,
+        codes=None if who.codes is ALL else who.codes,
+    )
 
 
 async def _tier_allows(session, who: Principal, g: Grant, owner: Optional[int]) -> bool:
@@ -890,51 +879,47 @@ async def _tier_allows(session, who: Principal, g: Grant, owner: Optional[int]) 
     return False
 
 
-def _entitled(s: Store, who: Principal, path: str, op: str) -> bool:
-    """Whether the caller may use the settings at all for ``op``: the root row's
-    codes (the old functions' up-front check), or a grant on ``path`` itself."""
-    return grant(s, who, "", op).any or grant(s, who, path, op).any
-
-
 async def can_read(session, path: str, s: Optional[Store] = None) -> bool:
-    """Whether ``session`` may read ``path`` (and every node above it)."""
+    """Whether ``session``'s caller may read ``path`` by state_acl: what the
+    tree route, and LC3's publishing, show them."""
     s = s or await loaded(session)
-    who = await principal(session)
-    if not _entitled(s, who, path, "read"):
-        return False
-    try:
-        await _walk(session, s, who, path, op="read")
-    except (PermissionError, SettingsError):
-        return False
-    return True
+    return acl_allows(s, await principal(session), path, "read")
 
 
 async def can_write(session, path: str, s: Optional[Store] = None) -> bool:
     s = s or await loaded(session)
-    who = await principal(session)
-    try:
-        await _check_write(session, s, who, path)
-    except PermissionError:
-        return False
-    return True
+    return acl_allows(s, await principal(session), path, "write")
 
 
 def _denied() -> PermissionError:
     return PermissionError(ErrorCode.AccessDenied, "No permission to read this setting")
 
 
+def _legacy_entitled(s: Store, who: Principal, path: str, op: str) -> bool:
+    """The old functions' up-front check: any of the operation's settings codes,
+    or state_acl's leave for a path it governs. (The walk then decides the path
+    itself.)"""
+    if legacy_grant(who, op).any:
+        return True
+    return acl_governed(path) and acl_allows(s, who, path, op)
+
+
 async def _walk(session, s: Store, who: Principal, path: str, op: str):
-    """Each node from the root down to ``path``: the longest state_acl prefix over
-    it decides. A full grant reads it; an owner or group tier reads it if it's
-    the caller's own (or a group member's), or unowned and not secret; no grant
-    doesn't. Raises SettingDoesntExist at the first segment that isn't there and
-    PermissionError at one the caller may not read, in that order from the root,
-    as the old per-segment check did."""
+    """The old per-segment check, from the root down to ``path``. A full grant
+    reads each node; the owner and group tiers read one that's the caller's own
+    (or a group member's), or unowned and not secret. Where state_acl governs a
+    node (``acl_governed``), it decides. Raises SettingDoesntExist at the first
+    segment that isn't there and PermissionError at one the caller may not
+    read, in that order, as the old check did."""
+    g = legacy_grant(who, op)
     for p in schema.prefixes(path):
         n = view(session, s, p)
         if n is None and not legacy_exists(session, s, p):
             raise SettingsError(ErrorCode.SettingDoesntExist, p)
-        g = grant(s, who, p, op)
+        if acl_governed(p):
+            if not acl_allows(s, who, p, op):
+                raise _denied()
+            continue
         if g.full:
             continue
         if not g.any:
@@ -950,21 +935,35 @@ async def _walk(session, s: Store, who: Principal, path: str, op: str):
             raise _denied()
 
 
-async def _check_write(session, s: Store, who: Principal, path: str) -> Grant:
-    if not _entitled(s, who, path, "write"):
-        raise PermissionError(ErrorCode.AccessDenied, "No permission to set settings")
-    g = grant(s, who, path, "write")
-    if g.full:
-        return g
-    n = view(session, s, path)
-    if n is None and not exists(session, s, path) and g.any:
-        return g  # a new node, which will be the caller's
-    owner = n.owner_id if n is not None else None
-    if owner is not None and g.any and await _tier_allows(session, who, g, owner):
-        return g
-    raise PermissionError(
+def _modify_denied() -> PermissionError:
+    return PermissionError(
         ErrorCode.AccessDenied, "No permission to modify this setting"
     )
+
+
+async def _check_write(session, s: Store, who: Principal, path: str) -> Grant:
+    """The old write check: SettingSet writes anything; the owner and group tiers
+    make new settings (theirs) and change their own (or a group member's).
+    They never write a secret now, new or not. state_acl decides the paths it
+    governs."""
+    if acl_governed(path):
+        if acl_allows(s, who, path, "write"):
+            return Grant(full=True)
+        raise _modify_denied()
+    g = legacy_grant(who, "write")
+    if not g.any:
+        raise PermissionError(ErrorCode.AccessDenied, "No permission to set settings")
+    if g.full:
+        return g
+    if schema.is_secret(path):
+        raise _modify_denied()
+    n = view(session, s, path)
+    if n is None and not exists(session, s, path):
+        return g  # a new node, which will be the caller's
+    owner = n.owner_id if n is not None else None
+    if owner is not None and await _tier_allows(session, who, g, owner):
+        return g
+    raise _modify_denied()
 
 
 # -- writing ---------------------------------------------------------------------------
@@ -1019,6 +1018,19 @@ async def _upsert(session, row: Dict[str, Any]) -> Tuple[int, Optional[int]]:
     return 1, row["owner_id"]
 
 
+def _failure(e: Exception) -> str:
+    orig = getattr(e, "orig", None)
+    return type(e).__name__ + (f", {type(orig).__name__}" if orig else "")
+
+
+def _write_failed(path: str, failure: str) -> SettingsError:
+    """A database error, re-raised outside its handler: SQLAlchemy's quotes the
+    statement's parameters, and a secret's value is one of them."""
+    return SettingsError(
+        ErrorCode.InvalidInput, f"{path}: the database refused the write ({failure})"
+    )
+
+
 def _session_user(session) -> Optional[int]:
     return getattr(session, "__user_id", None)
 
@@ -1045,7 +1057,16 @@ async def write(
     cur = view(session, s, path)
     t = type or (spec.type if spec.type != "str" else (cur.type if cur else "str"))
     try:
-        text = schema.encode(t, value, spec.legacy if legacy is None else legacy)
+        if t == spec.type:
+            text = schema.encode(
+                t,
+                value,
+                spec.legacy if legacy is None else legacy,
+                words=spec.words,
+                nullable=spec.nullable,
+            )
+        else:
+            text = schema.encode(t, value, legacy or schema.LEGACY_TEXT)
     except schema.ValueError_ as e:
         raise SettingsError(ErrorCode.InvalidInput, f"{path}: {e}") from None
     is_secret = (
@@ -1075,7 +1096,13 @@ async def write(
     }
     # A node's owner is set when it's made: an existing row (even one this worker
     # hasn't seen yet) keeps its own.
-    rev, owner = await _upsert(session, row)
+    failure = None
+    try:
+        rev, owner = await _upsert(session, row)
+    except sa.exc.StatementError as e:
+        failure = _failure(e)
+    if failure is not None:
+        raise _write_failed(path, failure)
     node = Node(
         path=path,
         value=None if is_secret else text,
@@ -1099,14 +1126,18 @@ async def delete(session, path: str, *, commit: bool = False) -> bool:
     s = await loaded(session)
     cur = view(session, s, path)
     stmt = STATE_NODE.delete().where(STATE_NODE.c.path == path)
-    if session.get_bind().dialect.name in ("postgresql", "sqlite"):
-        rev = (await session.execute(stmt.returning(STATE_NODE.c.rev))).scalar()
-        if rev is None:
-            return False
-    else:
-        if not (await session.execute(stmt)).rowcount:
-            return False
-        rev = cur.rev if cur else 0
+    failure = rev = None
+    try:
+        if session.get_bind().dialect.name in ("postgresql", "sqlite"):
+            rev = (await session.execute(stmt.returning(STATE_NODE.c.rev))).scalar()
+        elif (await session.execute(stmt)).rowcount:
+            rev = cur.rev if cur else 0
+    except sa.exc.StatementError as e:
+        failure = _failure(e)
+    if failure is not None:
+        raise _write_failed(path, failure)
+    if rev is None:
+        return False
     _pending(session, s)[path] = Node(
         path=path, value=None, rev=int(rev or 0) + 1, deleted=True
     )
@@ -1243,7 +1274,7 @@ async def legacy_get(
     s = await loaded(session)
     if check:
         who = await principal(session)
-        if not _entitled(s, who, path, "read"):
+        if not _legacy_entitled(s, who, path, "read"):
             raise PermissionError(
                 ErrorCode.AccessDenied, "No permission to read settings"
             )
@@ -1292,10 +1323,8 @@ async def legacy_set(
             and who.user_id
         ):
             owner = who.user_id
-    spec = schema.spec_for(path)
-    cur = view(session, s, path)
-    typed = spec.type != "str" or (cur is not None and cur.type != "str")
-    v = value if typed else str(value)
+    # The text the old code would have stored, typed (or refused) from there.
+    v = value if isinstance(value, str) else str(value)
     n = await write(session, path, v, owner_id=owner, s=s)
     if commit:
         await session.commit()
@@ -1305,7 +1334,7 @@ async def legacy_set(
 async def legacy_has(session, path: str) -> bool:
     s = await loaded(session)
     who = await principal(session)
-    if not _entitled(s, who, path, "has"):
+    if not _legacy_entitled(s, who, path, "has"):
         raise PermissionError(ErrorCode.AccessDenied, "No permission to check settings")
     try:
         await _walk(session, s, who, path, op="has")
@@ -1320,7 +1349,7 @@ async def legacy_list(session, path: str, *, shown: str) -> List[str]:
     ``retention.content.private`` as ``u<id>``, as before."""
     s = await loaded(session)
     who = await principal(session)
-    if not _entitled(s, who, path, "list"):
+    if not _legacy_entitled(s, who, path, "list"):
         raise PermissionError(ErrorCode.AccessDenied, "No permission to list settings")
     names: List[Tuple[str, str]] = [
         (c, _child(path, c)) for c in children(session, s, path)
@@ -1338,8 +1367,12 @@ async def legacy_list(session, path: str, *, shown: str) -> List[str]:
     if not names and not legacy_exists(session, s, path):
         raise SettingsError(ErrorCode.SettingDoesntExist, shown)
     out = []
+    g = legacy_grant(who, "list")
     for name, p in names:
-        g = grant(s, who, p, "list")
+        if acl_governed(p):
+            if acl_allows(s, who, p, "list"):
+                out.append(name)
+            continue
         if g.full:
             out.append(name)
             continue
@@ -1373,10 +1406,15 @@ class PreferenceRecord:
         return self.modified_time
 
 
+async def _pref_value(session, n: Node) -> Optional[str]:
+    # A preference named like a secret (an API key, say) is one.
+    return (await get_secret(session, n.path)) if n.secret else n.value
+
+
 async def get_preference(session, user_id: int, key: str, default=None):
     s = await loaded(session)
     n = view(session, s, schema.pref_path(user_id, key))
-    return default if n is None else n.value
+    return default if n is None else await _pref_value(session, n)
 
 
 async def set_preference(
@@ -1387,7 +1425,7 @@ async def set_preference(
     n = await write(session, path, v, type="str", owner_id=int(user_id))
     if commit:
         await session.commit()
-    return PreferenceRecord(int(user_id), key, n.value, n.modified_time)
+    return PreferenceRecord(int(user_id), key, v, n.modified_time)
 
 
 async def delete_preference(session, user_id: int, key: str, *, commit=True) -> bool:
@@ -1404,7 +1442,7 @@ async def all_preferences(session, user_id: int) -> Dict[str, Optional[str]]:
     for seg in children(session, s, base):
         n = view(session, s, _child(base, seg))
         if n is not None:
-            out[schema.pref_key(seg)] = n.value
+            out[schema.pref_key(seg)] = await _pref_value(session, n)
     return out
 
 

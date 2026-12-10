@@ -49,16 +49,31 @@ from txwtf.core.errors import PermissionError, TXWTFError
 
 NOW = datetime.now(timezone.utc)
 
-# Where LC2 means the old and new answers to differ: (caller, operation, path).
-# Every other difference is a failure.
+# Where LC2 means the old and new answers to differ. Every other difference is
+# a failure, and every one of these is a narrowing: nothing becomes readable or
+# writable by anyone who couldn't read or write it before.
 EXPECTED = {
     # The flat _fed_* rows are in the federation tree now, so a listing of it
-    # names them too (the owner and group tiers still don't see the signing key).
+    # names them too. (Nobody but the service sees the signing key.)
     *((c, "list", "federation") for c in ("root", "admin", "alice", "bob", "gadmin")),
     # Writes are validated: this one's text ("lots") isn't the int it should be.
-    # Before, it was stored as it came; now it is refused (InvalidInput).
     *((c, "write", "media_store.max_grants_per_object") for c in ("root", "admin")),
+    # The owner and group tiers no longer make a secret-named setting.
+    *((c, "write", f"lc2new_{c}.password") for c in ("alice", "bob", "gadmin")),
 }
+
+
+def _narrowed(caller, op, path, who):
+    """A user's private retention policy (moved under users.<id>) is now theirs
+    alone, as state_acl's users row says: other callers who could read it as an
+    unowned setting no longer can. (Root still reads it; the sweep runs as root.)"""
+    owner = None
+    segs = path.split(".")
+    if path.startswith("retention.content.private.u"):
+        owner = int(segs[3][1:])
+    if owner is None or op == "write" or caller == "root":
+        return False
+    return who[caller] != owner or path == "retention.content.private"
 
 
 def _typed_null(path, val):
@@ -67,6 +82,19 @@ def _typed_null(path, val):
     if spec.type != "str" and val in ("None", ""):
         return None
     return val
+
+
+def _wider(op, a, b):
+    """Whether the new outcome ``b`` lets a caller do or see more than ``a``."""
+    if a == b or b[0] == "err":
+        return False
+    if a[0] == "err":
+        return True
+    if op == "has":
+        return b[1] is True and a[1] is not True
+    if op == "list":
+        return bool(set(b[1]) - set(a[1]))
+    return False
 
 
 async def _outcome(fn, *args, **kw):
@@ -138,11 +166,13 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
                 if b[0] == "ok":
                     b = ("ok", b[1].val)
                 if a != b:
-                    diffs.add((name, "read", path, str(a), str(b)))
+                    diffs.add(
+                        (name, "read", path, str(a), str(b), _wider("read", a, b))
+                    )
                 a = await _outcome(old.has_setting, s, *segs)
                 b = await _outcome(has_setting, s, *segs)
                 if a != b:
-                    diffs.add((name, "has", path, str(a), str(b)))
+                    diffs.add((name, "has", path, str(a), str(b), _wider("has", a, b)))
             for parent in parents:
                 segs = parent.split(".")
                 a = await _outcome(old.list_setting, s, *segs)
@@ -150,7 +180,8 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
                 a = (a[0], sorted(a[1])) if a[0] == "ok" else a
                 b = (b[0], sorted(b[1])) if b[0] == "ok" else b
                 if a != b:
-                    diffs.add((name, "list", parent, str(a), str(b)))
+                    wider = _wider("list", a, b)
+                    diffs.add((name, "list", parent, str(a), str(b), wider))
 
     async def _compare_writes(self, name, uid, diffs):
         """Write each setting back unchanged, and make new ones beside it. The old
@@ -177,9 +208,12 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
                 async with get_session(self.engine, user_id=uid) as t:
                     b = await _outcome(set_setting, t, *segs, value, do_commit=False)
                     await t.rollback()
-                a, b = a[0] if a[0] == "ok" else a, b[0] if b[0] == "ok" else b
+                a = ("ok", None) if a[0] == "ok" else a
+                b = ("ok", None) if b[0] == "ok" else b
                 if a != b:
-                    diffs.add((name, "write", path, str(a), str(b)))
+                    diffs.add(
+                        (name, "write", path, str(a), str(b), _wider("write", a, b))
+                    )
 
     async def _check(self, name, writes):
         diffs = set()
@@ -187,13 +221,17 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
             await self._compare_writes(name, self.who[name], diffs)
         else:
             await self._compare(name, self.who[name], diffs)
-        got = {d[:3] for d in diffs}
+        # Nothing is readable or writable where it wasn't, but the federation
+        # listing's flat names (whose values _fed_get reads unchecked).
+        widened = {d[:5] for d in diffs if d[5] and d[:3] not in EXPECTED}
+        self.assertEqual(widened, set(), "readable or writable where it wasn't")
+        got = {d[:3] for d in diffs if not _narrowed(*d[:3], self.who)}
         expected = {e for e in EXPECTED if e[0] == name}
         if writes:
             expected = {e for e in expected if e[1] == "write"}
         else:
             expected = {e for e in expected if e[1] != "write"}
-        self.assertEqual(got, expected, "\n".join(map(str, sorted(diffs))))
+        self.assertEqual(got, expected, "\n".join(str(d[:5]) for d in sorted(diffs)))
 
     async def test_the_owner_tier_reads_no_secret(self):
         # The flat signing keys too, now that they're in the tree.

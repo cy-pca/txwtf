@@ -4,7 +4,9 @@ docs/roadmap/LIBCVC_INTEGRATION.md section 3 (LC2). It lists every node at or
 under ``prefix`` (the whole tree without one) as the settings service holds it
 in memory: path, type, value as stored text, rev, owner, and when and by whom
 it last changed. A secret's value is never listed; ``set`` says whether it has
-one. Needs ``SettingRead`` and ``SettingList``.
+one. Needs ``SettingRead`` and ``SettingList``, and lists only what state_acl
+lets the caller read: not another user's ``users.<id>``, nor the service's own
+keys.
 """
 
 from typing import Any, Dict, List, Optional
@@ -79,7 +81,12 @@ def get_settings_tree_router(
                 required_perms=[PermissionCode.SettingRead, PermissionCode.SettingList],
             ) as session:
                 s = await settings.loaded(session)
-                nodes = [node_out(n) for n in s.subtree(prefix)]
+                who = await settings.principal(session)
+                nodes = [
+                    node_out(n)
+                    for n in s.subtree(prefix)
+                    if settings.acl_allows(s, who, n.path, "read")
+                ]
         return SettingsTree(prefix=prefix, nodes=nodes)
 
     return router
