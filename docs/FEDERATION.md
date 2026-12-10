@@ -47,7 +47,7 @@ over the HTTP method, path, timestamp, and body digest.
 
 ## Enabling federation
 
-Federation state is stored in `GlobalSettings` and can be driven by environment
+Federation state is stored in the `federation.*` settings (`state_node`) and can be driven by environment
 variables or the admin API.
 
 Environment (bootstrap):

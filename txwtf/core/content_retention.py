@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from txwtf.core import get_setting, get_setting_record, set_setting
+from txwtf.core import get_setting, list_setting, set_setting
 from txwtf.core.codes import ErrorCode
 from txwtf.core.defaults import (
     RETENTION_LOCAL_PUBLIC_MEDIA_DAYS,
@@ -45,9 +45,9 @@ from txwtf.core.defaults import (
     RETENTION_SETTINGS_GROUP,
 )
 from txwtf.core.errors import SettingsError
+from txwtf.core.settings import SettingRecord
 from txwtf.core.model import (
     FederatedObject,
-    GlobalSettings,
     ObjectMetadata,
     Post,
     PostVisibility,
@@ -342,21 +342,14 @@ async def set_peer_policy(
     return current
 
 
-async def _child_nodes(session: AsyncSession, *path: str) -> List[GlobalSettings]:
-    """Return the direct child setting rows under ``GROUP/<path>`` (or [])."""
+async def _child_nodes(session: AsyncSession, *path: str) -> List[SettingRecord]:
+    """Return the direct child settings under ``GROUP/<path>`` (or [])."""
     with _as_root(session):
         try:
-            node = await get_setting_record(
-                session, GROUP, *path, create=False, check_ownership=False
-            )
+            names = await list_setting(session, GROUP, *path)
         except SettingsError:
             return []
-        rows = (
-            await session.exec(
-                select(GlobalSettings).where(GlobalSettings.parent_id == node.id)
-            )
-        ).all()
-    return list(rows)
+    return [SettingRecord(path=".".join((GROUP, *path, n)), val=None) for n in names]
 
 
 async def list_peer_policies(session: AsyncSession) -> Dict[str, Dict[str, int]]:

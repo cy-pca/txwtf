@@ -118,8 +118,14 @@ def get_engine(
 
 
 async def init_db(engine: AsyncEngine) -> None:
+    from txwtf.core import settings
+
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+        # Settings (LC2): fill an empty state_node from the old tables, which a
+        # backend that starts before `alembic upgrade` would otherwise read as no
+        # settings at all, and give state_acl its first rows.
+        await conn.run_sync(settings.prepare)
 
 
 async def reset_db(engine: AsyncEngine) -> None:
@@ -128,6 +134,10 @@ async def reset_db(engine: AsyncEngine) -> None:
     Note: This only drops tables/schema, it does not recreate them.
     Call init_db() after this to recreate tables.
     """
+    from txwtf.core import settings
+
+    # Settings held in memory for this database are gone with its tables.
+    settings.forget(engine)
     backend = db_backend(engine)
     async with engine.begin() as conn:
         if backend == "postgresql":

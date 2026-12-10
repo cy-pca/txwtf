@@ -13,9 +13,11 @@ peering protocol build on:
   digests for dedup / loop detection.
 - **Peer registry helpers** — minimal CRUD over :class:`FederatedPeer`.
 
-Configuration and key material are stored as flat, namespaced rows in
-``GlobalSettings`` (``parent_id IS NULL``) accessed directly here so anonymous
-discovery requests are not blocked by the permissioned settings layer.
+Configuration and key material are settings under ``federation.`` (and
+``oidc.``), read and written here through ``_fed_get`` and ``_fed_set``, which
+skip the permissioned settings layer so anonymous discovery requests are not
+blocked by it. They were flat rows beside the settings tree until LC2 folded
+them in (txwtf.core.settings).
 """
 
 import base64
@@ -47,12 +49,12 @@ from txwtf.core.defaults import (
     FEDERATION_PEERING_POLICY,
     FEDERATION_SOFTWARE,
 )
+from txwtf.core import settings
 from txwtf.core.errors import FederationError
 from txwtf.core.model import (
     FederatedPeer,
     FederatedPeerStatus,
     FederationPeeringPolicy,
-    GlobalSettings,
     User,
 )
 from txwtf.version import version as TXWTF_VERSION
@@ -100,38 +102,19 @@ SIGNATURE_ALG = "ed25519"
 
 
 async def _fed_get(session: AsyncSession, var: str) -> Optional[str]:
-    row = (
-        await session.exec(
-            select(GlobalSettings).where(
-                GlobalSettings.var == var,
-                GlobalSettings.parent_id == None,  # noqa: E711
-            )
-        )
-    ).first()
-    return row.val if row is not None else None
+    """The setting at the dotted path ``var``, or None. No permission check, so
+    anonymous discovery requests can read it; from memory (txwtf.core.settings),
+    except a secret, which is read from state_node."""
+    return await settings.legacy_value(session, var)
 
 
 async def _fed_set(
     session: AsyncSession, var: str, val: str, do_commit: bool = True
-) -> GlobalSettings:
-    row = (
-        await session.exec(
-            select(GlobalSettings).where(
-                GlobalSettings.var == var,
-                GlobalSettings.parent_id == None,  # noqa: E711
-            )
-        )
-    ).first()
-    if row is None:
-        row = GlobalSettings(var=var, val=str(val))
-        session.add(row)
-    else:
-        row.val = str(val)
-        row.modified_time = datetime.now(timezone.utc)
-    if do_commit:
-        await session.commit()
-        await session.refresh(row)
-    return row
+) -> settings.SettingRecord:
+    """Write the setting at the dotted path ``var`` (no permission check)."""
+    return await settings.legacy_set(
+        session, var, val, check=False, commit=bool(do_commit)
+    )
 
 
 # ---------------------------------------------------------------------------
