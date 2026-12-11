@@ -523,6 +523,60 @@ class UserPreference(SystemObject, table=True):
     __table_args__ = (UniqueConstraint("user_id", "key", name="uix_user_preference"),)
 
 
+class StateNode(SQLModel, table=True):
+    """One setting on TX.WTF's state tree, keyed by its dotted path.
+
+    docs/roadmap/LIBCVC_INTEGRATION.md section 3 (LC2): this table replaces
+    ``GlobalSettings`` and ``UserPreference``, which stay read-only for a
+    release. The table is the truth; ``txwtf.core.settings`` loads it into an
+    in-memory tree and writes through to it.
+
+    - ``value`` is the value's text in the form ``type`` names
+      (``txwtf.core.settings_schema.encode``); NULL is a node with no value.
+    - ``secret`` rows are never loaded into the tree, only read through the
+      settings service.
+    - ``rev`` goes up by one on every write, so a worker can tell a change it
+      has seen from one it missed.
+    """
+
+    __tablename__ = "state_node"
+
+    path: str = Field(sa_type=String(768), max_length=768, primary_key=True)
+    value: Optional[str] = Field(default=None, sa_type=Text())
+    type: str = Field(default="str", sa_type=String(16), max_length=16)
+    secret: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=false())
+    )
+    owner_id: Optional[int] = Field(default=None, foreign_key="user.id", index=True)
+    rev: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=sa_text("0")),
+    )
+    modified_time: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True))
+    )
+    modified_by: Optional[int] = Field(default=None)
+
+
+class StateAcl(SQLModel, table=True):
+    """Who may read and write the settings under a path prefix (LC2).
+
+    The row whose prefix covers a path at a segment boundary, longest first,
+    decides; with none, nobody may. ``read_code`` (which also governs has and
+    list) and ``write_code`` are ``|``-separated tokens, any of which allows a
+    caller: a ``PermissionCode`` name, ``*`` (anyone) or ``@owner`` (the user a
+    ``users.<id>`` path belongs to). Empty is nobody: the service's own setting.
+    ``txwtf.core.settings_schema.acl_allows`` is the rule, and
+    ``default_acl`` the first rows.
+    """
+
+    __tablename__ = "state_acl"
+
+    prefix: str = Field(sa_type=String(768), max_length=768, primary_key=True)
+    read_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    write_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+
+
 class UserEmblem(SystemObject, table=True):
     """Emblem/badge assigned to a user."""
 
