@@ -14,6 +14,7 @@ settings, imported as the backend's start imports an empty ``state_node``:
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,10 +27,12 @@ from sqlmodel import SQLModel
 from tests import settings_fixture as fx
 from tests.test_guests import GuestAppCase, _bearer, get_client
 from tests.test_settings_import import (
+    LeftFresh,
     _mysql_url,
     _postgres_url,
     _worker_postgres_url,
     _worker_url,
+    reset_shared_after,
 )
 from txwtf.core import (
     content_retention,
@@ -719,6 +722,7 @@ class TestSecrets(SettingsCase):
 class _OnPostgres:
     async def _database_url(self):
         url = await _worker_postgres_url()
+        reset_shared_after(self, url)
         engine = get_engine(url, use_null_pool=True)
         await reset_db(engine)
         await engine.dispose()
@@ -756,6 +760,7 @@ class TestTransactionsPostgres(_OnPostgres, TestTransactions):
 class _OnMySQL:
     async def _database_url(self):
         url = await _worker_url(_mysql_url())
+        reset_shared_after(self, url)
         engine = get_engine(url, use_null_pool=True)
         await reset_db(engine)
         await engine.dispose()
@@ -788,6 +793,43 @@ class TestSecretsMySQL(_OnMySQL, TestSecrets):
 @_MY
 class TestTransactionsMySQL(_OnMySQL, TestTransactions):
     pass
+
+
+# One test of each server class, on the lane's shared database.
+_LEFT_FRESH = {
+    "postgresql": (
+        (TestReadsPostgres, "test_the_start_imported_the_old_tables"),
+        (TestWritesPostgres, "test_preferences"),
+        (
+            TestWorkersPostgres,
+            "test_a_change_reaches_the_second_worker_through_the_bus",
+        ),
+        (TestSecretsPostgres, "test_a_new_secret_set_through_the_shim_is_flagged"),
+        (TestTransactionsPostgres, "test_a_deleted_setting_comes_back_at_a_later_rev"),
+    ),
+    "mysql": (
+        (TestReadsMySQL, "test_the_start_imported_the_old_tables"),
+        (TestWritesMySQL, "test_preferences"),
+        (TestWorkersMySQL, "test_a_change_reaches_the_second_worker_through_the_bus"),
+        (TestSecretsMySQL, "test_a_new_secret_set_through_the_shim_is_flagged"),
+        (TestTransactionsMySQL, "test_a_deleted_setting_comes_back_at_a_later_rev"),
+    ),
+}
+
+
+def _shared_tree_cases():
+    url = os.environ.get("TXWTF_API_DB_URL", "")
+    if url.startswith("postgresql"):
+        return _LEFT_FRESH["postgresql"]
+    if url.startswith(("mysql", "mariadb")):
+        return _LEFT_FRESH["mysql"]
+    return ()
+
+
+@unittest.skipUnless(_shared_tree_cases(), "no shared server database")
+class TestTreeLeavesSharedDatabaseFresh(LeftFresh, unittest.TestCase):
+    def cases(self):
+        return [cls(name) for cls, name in _shared_tree_cases()]
 
 
 class TestSiteSettingRoute(GuestAppCase):

@@ -83,6 +83,21 @@ async def _worker_postgres_url():
     return await _worker_url(_postgres_url())
 
 
+def reset_shared_after(case, url: str) -> None:
+    """When ``url`` is the database the rest of the suite shares (the lane's
+    ``TXWTF_API_DB_URL``), reset it after ``case``'s test, as
+    reset_test_database leaves it.
+
+    For a test that rebuilds that database and seeds the fixture there. Tests
+    that register users without resetting first take whatever the last test
+    left. The fixture's users have fixed ids (2 and 3), which PostgreSQL's id
+    sequence doesn't move past, so those registrations collided on them
+    (user_pkey); and the next app start tried the fixture's placeholder signing
+    key."""
+    if url == os.environ.get("TXWTF_API_DB_URL"):
+        case.addAsyncCleanup(reset_test_database)
+
+
 def _load_migration(name):
     import importlib.util
 
@@ -168,17 +183,9 @@ class _ImportCase:
         raise NotImplementedError
 
     async def server_engine(self, url: str):
-        """An engine on the server database ``url``, emptied.
-
-        When ``url`` is the database the rest of the suite shares (the lane's
-        ``TXWTF_API_DB_URL``), it's reset again after the test, as
-        reset_test_database leaves it. Tests there that register users without
-        resetting first take whatever the last test left. The fixture's users
-        have fixed ids (2 and 3), which PostgreSQL's id sequence doesn't move
-        past, so those registrations collided on them (user_pkey); and the next
-        app start tried the fixture's placeholder signing key."""
-        if url == os.environ.get("TXWTF_API_DB_URL"):
-            self.addAsyncCleanup(reset_test_database)
+        """An engine on the server database ``url``, emptied, and reset again
+        after the test if the rest of the suite shares it (reset_shared_after)."""
+        reset_shared_after(self, url)
         engine = get_engine(url, use_null_pool=True)
         await reset_db(engine)
         return engine
@@ -607,17 +614,22 @@ def _shared_server_case():
     return None
 
 
-@unittest.skipUnless(_shared_server_case(), "no shared server database")
-class TestSharedDatabaseLeftFresh(unittest.TestCase):
-    """An import case on the database the rest of the suite shares leaves it as
-    reset_test_database does, so the next test can register users there."""
+class LeftFresh:
+    """Each of ``cases()`` (test cases on the database the rest of the suite
+    shares) leaves it as reset_test_database does, so the next test can register
+    users there."""
 
-    def test_after_an_import_case(self):
-        result = unittest.TestResult()
-        _shared_server_case()("test_values_are_typed").run(result)
-        self.assertEqual(result.errors + result.failures, [])
-        self.assertEqual(result.testsRun, 1)
-        asyncio.run(self._check())
+    def cases(self):
+        raise NotImplementedError
+
+    def test_left_fresh(self):
+        for case in self.cases():
+            with self.subTest(case.id()):
+                result = unittest.TestResult()
+                case.run(result)
+                self.assertEqual(result.errors + result.failures, [])
+                self.assertEqual(result.testsRun, 1)
+                asyncio.run(self._check())
 
     async def _check(self):
         engine = get_engine(os.environ["TXWTF_API_DB_URL"], use_null_pool=True)
@@ -642,6 +654,12 @@ class TestSharedDatabaseLeftFresh(unittest.TestCase):
                 await conn.rollback()
         finally:
             await engine.dispose()
+
+
+@unittest.skipUnless(_shared_server_case(), "no shared server database")
+class TestSharedDatabaseLeftFresh(LeftFresh, unittest.TestCase):
+    def cases(self):
+        return [_shared_server_case()("test_values_are_typed")]
 
 
 # Who may read or write each setting today, for each kind of caller, through
