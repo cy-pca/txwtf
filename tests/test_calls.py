@@ -648,6 +648,46 @@ class TestReviewFixes(CallCase):
                 await engine.dispose()
 
 
+class TestLocksRefusePendingChanges(unittest.IsolatedAsyncioTestCase):
+    """lock_call and lock_conversation commit the session's read-only
+    transaction before locking, so a change the caller hadn't written yet
+    would be committed early, outside the lock. They refuse instead."""
+
+    async def test_a_session_with_changes_is_refused(self):
+        from sqlalchemy.orm import make_transient_to_detached
+        from sqlmodel import SQLModel
+        from sqlmodel.ext.asyncio.session import AsyncSession
+
+        from txwtf.core.db import get_engine
+
+        engine = get_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(SQLModel.metadata.create_all)
+            async with AsyncSession(engine, expire_on_commit=False) as s:
+                self.assertIsNone(await calls.lock_call(s, "x" * 22))  # clean: fine
+
+                added = Call(id="a" * 22, conversation_id=1, creator_id=1)
+                s.add(added)
+                with self.assertRaisesRegex(RuntimeError, "lock_call"):
+                    await calls.lock_call(s, added.id)
+                with self.assertRaisesRegex(RuntimeError, "lock_conversation"):
+                    await calls.lock_conversation(s, 1)
+                self.assertIn(added, s.new)
+                s.expunge(added)
+
+                loaded = Call(id="b" * 22, conversation_id=1, creator_id=1)
+                make_transient_to_detached(loaded)
+                s.add(loaded)  # as if read earlier, then changed
+                loaded.state = "ended"
+                with self.assertRaisesRegex(RuntimeError, "lock_call"):
+                    await calls.lock_call(s, loaded.id)
+            async with AsyncSession(engine) as s:
+                self.assertIsNone(await s.get(Call, added.id))  # nothing committed
+        finally:
+            await engine.dispose()
+
+
 class TestConcurrencyOnAServer(unittest.IsolatedAsyncioTestCase):
     """Row locks only exist on a database server, so these run in the
     PostgreSQL and MySQL lanes (TXWTF_API_DB_URL) and skip on SQLite."""

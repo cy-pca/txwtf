@@ -305,7 +305,7 @@ async def lock_call(session: AsyncSession, call_id: str) -> Optional[Call]:
     Read every setting before taking it: reading a setting commits, which
     would release the lock.
     """
-    await _fresh_transaction(session)
+    await _fresh_transaction(session, "lock_call")
     return (
         await session.exec(
             select(Call)
@@ -316,7 +316,7 @@ async def lock_call(session: AsyncSession, call_id: str) -> Optional[Call]:
     ).first()
 
 
-async def _fresh_transaction(session: AsyncSession) -> None:
+async def _fresh_transaction(session: AsyncSession, caller: str) -> None:
     """End this session's read-only transaction, so that a lock taken next is
     the first statement of a new one.
 
@@ -324,8 +324,14 @@ async def _fresh_transaction(session: AsyncSession) -> None:
     snapshot taken at its first plain read. Had it read before the lock, its
     reads after the lock would miss what another transaction committed while
     this one waited for it (another accept, say). PostgreSQL's READ COMMITTED
-    reads the latest either way. Callers have nothing uncommitted here.
+    reads the latest either way.
+
+    Callers must have nothing to write yet: it would be committed here, before
+    the lock. Pending changes raise; callers must not have flushed writes
+    either, which can't be seen here.
     """
+    if session.new or session.dirty or session.deleted:
+        raise RuntimeError(f"{caller}: the session has changes not yet committed")
     if session.in_transaction():
         await session.commit()
 
@@ -335,7 +341,7 @@ async def lock_conversation(session: AsyncSession, conversation_id: int) -> None
     call in one conversation take turns, so it has one live call on every
     database. (The partial unique index backs this on PostgreSQL and SQLite;
     MySQL has no partial indexes.)"""
-    await _fresh_transaction(session)
+    await _fresh_transaction(session, "lock_conversation")
     await session.exec(
         select(Conversation.id)
         .where(Conversation.id == conversation_id)
