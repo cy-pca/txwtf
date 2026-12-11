@@ -30,6 +30,7 @@ Design notes
   (NTP correction) can neither extend nor collapse a window.
 """
 
+import functools
 import ipaddress
 import logging
 import os
@@ -226,18 +227,69 @@ def exempt_identities() -> frozenset:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
+#: The widest network an exemption entry may name, per IP version. A shorter
+#: prefix is almost certainly a typo (``203.0.113.7/0``) and would switch
+#: limiting off for a large part of the internet, so it is ignored.
+EXEMPT_MIN_PREFIX = {4: 16, 6: 32}
+
+
+@functools.lru_cache(maxsize=8)
+def _exempt_rules(raw: str):
+    """``TXWTF_RATE_LIMIT_EXEMPT_IPS`` parsed: (plain strings, addresses,
+    networks). Cached by the raw value, so each ignored entry is logged once.
+    """
+    strings, addresses, networks = set(), set(), []
+    for entry in (part.strip() for part in raw.split(",")):
+        if not entry:
+            continue
+        if "/" in entry:
+            try:
+                net = ipaddress.ip_network(entry, strict=True)
+            except ValueError:
+                logger.warning(
+                    "Ignoring rate-limit exemption %r: not a network address "
+                    "(host bits set, or not a CIDR)",
+                    entry,
+                )
+                continue
+            if net.prefixlen < EXEMPT_MIN_PREFIX[net.version]:
+                logger.warning(
+                    "Ignoring rate-limit exemption %r: wider than /%d",
+                    entry,
+                    EXEMPT_MIN_PREFIX[net.version],
+                )
+                continue
+            networks.append(net)
+            continue
+        try:
+            addresses.add(_unmapped(ipaddress.ip_address(entry)))
+        except ValueError:
+            strings.add(entry)
+    return frozenset(strings), frozenset(addresses), tuple(networks)
+
+
 def is_exempt(identity: str) -> bool:
     """Whether ``identity`` is covered by ``TXWTF_RATE_LIMIT_EXEMPT_IPS``.
 
     An address entry matches only that address (in any spelling of it, so
     ``2001:DB8::1`` matches ``2001:db8::1``); it never matches a neighbour by
     prefix. A CIDR entry matches every address inside it, which is how an
-    IPv6 client, whose address changes within its /64, is exempted. Entries
-    that parse as neither are compared as plain strings.
+    IPv6 client, whose address changes within its /64, is exempted. A CIDR
+    entry must have no host bits set and be at least a /16 (IPv4) or a /32
+    (IPv6); any other is ignored and logged. Entries that parse as neither
+    are compared as plain strings.
     """
-    entries = exempt_identities()
-    if not entries:
+    raw = os.environ.get("TXWTF_RATE_LIMIT_EXEMPT_IPS", "")
+    if not raw.strip():
         return False
+    strings, addresses, networks = _exempt_rules(raw)
+    if identity in strings:
+        return True
+    try:
+        ip = _unmapped(ipaddress.ip_address(identity))
+    except ValueError:
+        return False
+    return ip in addresses or any(ip in net for net in networks)
     if identity in entries:
         return True
     try:
@@ -279,11 +331,15 @@ def rate_limiting_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 # Networks whose ``X-Forwarded-For`` we believe when no explicit list is
-# configured: loopback, RFC1918/unique-local and IPv6 link-local. A reverse
-# proxy or sidecar reaches the app from one of these; a client on the public
-# internet does not, so its forged header is ignored and its real peer address
-# is used instead. (An IPv4-mapped peer, ``::ffff:10.0.0.5`` from a dual-stack
-# socket, is checked as its IPv4 address.)
+# configured: loopback and RFC1918/unique-local. A reverse proxy or sidecar
+# reaches the app from one of these; a client on the public internet does not,
+# so its forged header is ignored and its real peer address is used instead.
+# (An IPv4-mapped peer, ``::ffff:10.0.0.5`` from a dual-stack socket, is
+# checked as its IPv4 address.) IPv6 link-local (fe80::/10) is deliberately
+# not a default: any neighbour on the proxy's segment has such an address
+# without routing, so trusting it would let that neighbour name any client.
+# A deployment whose proxy reaches the app over link-local lists it in
+# ``TXWTF_TRUSTED_PROXIES``.
 _DEFAULT_TRUSTED_PROXY_NETS = (
     "127.0.0.0/8",
     "::1/128",
@@ -291,7 +347,6 @@ _DEFAULT_TRUSTED_PROXY_NETS = (
     "172.16.0.0/12",
     "192.168.0.0/16",
     "fc00::/7",
-    "fe80::/10",
 )
 
 #: IPv6 clients are charged by this prefix rather than by address. An IPv6

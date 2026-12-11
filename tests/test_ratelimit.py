@@ -121,19 +121,30 @@ class TestClientIdentity(unittest.TestCase):
         )
 
     def test_v6_proxy_chain_yields_the_client_from_the_right(self):
-        # A v6 loopback, ULA or link-local hop is our own infrastructure.
+        # A v6 loopback or ULA hop is our own infrastructure.
         self.assertEqual(
             client_identity("::1", "2001:db8:dead::1, 2001:db8:1:2::7, fd00::5"),
             "2001:db8:1:2::7",
         )
         self.assertEqual(
-            client_identity("fe80::1", "2001:db8:dead::1, 2001:db8:1:2::7"),
+            client_identity("fd00::1", "2001:db8:dead::1, 2001:db8:1:2::7"),
             "2001:db8:1:2::7",
+        )
+
+    def test_a_link_local_hop_does_not_unlock_the_forwarded_header(self):
+        # Any neighbour on the proxy's segment has a link-local address
+        # without routing, so it is not a trusted proxy by default: what it
+        # forwards is ignored, and it is the client itself.
+        self.assertEqual(client_identity("fe80::abcd", "6.6.6.6"), "fe80::abcd")
+        self.assertEqual(
+            client_identity("fe80::abcd%eth0", "6.6.6.6"), "fe80::abcd%eth0"
         )
         self.assertEqual(
-            client_identity("fe80::1%eth0", "2001:db8:1:2::7, fe80::2"),
-            "2001:db8:1:2::7",
+            client_identity("127.0.0.1", "6.6.6.6, fe80::abcd"), "fe80::abcd"
         )
+        # A deployment whose proxy reaches it over link-local lists it.
+        os.environ["TXWTF_TRUSTED_PROXIES"] = "127.0.0.0/8,fe80::/10"
+        self.assertEqual(client_identity("fe80::1", "6.6.6.6"), "6.6.6.6")
 
     def test_mixed_family_chains(self):
         self.assertEqual(client_identity("fd00::5", "203.0.113.7"), "203.0.113.7")

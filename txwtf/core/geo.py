@@ -32,24 +32,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-#: Addresses GeoLite2 can't place: loopback, unspecified, RFC1918, link-local
-#: (169.254.0.0/16, fe80::/10) and unique-local (fc00::/7).
-_PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(net)
-    for net in (
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "::/128",
-        "::1/128",
-        "fc00::/7",
-        "fe80::/10",
-    )
-)
-
 
 @dataclass
 class GeoLocation:
@@ -296,7 +278,10 @@ class GeoIPService:
         return self.place(ip_address)[1]
 
     def _is_private_ip(self, ip_address: str) -> bool:
-        """Check if an IP address is private/reserved (never in GeoLite2).
+        """Check if an IP address is private/reserved (never in GeoLite2):
+        anything not globally routable (``ipaddress``'s ``is_global``), such as
+        loopback, RFC1918, link-local, unique-local, shared (100.64.0.0/10) and
+        documentation ranges.
 
         An IPv4-mapped IPv6 address (``::ffff:10.0.0.1``, in any case) is
         checked as its IPv4 address. A value that isn't an address counts as
@@ -311,7 +296,7 @@ class GeoIPService:
         mapped = getattr(ip, "ipv4_mapped", None)
         if mapped is not None:
             ip = mapped
-        return any(ip in net for net in _PRIVATE_NETWORKS)
+        return not ip.is_global
 
     def close(self):
         """Close the database reader."""

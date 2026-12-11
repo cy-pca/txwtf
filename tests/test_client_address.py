@@ -124,12 +124,19 @@ class TestRemoteAddrIPv6(unittest.TestCase):
         request = _Request(PROXY6, {"X-Forwarded-For": f"{FORGED6}, {CLIENT6}"})
         self.assertEqual(remote_addr(request), CLIENT6)
 
-    def test_ula_and_link_local_hops_are_trusted(self):
+    def test_ula_hops_are_trusted(self):
         request = _Request(
-            "fe80::1%eth0",
-            {"X-Forwarded-For": f"{FORGED6}, {CLIENT6}, fd00::5, fe80::2"},
+            "fd00::1",
+            {"X-Forwarded-For": f"{FORGED6}, {CLIENT6}, fd00::5"},
         )
         self.assertEqual(remote_addr(request), CLIENT6)
+
+    def test_a_link_local_peer_is_not_a_trusted_proxy(self):
+        # A neighbour on the segment can't name another client.
+        request = _Request("fe80::abcd%eth0", {"X-Forwarded-For": FORGED})
+        self.assertEqual(remote_addr(request), "fe80::abcd%eth0")
+        request = _Request(PROXY, {"X-Forwarded-For": f"{FORGED}, fe80::abcd"})
+        self.assertEqual(remote_addr(request), "fe80::abcd")
 
     def test_a_v4_client_behind_a_v6_proxy(self):
         request = _Request("fd00::5", {"X-Forwarded-For": CLIENT})

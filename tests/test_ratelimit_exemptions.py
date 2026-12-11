@@ -95,6 +95,25 @@ class TestIsExempt(unittest.TestCase):
             self.assertTrue(rl.is_exempt("::ffff:198.51.100.200"))
             self.assertFalse(rl.is_exempt("198.51.101.1"))
 
+    def test_a_typo_never_widens_an_exemption(self):
+        # Host bits set, or a prefix wider than /16 (IPv4) or /32 (IPv6), is
+        # taken for a typo: ignored, and logged once.
+        rl._exempt_rules.cache_clear()
+        value = (
+            "203.0.113.7/0, 2001:db8:1:2::5/6, 10.0.0.0/8, 2000::/16, "
+            "198.51.100.0/24, 2001:db8::/32"
+        )
+        with self._with(value):
+            with self.assertLogs("txwtf.core.ratelimit", "WARNING") as logs:
+                self.assertFalse(rl.is_exempt("203.0.113.7"))
+            self.assertEqual(len(logs.records), 4, logs.output)
+            for address in ("8.8.8.8", "10.1.2.3", "2001:4860::1", "2000::1"):
+                self.assertFalse(rl.is_exempt(address), address)
+            self.assertTrue(rl.is_exempt("198.51.100.200"))
+            self.assertTrue(rl.is_exempt("2001:db8:ffff::1"))
+            with self.assertNoLogs("txwtf.core.ratelimit", "WARNING"):
+                rl.is_exempt("203.0.113.7")  # parsed once per value
+
     def test_junk_entries_exempt_nobody_else(self):
         with self._with("not-an-ip, 2001:db8::/zz, 203.0.113.7"):
             self.assertTrue(rl.is_exempt("203.0.113.7"))

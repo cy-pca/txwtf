@@ -154,6 +154,11 @@ class TestGeoIPServicePrivateIP(unittest.TestCase):
     def test_ipv4_link_local(self):
         self.assertTrue(self.service._is_private_ip("169.254.10.1"))
 
+    def test_shared_and_documentation_ranges(self):
+        """Nothing that isn't globally routable is looked up."""
+        for addr in ("100.64.0.1", "203.0.113.7", "198.51.100.9", "2001:db8::1"):
+            self.assertTrue(self.service._is_private_ip(addr), addr)
+
     def test_not_an_address(self):
         """Junk is never looked up."""
         self.assertTrue(self.service._is_private_ip("unknown"))

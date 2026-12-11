@@ -229,9 +229,12 @@ The rule:
 2. If the peer **is** trusted, walk the forwarded chain right-to-left and take
    the first address that is not itself a trusted proxy.
 
-Trusted proxies default to loopback, RFC1918/unique-local and IPv6 link-local
-(`fe80::/10`) ranges — a sidecar or reverse proxy reaches the app from one of
-those; a public client does not. Override with `TXWTF_TRUSTED_PROXIES`. A peer
+Trusted proxies default to loopback and RFC1918/unique-local ranges — a
+sidecar or reverse proxy reaches the app from one of those; a public client
+does not. Override with `TXWTF_TRUSTED_PROXIES`. IPv6 link-local (`fe80::/10`)
+is not a default: any neighbour on the proxy's network segment has such an
+address without routing, so trusting it would let that neighbour name any
+client. A proxy that reaches the app over link-local is listed explicitly. A peer
 that a dual-stack socket reports as an IPv4-mapped address (`::ffff:10.0.0.5`)
 is checked, and recorded, as its IPv4 address (`10.0.0.5`). A bracketed IPv6
 entry in the header (`[2001:db8::1]`, with or without a port) is read as the
@@ -263,8 +266,8 @@ target.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TXWTF_RATE_LIMIT_ENABLED` | *(on)* | `0`/`false` disables limiting; `1`/`true` force-enables it (including under tests) |
-| `TXWTF_TRUSTED_PROXIES` | loopback + RFC1918 + ULA + link-local | Comma-separated CIDRs whose `X-Forwarded-For` is believed |
-| `TXWTF_RATE_LIMIT_EXEMPT_IPS` | *(empty)* | Comma-separated addresses (matched exactly) or CIDRs (matched by containment, e.g. a client's IPv6 `/64`) that bypass limiting |
+| `TXWTF_TRUSTED_PROXIES` | loopback + RFC1918 + ULA | Comma-separated CIDRs whose `X-Forwarded-For` is believed |
+| `TXWTF_RATE_LIMIT_EXEMPT_IPS` | *(empty)* | Comma-separated addresses (matched exactly) or CIDRs (matched by containment, e.g. a client's IPv6 `/64`) that bypass limiting. A CIDR must have no host bits set and be at least a /16 (IPv4) or a /32 (IPv6); any other is ignored, with a warning in the log |
 | `TXWTF_STORAGE_URL` | `/uploads` | Media mount; also determines which prefix gets the `asset` tier |
 | `TXWTF_CLUSTER_MODE` | *(off)* | When on (with `TXWTF_REDIS_URL`), counters are shared via Redis |
 

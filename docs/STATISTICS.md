@@ -235,7 +235,8 @@ rather than growing memory.
 `TXWTF_REQUEST_LOG_TRUNCATE_ADDRESSES` (off by default) stores each row's address cut to its
 network: a /24 for IPv4 (`203.0.113.0/24`) and a /48 for IPv6 (`2001:db8:1::/48`). The country,
 region and traffic counters are taken from the full address before it is cut, and session and
-login records keep the full address.
+login records keep the full address. With it on, the admin statistics' `unique_hosts` (distinct
+`remote_addr` in the request log) counts those networks, not addresses.
 
 ## Traffic Series
 
