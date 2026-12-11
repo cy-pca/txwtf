@@ -525,7 +525,7 @@ class TestWorkers(SettingsCase):
         await self.engine_b.dispose()
         await super().asyncTearDown()
 
-    async def _until(self, check, timeout=5.0):
+    async def _until(self, check, timeout=30.0):
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
         while not check():

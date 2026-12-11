@@ -1142,17 +1142,48 @@ async def _insert_new(session, row: Dict[str, Any]) -> bool:
 
 async def _store_row(session, path: str, row, new: Dict[str, Any], creating=False):
     """Write ``new`` over ``row`` (the locked row, or None): returns the stored
-    (rev, owner_id, changed). An unchanged value isn't written; a missing row is
-    inserted, or, if a concurrent writer got there first, updated as theirs.
-    A tombstone continues its rev. With ``creating`` (an owner or group tier
-    making a setting), losing that race refuses the write instead."""
+    (rev, owner_id, changed, row), the last the table's row when nothing changed.
+
+    An unchanged value isn't written; a missing row is inserted, or, if a
+    concurrent writer got there first, updated as theirs. A tombstone continues
+    its rev. With ``creating`` (an owner or group tier making a setting), losing
+    that race refuses the write instead.
+
+    On PostgreSQL and SQLite the UPDATE decides, in its WHERE, whether the value
+    changed, and returns the rev and owner it left. SQLite has no row lock, and
+    a concurrent writer may commit between ``row``'s read and this write, so the
+    rev must be the table's, not ``row``'s plus one. On MySQL ``row`` was read
+    FOR UPDATE, and nothing else can write it first."""
     t = STATE_NODE
     if row is None:
         if await _insert_new(session, {**new, "path": path}):
-            return 1, new["owner_id"], True
+            return 1, new["owner_id"], True, None
         if creating:
             raise _modify_denied()
         row = await _locked_row(session, path)
+    values = {k: v for k, v in new.items() if k != "owner_id"}
+    if session.get_bind().dialect.name in ("postgresql", "sqlite"):
+        changed_where = sa.or_(
+            t.c.type == schema.GONE,
+            t.c.value.is_distinct_from(new["value"]),
+            t.c.type != new["type"],
+            t.c.secret != new["secret"],
+        )
+        # A revived tombstone is the new writer's; a live row keeps its owner.
+        owner_expr = sa.case(
+            (t.c.type == schema.GONE, new["owner_id"]), else_=t.c.owner_id
+        )
+        stmt = (
+            t.update()
+            .where(t.c.path == path, changed_where)
+            .values(**values, owner_id=owner_expr, rev=t.c.rev + 1)
+            .returning(t.c.rev, t.c.owner_id)
+        )
+        got = await _guarded(path, session.execute(stmt), lambda r: r.first())
+        if got is not None:
+            return int(got.rev), got.owner_id, True, None
+        fresh = await _locked_row(session, path)
+        return int(fresh.rev), fresh.owner_id, False, fresh
     live = _live(row)
     if (
         live is not None
@@ -1160,8 +1191,7 @@ async def _store_row(session, path: str, row, new: Dict[str, Any], creating=Fals
         and live.type == new["type"]
         and bool(live.secret) == new["secret"]
     ):
-        return int(live.rev), live.owner_id, False
-    values = {k: v for k, v in new.items() if k != "owner_id"}
+        return int(live.rev), live.owner_id, False, live
     owner = live.owner_id if live is not None else new["owner_id"]
     values["owner_id"] = owner
     await _guarded(
@@ -1171,7 +1201,7 @@ async def _store_row(session, path: str, row, new: Dict[str, Any], creating=Fals
         ),
         lambda r: r,
     )
-    return int(row.rev) + 1, owner, True
+    return int(row.rev) + 1, owner, True, None
 
 
 def _failure(e: Exception) -> str:
@@ -1251,11 +1281,11 @@ async def write(
         "modified_time": now,
         "modified_by": _session_user(session),
     }
-    rev, owner, changed = await _store_row(session, path, row, new, creating)
+    rev, owner, changed, current = await _store_row(session, path, row, new, creating)
     if changed:
         when, by = now, new["modified_by"]
     else:  # as the table has it; the tree may not have caught up with it
-        when, by = row.modified_time, row.modified_by
+        when, by = current.modified_time, current.modified_by
     node = Node(
         path=path,
         value=None if is_secret else text,
@@ -1286,28 +1316,33 @@ async def delete(session, path: str, *, commit: bool = False) -> bool:
     if row is None:
         return False
     t = STATE_NODE
-    await _guarded(
-        path,
-        session.execute(
-            t.update()
-            .where(t.c.path == path)
-            .values(
-                value=None,
-                type=schema.GONE,
-                secret=False,
-                rev=t.c.rev + 1,
-                modified_time=datetime.now(timezone.utc),
-                modified_by=_session_user(session),
-            )
-        ),
-        lambda r: r,
+    stmt = (
+        t.update()
+        .where(t.c.path == path, t.c.type != schema.GONE)
+        .values(
+            value=None,
+            type=schema.GONE,
+            secret=False,
+            rev=t.c.rev + 1,
+            modified_time=datetime.now(timezone.utc),
+            modified_by=_session_user(session),
+        )
     )
+    if session.get_bind().dialect.name in ("postgresql", "sqlite"):
+        # The rev the table left (SQLite has no row lock to hold ``row``'s).
+        got = await _guarded(
+            path, session.execute(stmt.returning(t.c.rev)), lambda r: r.scalar()
+        )
+        if got is None:
+            return False  # a concurrent writer deleted it first
+        new_rev = int(got)
+    else:
+        await _guarded(path, session.execute(stmt), lambda r: r)
+        new_rev = int(row.rev) + 1
     _note_pending(
         session,
         s,
-        Node(
-            path=path, value=None, type=schema.GONE, rev=int(row.rev) + 1, deleted=True
-        ),
+        Node(path=path, value=None, type=schema.GONE, rev=new_rev, deleted=True),
         True,
     )
     if commit:
