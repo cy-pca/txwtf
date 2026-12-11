@@ -296,8 +296,12 @@ class TestCallsKey(unittest.IsolatedAsyncioTestCase):
             third = await oidc.rotate_signing_key(
                 session, purpose=oidc.PURPOSE_CALLS, lead_seconds=7200
             )
-            first = await session.get(OIDCSigningKey, first.id)
-            second = await session.get(OIDCSigningKey, second.id)
+            # As stored: MySQL's DATETIME keeps whole seconds (it rounds), and
+            # each pair is stored from the same value, so it rounds alike.
+            first, second, third = [
+                await session.get(OIDCSigningKey, key.id, populate_existing=True)
+                for key in (first, second, third)
+            ]
             self.assertEqual(
                 oidc._aware(first.retired_time), oidc._aware(second.not_before)
             )
