@@ -29,8 +29,19 @@ CLIENT = "203.0.113.7"
 FORGED = "198.51.100.200"
 UNTRUSTED_PEER = "198.51.100.9"
 PROXY = "127.0.0.1"
+CLIENT6 = "2001:db8:1:2::7"
+FORGED6 = "2001:db8:dead::1"
+UNTRUSTED_PEER6 = "2001:db8:9::9"
+PROXY6 = "::1"
 
-COUNTRIES = {CLIENT: "NL", FORGED: "KP", UNTRUSTED_PEER: "US"}
+COUNTRIES = {
+    CLIENT: "NL",
+    FORGED: "KP",
+    UNTRUSTED_PEER: "US",
+    CLIENT6: "DE",
+    FORGED6: "KP",
+    UNTRUSTED_PEER6: "US",
+}
 
 
 def _fake_lookup(ip):
@@ -92,6 +103,75 @@ class TestRemoteAddr(unittest.TestCase):
     def test_no_address_is_none(self):
         self.assertIsNone(remote_addr(_Request()))
         self.assertIsNone(remote_addr(None))
+
+
+class TestRemoteAddrIPv6(unittest.TestCase):
+    """The same rule over IPv6 peers, chains and dual-stack sockets."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ)
+        self._env.start()
+        os.environ.pop("TXWTF_TRUSTED_PROXIES", None)
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_forwarded_for_from_an_untrusted_v6_peer_is_ignored(self):
+        request = _Request(UNTRUSTED_PEER6, {"X-Forwarded-For": FORGED6})
+        self.assertEqual(remote_addr(request), UNTRUSTED_PEER6)
+
+    def test_a_v6_proxy_chain_resolves_to_the_client(self):
+        request = _Request(PROXY6, {"X-Forwarded-For": f"{FORGED6}, {CLIENT6}"})
+        self.assertEqual(remote_addr(request), CLIENT6)
+
+    def test_ula_hops_are_trusted(self):
+        request = _Request(
+            "fd00::1",
+            {"X-Forwarded-For": f"{FORGED6}, {CLIENT6}, fd00::5"},
+        )
+        self.assertEqual(remote_addr(request), CLIENT6)
+
+    def test_a_link_local_peer_is_not_a_trusted_proxy(self):
+        # A neighbour on the segment can't name another client.
+        request = _Request("fe80::abcd%eth0", {"X-Forwarded-For": FORGED})
+        self.assertEqual(remote_addr(request), "fe80::abcd%eth0")
+        request = _Request(PROXY, {"X-Forwarded-For": f"{FORGED}, fe80::abcd"})
+        self.assertEqual(remote_addr(request), "fe80::abcd")
+
+    def test_a_v4_client_behind_a_v6_proxy(self):
+        request = _Request("fd00::5", {"X-Forwarded-For": CLIENT})
+        self.assertEqual(remote_addr(request), CLIENT)
+
+    def test_a_v6_client_behind_a_v4_proxy(self):
+        request = _Request(PROXY, {"X-Forwarded-For": f"{CLIENT6}, 10.0.0.5"})
+        self.assertEqual(remote_addr(request), CLIENT6)
+
+    def test_bracketed_entries_lose_brackets_and_port(self):
+        for entry in (f"[{CLIENT6}]", f"[{CLIENT6}]:443"):
+            request = _Request(PROXY, {"X-Forwarded-For": entry})
+            self.assertEqual(remote_addr(request), CLIENT6, entry)
+
+    def test_a_mapped_private_peer_is_a_trusted_proxy(self):
+        # A dual-stack listener reports the IPv4 proxy as ::ffff:10.0.0.5.
+        request = _Request("::ffff:10.0.0.5", {"X-Forwarded-For": CLIENT})
+        self.assertEqual(remote_addr(request), CLIENT)
+        request = _Request("::FFFF:127.0.0.1", {"X-Forwarded-For": CLIENT6})
+        self.assertEqual(remote_addr(request), CLIENT6)
+
+    def test_a_mapped_public_peer_is_recorded_as_ipv4(self):
+        request = _Request(f"::ffff:{UNTRUSTED_PEER}", {"X-Forwarded-For": FORGED})
+        self.assertEqual(remote_addr(request), UNTRUSTED_PEER)
+
+    def test_a_mapped_entry_in_the_chain_is_ipv4(self):
+        request = _Request(PROXY, {"X-Forwarded-For": f"::ffff:{CLIENT}"})
+        self.assertEqual(remote_addr(request), CLIENT)
+
+    def test_configured_v6_proxies_replace_the_defaults(self):
+        os.environ["TXWTF_TRUSTED_PROXIES"] = "2001:db8:9::/48"
+        request = _Request(PROXY6, {"X-Forwarded-For": CLIENT6})
+        self.assertEqual(remote_addr(request), PROXY6)
+        request = _Request(UNTRUSTED_PEER6, {"X-Forwarded-For": CLIENT6})
+        self.assertEqual(remote_addr(request), CLIENT6)
 
 
 class TestRecordedClientAddress(unittest.IsolatedAsyncioTestCase):
@@ -191,6 +271,16 @@ class TestRecordedClientAddress(unittest.IsolatedAsyncioTestCase):
             PROXY, f"{FORGED}, {CLIENT}"
         )
         self._assert_recorded(user, sessions, logs, CLIENT)
+
+    async def test_a_v6_proxy_chain_records_the_v6_client(self):
+        user, sessions, logs = await self._register_and_login(
+            PROXY6, f"{FORGED6}, {CLIENT6}"
+        )
+        self._assert_recorded(user, sessions, logs, CLIENT6)
+
+    async def test_forwarded_for_from_an_untrusted_v6_peer_changes_nothing(self):
+        user, sessions, logs = await self._register_and_login(UNTRUSTED_PEER6, FORGED6)
+        self._assert_recorded(user, sessions, logs, UNTRUSTED_PEER6)
 
 
 if __name__ == "__main__":

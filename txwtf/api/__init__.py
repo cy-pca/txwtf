@@ -7398,6 +7398,9 @@ def create_app(
             config("TXWTF_REQUEST_LOG_FLUSH_SECONDS", default=_default_flush)
         ),
         max_queue=int(config("TXWTF_REQUEST_LOG_MAX_QUEUE", default="20000")),
+        truncate_addresses=config(
+            "TXWTF_REQUEST_LOG_TRUNCATE_ADDRESSES", default=False, cast=bool
+        ),
     )
     request_log_writer.traffic = traffic_counters
     # TA7: distinct clients per country and hour, for the public figures'

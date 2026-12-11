@@ -114,6 +114,185 @@ class TestClientIdentity(unittest.TestCase):
     def test_missing_peer_is_not_a_crash(self):
         self.assertEqual(client_identity(None, None), "unknown")
 
+    def test_direct_v6_client_cannot_forge_its_address(self):
+        self.assertEqual(
+            client_identity("2001:db8:1:2::7", "2001:db8:dead::1, 1.2.3.4"),
+            "2001:db8:1:2::7",
+        )
+
+    def test_v6_proxy_chain_yields_the_client_from_the_right(self):
+        # A v6 loopback or ULA hop is our own infrastructure.
+        self.assertEqual(
+            client_identity("::1", "2001:db8:dead::1, 2001:db8:1:2::7, fd00::5"),
+            "2001:db8:1:2::7",
+        )
+        self.assertEqual(
+            client_identity("fd00::1", "2001:db8:dead::1, 2001:db8:1:2::7"),
+            "2001:db8:1:2::7",
+        )
+
+    def test_a_link_local_hop_does_not_unlock_the_forwarded_header(self):
+        # Any neighbour on the proxy's segment has a link-local address
+        # without routing, so it is not a trusted proxy by default: what it
+        # forwards is ignored, and it is the client itself.
+        self.assertEqual(client_identity("fe80::abcd", "6.6.6.6"), "fe80::abcd")
+        self.assertEqual(
+            client_identity("fe80::abcd%eth0", "6.6.6.6"), "fe80::abcd%eth0"
+        )
+        self.assertEqual(
+            client_identity("127.0.0.1", "6.6.6.6, fe80::abcd"), "fe80::abcd"
+        )
+        # A deployment whose proxy reaches it over link-local lists it.
+        os.environ["TXWTF_TRUSTED_PROXIES"] = "127.0.0.0/8,fe80::/10"
+        self.assertEqual(client_identity("fe80::1", "6.6.6.6"), "6.6.6.6")
+
+    def test_mixed_family_chains(self):
+        self.assertEqual(client_identity("fd00::5", "203.0.113.7"), "203.0.113.7")
+        self.assertEqual(
+            client_identity("10.0.0.5", "2001:db8:1:2::7, 172.17.0.1"),
+            "2001:db8:1:2::7",
+        )
+
+    def test_mapped_peers_are_checked_and_written_as_ipv4(self):
+        # A dual-stack socket reports an IPv4 proxy as ::ffff:a.b.c.d.
+        self.assertEqual(
+            client_identity("::ffff:172.17.0.1", "1.2.3.4, 203.0.113.7"),
+            "203.0.113.7",
+        )
+        self.assertEqual(
+            client_identity("::FFFF:127.0.0.1", "2001:db8:1:2::7"), "2001:db8:1:2::7"
+        )
+        # An untrusted mapped peer is still untrusted, and is its IPv4 address.
+        self.assertEqual(
+            client_identity("::ffff:203.0.113.9", "1.2.3.4"), "203.0.113.9"
+        )
+        self.assertEqual(
+            client_identity("127.0.0.1", "::ffff:203.0.113.9"), "203.0.113.9"
+        )
+
+    def test_bracketed_v6_entries(self):
+        for entry in ("[2001:db8:1:2::7]", "[2001:db8:1:2::7]:8443"):
+            self.assertEqual(
+                client_identity("127.0.0.1", entry), "2001:db8:1:2::7", entry
+            )
+        # A bracket that doesn't close is junk, and skipped.
+        self.assertEqual(
+            client_identity("127.0.0.1", "203.0.113.7, [2001:db8::1"), "203.0.113.7"
+        )
+
+    def test_explicit_v6_trusted_proxy_list(self):
+        os.environ["TXWTF_TRUSTED_PROXIES"] = "2001:db8:ffff::/48"
+        self.assertEqual(client_identity("::1", "2001:db8:1:2::7"), "::1")
+        self.assertEqual(
+            client_identity("2001:db8:ffff::10", "2001:db8:1:2::7"), "2001:db8:1:2::7"
+        )
+
+
+class TestClientBucket(unittest.TestCase):
+    """IPv4 addresses are their own bucket; IPv6 addresses share their /64's."""
+
+    def test_ipv4_is_unchanged(self):
+        self.assertEqual(rl.client_bucket("203.0.113.7"), "203.0.113.7")
+
+    def test_ipv6_is_grouped_by_64(self):
+        self.assertEqual(rl.client_bucket("2001:db8:1:2::7"), "2001:db8:1:2::/64")
+        self.assertEqual(
+            rl.client_bucket("2001:db8:1:2:ffff:ffff:ffff:ffff"), "2001:db8:1:2::/64"
+        )
+        self.assertNotEqual(
+            rl.client_bucket("2001:db8:1:2::7"), rl.client_bucket("2001:db8:1:3::7")
+        )
+
+    def test_spellings_of_one_address_share_a_bucket(self):
+        self.assertEqual(
+            rl.client_bucket("2001:DB8:1:2:0:0:0:7"),
+            rl.client_bucket("2001:db8:1:2::7"),
+        )
+
+    def test_mapped_addresses_are_ipv4(self):
+        self.assertEqual(rl.client_bucket("::ffff:203.0.113.7"), "203.0.113.7")
+
+    def test_scoped_and_non_addresses(self):
+        self.assertEqual(rl.client_bucket("fe80::1%eth0"), "fe80::/64")
+        self.assertEqual(rl.client_bucket("unknown"), "unknown")
+        self.assertEqual(rl.client_bucket("testclient"), "testclient")
+
+    def test_truncated_address(self):
+        self.assertEqual(rl.truncated_address("203.0.113.77"), "203.0.113.0/24")
+        self.assertEqual(rl.truncated_address("2001:db8:1:2::7"), "2001:db8:1::/48")
+        self.assertEqual(rl.truncated_address("::ffff:203.0.113.77"), "203.0.113.0/24")
+        self.assertEqual(rl.truncated_address("unknown"), "unknown")
+
+
+class TestIPv6BucketsInTheMiddleware(unittest.IsolatedAsyncioTestCase):
+    """An IPv6 client can't reset its budget by moving within its /64."""
+
+    def setUp(self):
+        rl.reset_state()
+        os.environ["TXWTF_RATE_LIMIT_ENABLED"] = "1"
+        rl.configure_policies(
+            {"auth_strict": RatePolicy("auth_strict", limit=3, window_seconds=60)}
+        )
+
+    def tearDown(self):
+        rl.reset_state()
+        rl.reset_policies()
+        os.environ.pop("TXWTF_RATE_LIMIT_ENABLED", None)
+
+    def _app(self):
+        from starlette.applications import Starlette
+        from starlette.responses import JSONResponse
+        from starlette.routing import Route
+
+        async def login(request):
+            return JSONResponse({})
+
+        app = Starlette(routes=[Route("/user/login", login, methods=["POST"])])
+        app.add_middleware(RateLimitMiddleware)
+        return app
+
+    async def _post(self, app, peer, forwarded=None):
+        headers = {"X-Forwarded-For": forwarded} if forwarded else {}
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=(peer, 4000)),
+            base_url="http://localhost",
+            headers=headers,
+        ) as ac:
+            resp = await ac.post("/user/login", json={"username": "a", "password": "b"})
+        return resp.status_code
+
+    async def test_direct_peers_in_one_64_share_a_budget(self):
+        app = self._app()
+        codes = [
+            await self._post(app, "2001:db8:1:2::{:x}".format(i + 1)) for i in range(5)
+        ]
+        self.assertEqual(codes, [200, 200, 200, 429, 429])
+        # Another /64 has a budget of its own.
+        self.assertEqual(await self._post(app, "2001:db8:1:3::1"), 200)
+
+    async def test_forwarded_clients_in_one_64_share_a_budget(self):
+        app = self._app()
+        codes = [
+            await self._post(app, "::1", "2001:db8:7:8:{:x}::1".format(i + 1))
+            for i in range(5)
+        ]
+        self.assertEqual(codes, [200, 200, 200, 429, 429])
+
+    async def test_ipv4_clients_are_still_per_address(self):
+        app = self._app()
+        codes = [
+            await self._post(app, "127.0.0.1", "203.0.113.{}".format(i))
+            for i in range(5)
+        ]
+        self.assertEqual(codes, [200] * 5)
+
+    async def test_a_mapped_peer_shares_its_ipv4_budget(self):
+        app = self._app()
+        codes = []
+        for peer in ("203.0.113.9", "::ffff:203.0.113.9") * 2:
+            codes.append(await self._post(app, peer))
+        self.assertEqual(codes, [200, 200, 200, 429])
+
 
 class TestRatePolicyWindows(unittest.IsolatedAsyncioTestCase):
     """Window accounting on the local (no-Redis) backend."""
@@ -931,6 +1110,53 @@ class TestWebSocketAdmission(unittest.IsolatedAsyncioTestCase):
             guard.release()
         self.assertEqual(results.count(True), 3)
         self.assertIn(False, results)
+
+    async def test_the_connection_cap_covers_a_whole_v6_64(self):
+        held = []
+        for i in range(rl.WS_MAX_CONNECTIONS_PER_CLIENT):
+            guard = WebSocketGuard(
+                _FakeWebSocket(peer="2001:db8:4:5::{:x}".format(i + 1))
+            )
+            self.assertTrue(await guard.admit())
+            held.append(guard)
+        # A fresh address in the same /64 is the same client.
+        extra = WebSocketGuard(_FakeWebSocket(peer="2001:db8:4:5:ffff::1"))
+        self.assertFalse(await extra.admit())
+        # One in another /64 is not.
+        other = WebSocketGuard(_FakeWebSocket(peer="2001:db8:4:6::1"))
+        self.assertTrue(await other.admit())
+        other.release()
+        for guard in held:
+            guard.release()
+        self.assertEqual(rl._gauges, {})
+
+    async def test_v6_handshake_churn_is_limited_across_the_64(self):
+        rl.configure_policies(
+            {"ws_connect": RatePolicy("ws_connect", limit=3, window_seconds=60)}
+        )
+        results = []
+        for i in range(6):
+            guard = WebSocketGuard(
+                _FakeWebSocket(peer="2001:db8:4:7::{:x}".format(i + 1))
+            )
+            results.append(await guard.check_handshake())
+            guard.release()
+        self.assertEqual(results, [True, True, True, False, False, False])
+
+    async def test_v6_message_budget_is_shared_across_the_64(self):
+        rl.configure_policies(
+            {"ws_message": RatePolicy("ws_message", limit=4, window_seconds=60)}
+        )
+        accepted = 0
+        for i in range(8):
+            guard = WebSocketGuard(
+                _FakeWebSocket(peer="2001:db8:4:8::{:x}".format(i + 1))
+            )
+            self.assertTrue(await guard.admit())
+            if await guard.check_message():
+                accepted += 1
+            guard.release()
+        self.assertEqual(accepted, 4)
 
     async def test_message_flooding_closes_the_socket(self):
         rl.configure_policies(

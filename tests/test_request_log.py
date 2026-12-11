@@ -77,6 +77,47 @@ class TestWriter(_AppCase):
             sorted(r.endpoint for r in rows), ["/batch/0", "/batch/1", "/batch/2"]
         )
 
+    async def test_addresses_are_kept_whole_by_default(self):
+        writer = RequestLogWriter(self.engine)
+        writer.record(endpoint="/trunc/off", remote_addr="2001:db8:1:2::7")
+        self.assertEqual(writer._queue[-1]["remote_addr"], "2001:db8:1:2::7")
+
+    async def test_addresses_can_be_truncated(self):
+        # TRAFFIC_ANALYTICS.md, Privacy: a /24 for IPv4, a /48 for IPv6.
+        writer = RequestLogWriter(self.engine, truncate_addresses=True)
+        seen = []
+
+        class Traffic:
+            def observe_request(self, fields, refusal, **labels):
+                seen.append(fields.get("remote_addr"))
+
+        writer.traffic = Traffic()
+        for endpoint, addr in (
+            ("/trunc/v4", "203.0.113.77"),
+            ("/trunc/v6", "2001:db8:1:2::7"),
+            ("/trunc/mapped", "::ffff:198.51.100.9"),
+        ):
+            writer.record(endpoint=endpoint, method="GET", remote_addr=addr)
+        # The counters (distinct clients, places) see the whole address.
+        self.assertEqual(
+            seen, ["203.0.113.77", "2001:db8:1:2::7", "::ffff:198.51.100.9"]
+        )
+        await writer.flush()
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
+            rows = (
+                await session.exec(
+                    select(RequestLog).where(RequestLog.endpoint.like("/trunc/%"))
+                )
+            ).all()
+        self.assertEqual(
+            {r.endpoint: r.remote_addr for r in rows},
+            {
+                "/trunc/v4": "203.0.113.0/24",
+                "/trunc/v6": "2001:db8:1::/48",
+                "/trunc/mapped": "198.51.100.0/24",
+            },
+        )
+
     async def test_a_row_naming_a_deleted_user_is_kept_unattributed(self):
         """Where foreign keys are enforced (PostgreSQL), a row naming a user
         removed since its request (a guest merged or removed) fails the
