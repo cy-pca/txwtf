@@ -257,7 +257,8 @@ Addresses and locations are personal data. Before this ships:
   location in a series, and only in `requests.geo`; city stays on the per-session records that
   already exist.
 - Per-request rows (`RequestLog`) keep the country code only, and are kept 30 days (section 3).
-  The address can be truncated (a /24 for IPv4, a /48 for IPv6) by a setting, off by default.
+  The address can be truncated (a /24 for IPv4, a /48 for IPv6) by a setting, off by default:
+  `TXWTF_REQUEST_LOG_TRUNCATE_ADDRESSES` (docs/STATISTICS.md).
 - Public figures (section 8) are aggregates over at least 10 distinct clients per listed country
   or region; everything else is admin-only.
 - Users keep seeing their own sessions with locations, as today.

@@ -91,6 +91,23 @@ class TestDistinctClientsLocal(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.clients.counts(["DE"], hours))["DE"], 9)
         self.assertEqual(self.clients.backend, "local")
 
+    async def test_an_ipv6_client_is_its_64(self):
+        # Addresses rotating within one /64 are one client; ten /64s are ten.
+        for i in range(30):
+            self.clients.observe("SE", "2001:db8:5:1::{:x}".format(i + 1), self.now)
+        for i in range(10):
+            self.clients.observe("NO", "2001:db8:6:{:x}::1".format(i), self.now)
+        self.clients.observe("NO", "2001:db8:6:0:ffff::9", self.now)
+        hours = ps.window_hours(self.now, 1)
+        counts = await self.clients.counts(["SE", "NO"], hours)
+        self.assertEqual(counts, {"SE": 1, "NO": 10})
+
+    async def test_a_mapped_address_is_its_ipv4_client(self):
+        self.clients.observe("DK", "203.0.113.5", self.now)
+        self.clients.observe("DK", "::ffff:203.0.113.5", self.now)
+        counts = await self.clients.counts(["DK"], ps.window_hours(self.now, 1))
+        self.assertEqual(counts["DK"], 1)
+
     async def test_window_is_a_union_of_hours(self):
         earlier = self.now - timedelta(hours=3)
         for addr in _addrs("10.0.1", 6):
