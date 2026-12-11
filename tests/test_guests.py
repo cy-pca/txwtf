@@ -274,8 +274,7 @@ class GuestAppCase(unittest.IsolatedAsyncioTestCase):
 
         guests.set_challenge_store(None)
         # Presence fan-outs run off the request path; finish them before the
-        # engine goes, or the loop cancels one mid-query and its connection
-        # can hold a lock that stalls the next test's reset (seen on MySQL).
+        # engine goes, rather than have the loop's close cancel one mid-query.
         await call_presence.drain()
         if getattr(self._app, "_engine", None) is not None:
             await self._app._engine.dispose()

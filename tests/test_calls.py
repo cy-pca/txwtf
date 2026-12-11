@@ -648,6 +648,22 @@ class TestReviewFixes(CallCase):
                 await engine.dispose()
 
 
+class TestDrain(unittest.IsolatedAsyncioTestCase):
+    async def test_a_finished_fan_out_still_listed_does_not_spin(self):
+        """A fan-out that finished just before drain looked stays in _pending
+        until its done callback runs, which needs drain to yield. Before, drain
+        spun on it and the test timed out (seen on MySQL)."""
+        import asyncio
+
+        task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+        await task
+        call_presence._pending.add(task)  # as if its done callback hadn't run
+        try:
+            await asyncio.wait_for(call_presence.drain(), 5)
+        finally:
+            call_presence._pending.discard(task)
+
+
 class TestLocksRefusePendingChanges(unittest.IsolatedAsyncioTestCase):
     """lock_call and lock_conversation commit the session's read-only
     transaction before locking, so a change the caller hadn't written yet
