@@ -28,6 +28,7 @@ from alembic.operations import Operations
 from sqlmodel import SQLModel
 
 from tests import settings_fixture as fx
+from tests.utils import reset_test_database
 from txwtf.core import settings_import, settings_schema
 from txwtf.core.db import get_engine, reset_db
 from txwtf.core.model import User
@@ -165,6 +166,22 @@ class _ImportCase:
 
     async def make_engine(self):
         raise NotImplementedError
+
+    async def server_engine(self, url: str):
+        """An engine on the server database ``url``, emptied.
+
+        When ``url`` is the database the rest of the suite shares (the lane's
+        ``TXWTF_API_DB_URL``), it's reset again after the test, as
+        reset_test_database leaves it. Tests there that register users without
+        resetting first take whatever the last test left. The fixture's users
+        have fixed ids (2 and 3), which PostgreSQL's id sequence doesn't move
+        past, so those registrations collided on them (user_pkey); and the next
+        app start tried the fixture's placeholder signing key."""
+        if url == os.environ.get("TXWTF_API_DB_URL"):
+            self.addAsyncCleanup(reset_test_database)
+        engine = get_engine(url, use_null_pool=True)
+        await reset_db(engine)
+        return engine
 
     async def asyncSetUp(self):
         self.engine = await self.make_engine()
@@ -571,17 +588,60 @@ class TestImportPostgres(_ImportCase, unittest.IsolatedAsyncioTestCase):
     serialized = True
 
     async def make_engine(self):
-        engine = get_engine(await _worker_postgres_url(), use_null_pool=True)
-        await reset_db(engine)
-        return engine
+        return await self.server_engine(await _worker_postgres_url())
 
 
 @unittest.skipUnless(_mysql_url(), "no MySQL configured")
 class TestImportMySQL(_ImportCase, unittest.IsolatedAsyncioTestCase):
     async def make_engine(self):
-        engine = get_engine(await _worker_url(_mysql_url()), use_null_pool=True)
-        await reset_db(engine)
-        return engine
+        return await self.server_engine(await _worker_url(_mysql_url()))
+
+
+def _shared_server_case():
+    """The import case on the lane's shared server database, if it has one."""
+    url = os.environ.get("TXWTF_API_DB_URL", "")
+    if url.startswith("postgresql"):
+        return TestImportPostgres
+    if url.startswith(("mysql", "mariadb")):
+        return TestImportMySQL
+    return None
+
+
+@unittest.skipUnless(_shared_server_case(), "no shared server database")
+class TestSharedDatabaseLeftFresh(unittest.TestCase):
+    """An import case on the database the rest of the suite shares leaves it as
+    reset_test_database does, so the next test can register users there."""
+
+    def test_after_an_import_case(self):
+        result = unittest.TestResult()
+        _shared_server_case()("test_values_are_typed").run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(result.testsRun, 1)
+        asyncio.run(self._check())
+
+    async def _check(self):
+        engine = get_engine(os.environ["TXWTF_API_DB_URL"], use_null_pool=True)
+        try:
+            async with engine.connect() as conn:
+                ids = (await conn.execute(sa.select(User.__table__.c.id))).scalars()
+                self.assertEqual(sorted(ids), [0])  # the system user alone
+                for table in ("globalsettings", "state_node"):
+                    n = await conn.scalar(sa.text(f"SELECT COUNT(*) FROM {table}"))
+                    self.assertEqual(n, 0, table)
+                # A registration's insert takes the next id, and doesn't collide.
+                # Rolled back: the database stays as the next test expects it.
+                for i in range(4):
+                    await conn.execute(
+                        sa.insert(User.__table__).values(
+                            username=f"fresh{i}",
+                            email=f"fresh{i}@example.invalid",
+                            password="x",
+                            name=f"Fresh {i}",
+                        )
+                    )
+                await conn.rollback()
+        finally:
+            await engine.dispose()
 
 
 # Who may read or write each setting today, for each kind of caller, through
