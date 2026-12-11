@@ -270,7 +270,13 @@ class GuestAppCase(unittest.IsolatedAsyncioTestCase):
         self._app = create_app()
 
     async def asyncTearDown(self):
+        from txwtf.core import call_presence
+
         guests.set_challenge_store(None)
+        # Presence fan-outs run off the request path; finish them before the
+        # engine goes, or the loop cancels one mid-query and its connection
+        # can hold a lock that stalls the next test's reset (seen on MySQL).
+        await call_presence.drain()
         if getattr(self._app, "_engine", None) is not None:
             await self._app._engine.dispose()
 
