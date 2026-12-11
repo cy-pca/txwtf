@@ -205,7 +205,7 @@ def get_guest_router(
                 request.headers.get("x-forwarded-for"),
             )
             decision = await rl.check_rate_limit(
-                "ip:" + identity, rl.get_policy("guest_create")
+                "ip:" + rl.client_bucket(identity), rl.get_policy("guest_create")
             )
             if not decision.allowed:
                 raise HTTPException(

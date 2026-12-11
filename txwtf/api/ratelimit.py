@@ -11,7 +11,9 @@ Keying
 
 Requests are charged to the client address resolved by
 :func:`txwtf.core.ratelimit.client_identity` (trusted-proxy aware — see the
-note there on why the left-most ``X-Forwarded-For`` entry is never used).
+note there on why the left-most ``X-Forwarded-For`` entry is never used),
+grouped by :func:`txwtf.core.ratelimit.client_bucket`: an IPv4 address is its
+own bucket, and an IPv6 address shares its /64's.
 
 Auth endpoints are *additionally* charged to the submitted identifier
 (username/email). A botnet with thousands of addresses defeats a purely
@@ -375,7 +377,7 @@ class RateLimitMiddleware:
         # Deployment-configured bypass, empty unless opted into. Checked
         # before any budget is consulted or charged so an exempt caller leaves
         # no trace in the buckets either.
-        if identity in rl.exempt_identities():
+        if rl.is_exempt(identity):
             await self.app(scope, receive, send)
             return
 
@@ -394,7 +396,8 @@ class RateLimitMiddleware:
 
         policy = rl.get_policy(tier)
 
-        decision = await rl.check_rate_limit(f"ip:{identity}", policy)
+        # An IPv6 client is charged by its /64 (rl.client_bucket).
+        decision = await rl.check_rate_limit(f"ip:{rl.client_bucket(identity)}", policy)
 
         # Per-account budgets are enforced here but CHARGED only after the
         # handler, and only on failure — see _charge_identifiers below.
@@ -548,6 +551,8 @@ class WebSocketGuard:
         self.websocket = websocket
         self.user_id: Optional[int] = None
         self.identity = websocket_identity(websocket)
+        #: What address-keyed budgets are charged to: IPv6 by its /64.
+        self.bucket = rl.client_bucket(self.identity)
         self._held: List[str] = []
 
     async def check_handshake(self) -> bool:
@@ -555,7 +560,7 @@ class WebSocketGuard:
         if not rl.rate_limiting_enabled():
             return True
         decision = await rl.check_rate_limit(
-            f"ws:{self.identity}", rl.get_policy("ws_connect")
+            f"ws:{self.bucket}", rl.get_policy("ws_connect")
         )
         if not decision.allowed:
             await self._reject("Connection rate exceeded")
@@ -583,7 +588,7 @@ class WebSocketGuard:
         if user_id is not None:
             slots = [(f"wsconn:user:{user_id}", rl.WS_MAX_CONNECTIONS_PER_USER)]
         else:
-            slots = [(f"wsconn:ip:{self.identity}", rl.WS_MAX_CONNECTIONS_PER_CLIENT)]
+            slots = [(f"wsconn:ip:{self.bucket}", rl.WS_MAX_CONNECTIONS_PER_CLIENT)]
 
         for key, limit in slots:
             if not rl.acquire_slot(key, limit):
@@ -607,7 +612,7 @@ class WebSocketGuard:
         key = (
             f"wsmsg:user:{self.user_id}"
             if self.user_id is not None
-            else f"wsmsg:ip:{self.identity}"
+            else f"wsmsg:ip:{self.bucket}"
         )
         decision = await rl.check_rate_limit(key, rl.get_policy("ws_message"))
         if not decision.allowed:

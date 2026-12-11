@@ -218,10 +218,42 @@ def exempt_identities() -> frozenset:
 
     Matched against the *resolved* client identity -- the same value the
     bucket key is derived from -- so an entry means the same thing whether or
-    not the deployment sits behind a proxy.
+    not the deployment sits behind a proxy. An entry is an address, matched
+    exactly, or a network in CIDR form (``2001:db8:1:2::/64``), matched by
+    containment; :func:`is_exempt` does the matching.
     """
     raw = os.environ.get("TXWTF_RATE_LIMIT_EXEMPT_IPS", "")
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def is_exempt(identity: str) -> bool:
+    """Whether ``identity`` is covered by ``TXWTF_RATE_LIMIT_EXEMPT_IPS``.
+
+    An address entry matches only that address (in any spelling of it, so
+    ``2001:DB8::1`` matches ``2001:db8::1``); it never matches a neighbour by
+    prefix. A CIDR entry matches every address inside it, which is how an
+    IPv6 client, whose address changes within its /64, is exempted. Entries
+    that parse as neither are compared as plain strings.
+    """
+    entries = exempt_identities()
+    if not entries:
+        return False
+    if identity in entries:
+        return True
+    try:
+        ip = _unmapped(ipaddress.ip_address(identity))
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if "/" in entry:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif ip == _unmapped(ipaddress.ip_address(entry)):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
 
 
 def rate_limiting_enabled() -> bool:
@@ -247,9 +279,11 @@ def rate_limiting_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 # Networks whose ``X-Forwarded-For`` we believe when no explicit list is
-# configured: loopback and RFC1918/unique-local. A reverse proxy or sidecar
-# reaches the app from one of these; a client on the public internet does not,
-# so its forged header is ignored and its real peer address is used instead.
+# configured: loopback, RFC1918/unique-local and IPv6 link-local. A reverse
+# proxy or sidecar reaches the app from one of these; a client on the public
+# internet does not, so its forged header is ignored and its real peer address
+# is used instead. (An IPv4-mapped peer, ``::ffff:10.0.0.5`` from a dual-stack
+# socket, is checked as its IPv4 address.)
 _DEFAULT_TRUSTED_PROXY_NETS = (
     "127.0.0.0/8",
     "::1/128",
@@ -257,7 +291,75 @@ _DEFAULT_TRUSTED_PROXY_NETS = (
     "172.16.0.0/12",
     "192.168.0.0/16",
     "fc00::/7",
+    "fe80::/10",
 )
+
+#: IPv6 clients are charged by this prefix rather than by address. An IPv6
+#: host normally holds a whole /64 (SLAAC and privacy addresses rotate within
+#: it), so per-address buckets would give one client 2^64 of them.
+IPV6_CLIENT_PREFIX = 64
+
+
+def _unmapped(ip):
+    """``ip`` itself, or the IPv4 address an IPv4-mapped IPv6 address holds."""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip
+
+
+def _normalized(addr: str) -> str:
+    """``addr`` with an IPv4-mapped IPv6 address written as its IPv4 address.
+
+    A dual-stack listener reports IPv4 peers as ``::ffff:a.b.c.d``; writing
+    them as ``a.b.c.d`` keeps one client one identity on either kind of
+    socket. Anything that isn't an IP address comes back unchanged.
+    """
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return addr
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped) if mapped is not None else addr
+
+
+def client_bucket(identity: str) -> str:
+    """The address group a client's budgets and counts are keyed on.
+
+    IPv4 addresses are their own group. An IPv6 address is grouped by its
+    :data:`IPV6_CLIENT_PREFIX` (``2001:db8:1:2::/64``), because a single host
+    can use any address in its /64 and per-address keys would let it reset
+    every limit by changing address. IPv4-mapped addresses count as IPv4.
+    Values that aren't addresses (``unknown``) come back unchanged.
+    """
+    try:
+        ip = _unmapped(ipaddress.ip_address(identity))
+    except ValueError:
+        return identity
+    if ip.version == 4:
+        return str(ip)
+    return str(
+        ipaddress.IPv6Network(
+            (
+                int(ip) >> (128 - IPV6_CLIENT_PREFIX) << (128 - IPV6_CLIENT_PREFIX),
+                IPV6_CLIENT_PREFIX,
+            )
+        )
+    )
+
+
+def truncated_address(addr: str, v4_prefix: int = 24, v6_prefix: int = 48) -> str:
+    """``addr`` cut to its network (``203.0.113.0/24``, ``2001:db8:1::/48``).
+
+    For records kept for a while where the full address isn't needed. Values
+    that aren't addresses come back unchanged.
+    """
+    try:
+        ip = _unmapped(ipaddress.ip_address(addr))
+    except ValueError:
+        return addr
+    bits = ip.max_prefixlen
+    prefix = v4_prefix if ip.version == 4 else v6_prefix
+    net = int(ip) >> (bits - prefix) << (bits - prefix)
+    return str(ipaddress.ip_network((net, prefix)))
 
 
 def _parse_networks(raw: str) -> Tuple[ipaddress._BaseNetwork, ...]:
@@ -285,7 +387,17 @@ def _is_trusted(addr: str, nets: Tuple[ipaddress._BaseNetwork, ...]) -> bool:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return False
-    return any(ip in net for net in nets)
+    unmapped = _unmapped(ip)
+    return any(ip in net or unmapped in net for net in nets)
+
+
+def _unbracketed(entry: str) -> str:
+    """``[v6]`` or ``[v6]:port`` as ``v6``; anything else unchanged."""
+    if entry.startswith("["):
+        end = entry.find("]")
+        if end > 0 and (end == len(entry) - 1 or entry[end + 1] == ":"):
+            return entry[1:end]
+    return entry
 
 
 def client_identity(peer: Optional[str], forwarded_for: Optional[str]) -> str:
@@ -303,8 +415,15 @@ def client_identity(peer: Optional[str], forwarded_for: Optional[str]) -> str:
     peer is a trusted proxy, then walk the chain right-to-left and take the
     first address that is not itself a trusted proxy. That yields the real
     client for any number of chained proxies and is unspoofable from outside.
+
+    The address comes back as written, except that an IPv4-mapped IPv6
+    address (``::ffff:203.0.113.7``, how a dual-stack socket reports an IPv4
+    peer) is written as its IPv4 address, and a bracketed IPv6 entry in the
+    header (``[2001:db8::1]`` or ``[2001:db8::1]:443``) loses its brackets
+    and port. Budgets group IPv6 clients by /64 on top of this; see
+    :func:`client_bucket`.
     """
-    peer = (peer or "").strip()
+    peer = _normalized((peer or "").strip())
     nets = _trusted_networks()
     if not peer or not _is_trusted(peer, nets):
         # Direct connection (or an untrusted peer): only the socket address is
@@ -314,6 +433,7 @@ def client_identity(peer: Optional[str], forwarded_for: Optional[str]) -> str:
     for candidate in reversed([p.strip() for p in (forwarded_for or "").split(",")]):
         if not candidate:
             continue
+        candidate = _normalized(_unbracketed(candidate))
         if _is_trusted(candidate, nets):
             continue  # another hop in our own infrastructure
         try:

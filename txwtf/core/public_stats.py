@@ -21,8 +21,10 @@ hour by :class:`DistinctClients`: a Valkey HyperLogLog per country and hour
 when the cluster has Valkey (``PFADD`` as requests are counted, ``PFCOUNT``
 over the window's hours, which counts the union), or in-process sets on a
 node without it. A client is its address, as the request log records it,
-hashed with a key derived from the JWT secret, so neither Valkey nor memory
-holds addresses and every node hashes alike.
+with an IPv6 address taken as its /64 (one host can use any address in its
+/64, as the rate limiter's :func:`~txwtf.core.ratelimit.client_bucket`
+groups it), hashed with a key derived from the JWT secret, so neither Valkey
+nor memory holds addresses and every node hashes alike.
 
 Regions (states, provinces; ISO 3166-2 codes such as ``US-TX``) are listed
 the same way, from ``requests.geo``'s ``region`` label, each needing
@@ -52,6 +54,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from txwtf.core import traffic
 from txwtf.core.errors import SettingsError
+from txwtf.core.ratelimit import client_bucket
 
 logger = logging.getLogger(__name__)
 
@@ -285,7 +288,9 @@ class DistinctClients:
         if not addr:
             return
         when = when or datetime.now(timezone.utc)
-        member = self._member(addr)
+        # An IPv6 client counts once per /64, so rotating addresses within
+        # it can't make one client look like the ten a country needs.
+        member = self._member(client_bucket(addr))
         for place in (country or UNKNOWN_COUNTRY, region):
             if not place:
                 continue

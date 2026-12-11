@@ -58,6 +58,51 @@ class TestExemptIdentities(unittest.TestCase):
             self.assertNotIn("1.203.0.113.7", exempt)
 
 
+class TestIsExempt(unittest.TestCase):
+    """Addresses match exactly; CIDR entries match what they contain."""
+
+    def _with(self, value):
+        return mock.patch.dict("os.environ", {"TXWTF_RATE_LIMIT_EXEMPT_IPS": value})
+
+    def test_nothing_configured_exempts_nobody(self):
+        with self._with(""):
+            self.assertFalse(rl.is_exempt("203.0.113.7"))
+            self.assertFalse(rl.is_exempt("unknown"))
+
+    def test_an_address_entry_is_exact(self):
+        with self._with("203.0.113.7, 2001:db8::1"):
+            self.assertTrue(rl.is_exempt("203.0.113.7"))
+            self.assertFalse(rl.is_exempt("203.0.113.70"))
+            self.assertTrue(rl.is_exempt("2001:db8::1"))
+            # Not its neighbours in the /64: an address entry is one address.
+            self.assertFalse(rl.is_exempt("2001:db8::2"))
+
+    def test_an_address_entry_matches_any_spelling(self):
+        with self._with("2001:DB8:0:0::1, 203.0.113.7"):
+            self.assertTrue(rl.is_exempt("2001:db8::1"))
+            self.assertTrue(rl.is_exempt("::ffff:203.0.113.7"))
+
+    def test_a_v6_prefix_entry_covers_its_network(self):
+        with self._with("2001:db8:1:2::/64"):
+            self.assertTrue(rl.is_exempt("2001:db8:1:2::7"))
+            self.assertTrue(rl.is_exempt("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+            self.assertFalse(rl.is_exempt("2001:db8:1:3::7"))
+            self.assertFalse(rl.is_exempt("203.0.113.7"))
+
+    def test_a_v4_prefix_entry_covers_its_network(self):
+        with self._with("198.51.100.0/24"):
+            self.assertTrue(rl.is_exempt("198.51.100.200"))
+            self.assertTrue(rl.is_exempt("::ffff:198.51.100.200"))
+            self.assertFalse(rl.is_exempt("198.51.101.1"))
+
+    def test_junk_entries_exempt_nobody_else(self):
+        with self._with("not-an-ip, 2001:db8::/zz, 203.0.113.7"):
+            self.assertTrue(rl.is_exempt("203.0.113.7"))
+            self.assertFalse(rl.is_exempt("2001:db8::1"))
+            self.assertFalse(rl.is_exempt("198.51.100.1"))
+            self.assertFalse(rl.is_exempt("unknown"))
+
+
 class TestExemptionIsConsultedByTheMiddleware(unittest.IsolatedAsyncioTestCase):
     """The bypass has to happen before any budget is consulted or charged."""
 
@@ -133,6 +178,36 @@ class TestExemptionIsConsultedByTheMiddleware(unittest.IsolatedAsyncioTestCase):
                 await mw(scope, lambda: None, lambda m: None)
 
         self.assertGreaterEqual(consulted["n"], 1)
+
+    async def test_an_exempt_v6_prefix_skips_the_limiter(self):
+        from txwtf.api.ratelimit import RateLimitMiddleware
+
+        called = {"app": 0}
+
+        async def _app(scope, receive, send):
+            called["app"] += 1
+
+        async def _never(*a, **kw):
+            raise AssertionError("the limiter was consulted for an exempt client")
+
+        mw = RateLimitMiddleware(_app)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/oauth/token",
+            "headers": [],
+            "client": ("2001:db8:1:2:aaaa::9", 51234),
+        }
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "TXWTF_RATE_LIMIT_EXEMPT_IPS": "2001:db8:1:2::/64",
+                "TXWTF_RATE_LIMIT_ENABLED": "1",
+            },
+        ):
+            with mock.patch.object(rl, "check_rate_limit", _never):
+                await mw(scope, lambda: None, lambda m: None)
+        self.assertEqual(called["app"], 1)
 
 
 if __name__ == "__main__":

@@ -45,11 +45,17 @@ class RequestLogWriter:
         flush_seconds: float = 2.0,
         max_queue: int = 20000,
         max_batch: int = 1000,
+        truncate_addresses: bool = False,
     ):
         self.engine = engine
         self.flush_seconds = flush_seconds
         self.max_queue = max_queue
         self.max_batch = max_batch
+        #: Store ``remote_addr`` cut to its /24 (IPv4) or /48 (IPv6) network
+        #: (``TXWTF_REQUEST_LOG_TRUNCATE_ADDRESSES``). The traffic counters
+        #: see the full address first, so the distinct-client counts and the
+        #: country and region are unchanged.
+        self.truncate_addresses = truncate_addresses
         self.dropped = 0
         #: TA2's counters (txwtf.core.traffic): each recorded row is counted
         #: into the traffic series too. Set by create_app.
@@ -80,6 +86,10 @@ class RequestLogWriter:
                 )
             except Exception as e:  # counting must never fail a request
                 logger.debug("Could not count a request: %s", e)
+        if self.truncate_addresses and fields.get("remote_addr"):
+            from txwtf.core.ratelimit import truncated_address
+
+            fields["remote_addr"] = truncated_address(fields["remote_addr"])
         if len(self._queue) >= self.max_queue:
             self.dropped += 1
             if self.dropped == 1 or self.dropped % 10000 == 0:

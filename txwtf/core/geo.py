@@ -13,6 +13,7 @@ This product includes GeoLite2 data created by MaxMind, available from
 https://www.maxmind.com.
 """
 
+import ipaddress
 import os
 import logging
 import time
@@ -30,6 +31,24 @@ except ImportError:
     GEOIP2_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+#: Addresses GeoLite2 can't place: loopback, unspecified, RFC1918, link-local
+#: (169.254.0.0/16, fe80::/10) and unique-local (fc00::/7).
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(net)
+    for net in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    )
+)
 
 
 @dataclass
@@ -277,53 +296,22 @@ class GeoIPService:
         return self.place(ip_address)[1]
 
     def _is_private_ip(self, ip_address: str) -> bool:
-        """Check if an IP address is private/reserved."""
+        """Check if an IP address is private/reserved (never in GeoLite2).
+
+        An IPv4-mapped IPv6 address (``::ffff:10.0.0.1``, in any case) is
+        checked as its IPv4 address. A value that isn't an address counts as
+        private: there is nothing to look up.
+        """
         if not ip_address:
             return True
-
-        # Handle IPv6-mapped IPv4 addresses
-        if ip_address.startswith("::ffff:"):
-            ip_address = ip_address[7:]
-
-        # Check IPv4 private ranges
-        parts = ip_address.split(".")
-        if len(parts) == 4:
-            try:
-                first = int(parts[0])
-                second = int(parts[1])
-
-                # 10.0.0.0/8
-                if first == 10:
-                    return True
-                # 172.16.0.0/12
-                if first == 172 and 16 <= second <= 31:
-                    return True
-                # 192.168.0.0/16
-                if first == 192 and second == 168:
-                    return True
-                # 127.0.0.0/8 (loopback)
-                if first == 127:
-                    return True
-                # 0.0.0.0/8
-                if first == 0:
-                    return True
-            except ValueError:
-                pass
-
-        # Check IPv6 private/reserved ranges
-        if ":" in ip_address:
-            ip_lower = ip_address.lower()
-            # Loopback
-            if ip_lower == "::1":
-                return True
-            # Link-local
-            if ip_lower.startswith("fe80:"):
-                return True
-            # Unique local
-            if ip_lower.startswith("fc") or ip_lower.startswith("fd"):
-                return True
-
-        return False
+        try:
+            ip = ipaddress.ip_address(ip_address)
+        except ValueError:
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return any(ip in net for net in _PRIVATE_NETWORKS)
 
     def close(self):
         """Close the database reader."""

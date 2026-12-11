@@ -229,9 +229,26 @@ The rule:
 2. If the peer **is** trusted, walk the forwarded chain right-to-left and take
    the first address that is not itself a trusted proxy.
 
-Trusted proxies default to loopback plus RFC1918/unique-local ranges — a
-sidecar or reverse proxy reaches the app from one of those; a public client
-does not. Override with `TXWTF_TRUSTED_PROXIES`.
+Trusted proxies default to loopback, RFC1918/unique-local and IPv6 link-local
+(`fe80::/10`) ranges — a sidecar or reverse proxy reaches the app from one of
+those; a public client does not. Override with `TXWTF_TRUSTED_PROXIES`. A peer
+that a dual-stack socket reports as an IPv4-mapped address (`::ffff:10.0.0.5`)
+is checked, and recorded, as its IPv4 address (`10.0.0.5`). A bracketed IPv6
+entry in the header (`[2001:db8::1]`, with or without a port) is read as the
+address inside the brackets.
+
+### IPv6 clients are grouped by /64
+
+Budgets are keyed by `txwtf.core.ratelimit.client_bucket`, not by the bare
+address. An IPv4 address is its own bucket. An IPv6 address shares a bucket
+with the rest of its /64 (`ip:2001:db8:1:2::/64`): a single host can use any
+address in its /64, and privacy addresses rotate within it, so per-address
+buckets would let one client reset every limit by changing address. This
+applies to the HTTP tiers, guest creation and the WebSocket handshake,
+connection and message budgets. The request log and session records still
+hold the full address.
+
+The same grouping counts distinct clients for the public statistics.
 
 Auth endpoints are additionally charged **per targeted account** on the
 `auth_identifier` tier — see [why it works the way it
@@ -246,7 +263,8 @@ target.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TXWTF_RATE_LIMIT_ENABLED` | *(on)* | `0`/`false` disables limiting; `1`/`true` force-enables it (including under tests) |
-| `TXWTF_TRUSTED_PROXIES` | loopback + RFC1918 | Comma-separated CIDRs whose `X-Forwarded-For` is believed |
+| `TXWTF_TRUSTED_PROXIES` | loopback + RFC1918 + ULA + link-local | Comma-separated CIDRs whose `X-Forwarded-For` is believed |
+| `TXWTF_RATE_LIMIT_EXEMPT_IPS` | *(empty)* | Comma-separated addresses (matched exactly) or CIDRs (matched by containment, e.g. a client's IPv6 `/64`) that bypass limiting |
 | `TXWTF_STORAGE_URL` | `/uploads` | Media mount; also determines which prefix gets the `asset` tier |
 | `TXWTF_CLUSTER_MODE` | *(off)* | When on (with `TXWTF_REDIS_URL`), counters are shared via Redis |
 
