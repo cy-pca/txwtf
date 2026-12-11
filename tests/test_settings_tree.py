@@ -42,11 +42,13 @@ from txwtf.core import (
     has_setting,
     list_setting,
     set_setting,
+    set_session_user,
     set_user_preference,
     settings,
     settings_schema,
 )
-from txwtf.core.codes import ErrorCode
+from sqlmodel.ext.asyncio.session import AsyncSession
+from txwtf.core.codes import ErrorCode, PermissionCode
 from txwtf.core.db import (
     reset_db,
     SYSTEM_USER_ID,
@@ -345,6 +347,158 @@ class TestWrites(SettingsCase):
         )
 
 
+class TestStartup(SettingsCase):
+    async def _empty_with_version(self, version):
+        async with self.engine.begin() as conn:
+            await conn.execute(sa.text("DELETE FROM state_node"))
+            await conn.execute(
+                sa.text(
+                    "CREATE TABLE IF NOT EXISTS alembic_version "
+                    "(version_num VARCHAR(32) NOT NULL)"
+                )
+            )
+            await conn.execute(sa.text("DELETE FROM alembic_version"))
+            await conn.execute(
+                sa.text("INSERT INTO alembic_version VALUES (:v)"), {"v": version}
+            )
+        settings.forget(self.engine)
+
+    async def _nodes(self):
+        async with self.engine.connect() as conn:
+            return (
+                await conn.execute(sa.text("SELECT count(*) FROM state_node"))
+            ).scalar()
+
+    async def test_the_start_imports_only_before_lc2s_migration(self):
+        # A database LC2's import has run on: an empty state_node is a restore
+        # to look at, and the old tables' settings (and secrets) stay out.
+        await self._empty_with_version("lc2b")
+        with self.assertLogs("txwtf.core.settings", level="ERROR"):
+            await init_db(self.engine)
+        self.assertEqual(await self._nodes(), 0)
+        # One that hasn't (the backend starting before `alembic upgrade`).
+        await self._empty_with_version("d21c1c")
+        await init_db(self.engine)
+        self.assertGreater(await self._nodes(), 150)
+
+    def test_the_revisions_before_lc2_are_the_migrations(self):
+        from pathlib import Path
+
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        root = Path(__file__).resolve().parent.parent
+        cfg = Config(str(root / "alembic.ini"))
+        cfg.set_main_option("script_location", str(root / "migrations"))
+        script = ScriptDirectory.from_config(cfg)
+        after = {
+            r.revision
+            for r in script.iterate_revisions("heads", "lc2b", inclusive=True)
+        }
+        every = {r.revision for r in script.walk_revisions()}
+        self.assertEqual(settings._PRE_LC2, every - after)
+
+
+class TestTransactions(SettingsCase):
+    async def test_a_savepoint_rollback_drops_only_its_writes(self):
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            await set_setting(s, "site_title", "outer", do_commit=False)
+            nested = await s.begin_nested()
+            await set_setting(s, "site_description", "inner", do_commit=False)
+            await set_setting(s, "site_title", "inner title", do_commit=False)
+            self.assertEqual(await get_setting(s, "site_title"), "inner title")
+            await nested.rollback()
+            self.assertEqual(await get_setting(s, "site_title"), "outer")
+            self.assertEqual(await get_setting(s, "site_description"), "carpe pecuniam")
+            await s.commit()
+        self.assertEqual(self.store.get_str("site_title"), "outer")
+        self.assertEqual(self.store.get_str("site_description"), "carpe pecuniam")
+        async with self.engine.connect() as conn:
+            rows = dict(
+                (
+                    await conn.execute(
+                        sa.text(
+                            "SELECT path, value FROM state_node WHERE path IN "
+                            "('site_title', 'site_description')"
+                        )
+                    )
+                ).all()
+            )
+        self.assertEqual(
+            rows, {"site_title": "outer", "site_description": "carpe pecuniam"}
+        )
+
+    async def test_a_closed_session_leaves_nothing_pending(self):
+        s = AsyncSession(self.engine, expire_on_commit=False)
+        set_session_user(s, SYSTEM_USER_ID)
+        await set_setting(s, "site_title", "never committed", do_commit=False)
+        await s.close()
+        # The same session, used again: its new transaction commits nothing of the
+        # old one.
+        await set_setting(s, "site_description", "committed", do_commit=False)
+        await s.commit()
+        await s.close()
+        self.assertEqual(self.store.get_str("site_title"), "tx.wtf")
+        self.assertEqual(self.store.get_str("site_description"), "committed")
+
+    async def test_a_deleted_setting_comes_back_at_a_later_rev(self):
+        async with get_session(self.engine, user_id=fx.ALICE) as s:
+            await set_user_preference(s, fx.ALICE, "layout", "grid")
+            self.assertTrue(await delete_user_preference(s, fx.ALICE, "layout"))
+            await set_user_preference(s, fx.ALICE, "layout", "list")
+        node = self.store.node("users.2.prefs.layout")
+        self.assertEqual((node.value, node.rev), ("list", 3))
+        async with self.engine.connect() as conn:
+            rev = (
+                await conn.execute(
+                    sa.text(
+                        "SELECT rev FROM state_node WHERE path = 'users.2.prefs.layout'"
+                    )
+                )
+            ).scalar()
+        self.assertEqual(rev, 3)
+
+    async def test_preference_limits(self):
+        async with get_session(self.engine, user_id=fx.BOB) as s:
+            for key, value in (
+                ("x" * (settings_schema.MAX_PREF_KEY + 1), "v"),
+                ("ok", "v" * (settings_schema.MAX_PREF_VALUE + 1)),
+                ("." * settings_schema.MAX_PREF_KEY, "v"),  # too long, escaped
+            ):
+                with self.assertRaises(SettingsError) as ctx:
+                    await set_user_preference(s, fx.BOB, key, value)
+                self.assertEqual(ctx.exception.args[0], ErrorCode.InvalidInput)
+            self.assertIsNone(await get_user_preference(s, fx.BOB, "." * 256))
+            await set_user_preference(s, fx.BOB, "a" * 256, "v" * 512)
+            have = len(await get_all_user_preferences(s, fx.BOB))
+            for i in range(settings_schema.MAX_PREFS_PER_USER - have):
+                await set_user_preference(s, fx.BOB, f"k{i}", "v", do_commit=False)
+            await s.commit()
+            with self.assertRaises(SettingsError):
+                await set_user_preference(s, fx.BOB, "one-too-many", "v")
+            # Changing one it has is fine.
+            await set_user_preference(s, fx.BOB, "k0", "w")
+
+    async def test_case_makes_a_different_setting(self):
+        async with get_session(self.engine, user_id=fx.ALICE) as s:
+            await set_user_preference(s, fx.ALICE, "Theme", "upper")
+            self.assertEqual(await get_user_preference(s, fx.ALICE, "Theme"), "upper")
+            self.assertEqual(await get_user_preference(s, fx.ALICE, "theme"), "dark")
+        async with self.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    sa.text(
+                        "SELECT path, value FROM state_node WHERE path IN "
+                        "('users.2.prefs.Theme', 'users.2.prefs.theme')"
+                    )
+                )
+            ).all()
+        self.assertEqual(
+            sorted(tuple(r) for r in rows),
+            [("users.2.prefs.Theme", "upper"), ("users.2.prefs.theme", "dark")],
+        )
+
+
 class TestWorkers(SettingsCase):
     """Two workers on one database, as two engines whose stores only hear of
     each other's changes through the bus."""
@@ -406,6 +560,89 @@ class TestWorkers(SettingsCase):
         self.assertEqual(self.b.get("email.smtp.port"), 2525)
         # An event it has already seen changes nothing.
         await self.b.on_changed("email.smtp.host", 3)
+
+    async def test_a_stale_worker_doesnt_lose_its_write(self):
+        # A changes site_title and B never hears of it; B then writes the title
+        # it still holds. B's write must land, not be taken for no change.
+        with patch.object(settings, "_announce", lambda events: None):
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                await set_setting(s, "site_title", "A's title")
+        self.assertEqual(self.b.get_str("site_title"), "tx.wtf")
+        async with get_session(self.engine_b, user_id=SYSTEM_USER_ID) as s:
+            rec = await set_setting(s, "site_title", "tx.wtf")
+        self.assertEqual(rec.rev, 3)
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    sa.text(
+                        "SELECT value, rev FROM state_node WHERE path = 'site_title'"
+                    )
+                )
+            ).one()
+        self.assertEqual(tuple(row), ("tx.wtf", 3))
+
+    async def test_a_stale_worker_reads_a_key_it_hasnt_seen_from_the_table(self):
+        # B started before A made these. Finding none, B's code would make its own:
+        # a second federation signing key, a second guests group.
+        with patch.object(settings, "_announce", lambda events: None):
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                await settings.delete(s, "federation.signing_private_pem")
+                await settings.delete(s, "guests.group_id", commit=True)
+        engine_c = get_engine(self.url, use_null_pool=True)
+        try:
+            c = await settings.start(
+                engine_c, tree=None, reconcile=False, listen_bus=False
+            )
+            self.assertIsNone(c.node("guests.group_id"))
+            with patch.object(settings, "_announce", lambda events: None):
+                async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                    await _fed_set(
+                        s, "federation.signing_private_pem", "SECRET-new-key"
+                    )
+                    await set_setting(s, "guests", "group_id", "77")
+                    await set_setting(s, "retention", "oidc_tokens", "days", "12")
+            async with get_session(engine_c, user_id=SYSTEM_USER_ID) as s:
+                self.assertEqual(
+                    await _fed_get(s, "federation.signing_private_pem"),
+                    "SECRET-new-key",
+                )
+                self.assertEqual(
+                    await get_setting(s, "guests", "group_id", check_ownership=False),
+                    "77",
+                )
+                # A read with a default takes the tree's answer (per request, and
+                # caught up by the bus or the next reconcile).
+                self.assertEqual(
+                    await get_setting(
+                        s, "retention", "oidc_refresh_tokens", "days", default="30"
+                    ),
+                    "30",
+                )
+            self.assertEqual(c.get_str("guests.group_id"), "77")
+        finally:
+            await settings.stop(engine_c)
+            await engine_c.dispose()
+
+    async def test_two_workers_writing_at_once(self):
+        async def one(engine, value):
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+                await set_setting(s, "site_title", value)
+
+        await asyncio.gather(one(self.engine, "from A"), one(self.engine_b, "from B"))
+        async with self.engine.connect() as conn:
+            value, rev = (
+                await conn.execute(
+                    sa.text(
+                        "SELECT value, rev FROM state_node WHERE path = 'site_title'"
+                    )
+                )
+            ).one()
+        self.assertEqual(rev, 3)  # both writes, one after the other
+        await self._until(lambda: self.b.get_str("site_title") == value)
+        await self.store.reload_node("site_title")  # A isn't on the bus here
+        self.assertEqual(
+            (self.store.get_str("site_title"), self.store.rev("site_title")), (value, 3)
+        )
 
     async def test_reconciling_catches_a_change_the_bus_lost(self):
         with patch.object(settings, "_announce", lambda events: None):
@@ -511,6 +748,11 @@ class TestSecretsPostgres(_OnPostgres, TestSecrets):
     pass
 
 
+@_PG
+class TestTransactionsPostgres(_OnPostgres, TestTransactions):
+    pass
+
+
 class _OnMySQL:
     async def _database_url(self):
         url = await _worker_url(_mysql_url())
@@ -543,12 +785,72 @@ class TestSecretsMySQL(_OnMySQL, TestSecrets):
     pass
 
 
+@_MY
+class TestTransactionsMySQL(_OnMySQL, TestTransactions):
+    pass
+
+
+class TestSiteSettingRoute(GuestAppCase):
+    async def test_a_site_setter_without_settingset_makes_no_known_setting(self):
+        """SiteSettingSet with only the owner tier (SettingsSetAsOwner) once made
+        any setting no row held yet, and the code then read it as the system's:
+        the group new users join, federated sign-ins' groups. Not now."""
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            async with get_client(manager.app) as ac:
+                await self._register(ac, admin=True)
+                uid, _, _, token = await self._register(ac)
+                async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+                    from txwtf.core import (
+                        add_group_permission,
+                        add_user_to_group,
+                        create_group,
+                    )
+
+                    g = await create_group(s, "site-setters")
+                    await add_group_permission(
+                        s,
+                        g.id,
+                        [PermissionCode.SiteSettingSet, PermissionCode.SiteSettingGet],
+                    )
+                    await add_user_to_group(s, g.id, uid)
+                for key in (
+                    "federation.auth_default_groups",
+                    "groups.default_group",
+                    "monetization.platform_tip_fee_percent",
+                ):
+                    resp = await ac.put(
+                        "/site/setting",
+                        json={"key": key, "value": "admin"},
+                        headers=_bearer(token),
+                    )
+                    self.assertNotEqual(resp.status_code, 200, key)
+                    async with get_session(
+                        self._app._engine, user_id=SYSTEM_USER_ID
+                    ) as s:
+                        node = (await settings.loaded(s)).node(key)
+                    self.assertTrue(node is None or node.value != "admin", key)
+                # The folded settings' values aren't theirs to read either.
+                async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+                    await _fed_set(s, "federation.enabled", "1")
+                resp = await ac.get(
+                    "/site/setting?key=federation.enabled", headers=_bearer(token)
+                )
+                self.assertNotEqual(resp.status_code, 200)
+                # A setting of their own making still is.
+                resp = await ac.put(
+                    "/site/setting",
+                    json={"key": "ui.feed_page_size", "value": "40"},
+                    headers=_bearer(token),
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+
+
 class TestTreeRoute(GuestAppCase):
     async def test_admins_list_a_subtree_without_secrets(self):
         async with LifespanManager(self._app, startup_timeout=60) as manager:
             async with get_client(manager.app) as ac:
-                _, _, _, admin = await self._register(ac, admin=True)
-                _, _, _, user = await self._register(ac)
+                admin_id, _, _, admin = await self._register(ac, admin=True)
+                user_id, _, _, user = await self._register(ac)
                 async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
                     await set_setting(s, "email", "smtp", "host", "smtp.example.com")
                     await set_setting(s, "email", "smtp", "password", "SECRET-route")
@@ -568,6 +870,19 @@ class TestTreeRoute(GuestAppCase):
                 )
                 self.assertIsNone(nodes["email.smtp.password"]["value"])
                 self.assertTrue(all(p.startswith("email.") for p in nodes))
+                # Another user's preferences and the service's keys aren't listed;
+                # the admin's own preferences are.
+                async with get_session(self._app._engine, user_id=SYSTEM_USER_ID) as s:
+                    await set_user_preference(s, admin_id, "theme", "mine")
+                    await set_user_preference(s, user_id, "theme", "theirs")
+                    await _fed_set(s, "federation.signing_private_pem", "SECRET-pem")
+                resp = await ac.get("/settings/tree", headers=_bearer(admin))
+                self.assertEqual(resp.status_code, 200, resp.text)
+                listed = {n["path"] for n in resp.json()["nodes"]}
+                self.assertIn(f"users.{admin_id}.prefs.theme", listed)
+                self.assertNotIn(f"users.{user_id}.prefs.theme", listed)
+                self.assertNotIn("federation.signing_private_pem", listed)
+                self.assertNotIn("theirs", resp.text)
                 # Without SettingRead and SettingList: refused, as map_txwtf_errors
                 # maps AccessDenied for every route that requires codes.
                 resp = await ac.get("/settings/tree", headers=_bearer(user))

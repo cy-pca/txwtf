@@ -3,8 +3,9 @@ The settings functions as they were before LC2, over ``globalsettings``.
 
 docs/roadmap/LIBCVC_INTEGRATION.md section 3: LC2 moved settings onto the
 state tree (txwtf.core.settings). These are txwtf.core's ``get_setting_record``,
-``has_setting``, ``list_setting``, ``set_setting`` and ``get_setting`` copied
-unchanged from before it (cy-pca/txwtf master at e01b5d9), so a test can ask
+``has_setting``, ``list_setting``, ``set_setting``, ``get_setting`` and the
+preference functions copied unchanged from before it (cy-pca/txwtf master at
+e01b5d9), so a test can ask
 both the old code and the new the same question over the same settings and
 compare: tests/test_settings_access.py. Remove it with the old tables.
 """
@@ -12,8 +13,9 @@ compare: tests/test_settings_access.py. Remove it with the old tables.
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
+from sqlalchemy.exc import NoResultFound
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -25,7 +27,7 @@ from txwtf.core import (
 )
 from txwtf.core.codes import ErrorCode, PermissionCode
 from txwtf.core.errors import PermissionError, SettingsError
-from txwtf.core.model import GlobalSettings
+from txwtf.core.model import GlobalSettings, UserPreference
 
 logger = logging.getLogger(__name__)
 
@@ -562,3 +564,125 @@ async def get_setting(
     if setting is not None:
         return setting.val
     return None
+
+
+async def get_user_preference(
+    session: AsyncSession, user_id: int, key: str, default: Optional[str] = None
+) -> Optional[str]:
+    """Get a user preference value.
+
+    Args:
+        session: Database session
+        user_id: User ID
+        key: Preference key
+        default: Default value if preference not set
+
+    Returns:
+        The preference value, or default if not set
+    """
+    statement = select(UserPreference).where(
+        UserPreference.user_id == user_id, UserPreference.key == key
+    )
+    results = await session.exec(statement)
+    try:
+        pref = results.one()
+        return pref.value
+    except NoResultFound:
+        return default
+
+
+async def set_user_preference(
+    session: AsyncSession, user_id: int, key: str, value: str, do_commit: bool = True
+) -> UserPreference:
+    """Set a user preference value.
+
+    Args:
+        session: Database session
+        user_id: User ID
+        key: Preference key
+        value: Preference value
+        do_commit: Whether to commit the transaction
+
+    Returns:
+        The created or updated UserPreference record
+    """
+    session_user_id = get_session_user(session)
+
+    # Users can only set their own preferences, unless admin
+    if session_user_id != user_id:
+        await authorize_database_session(session, PermissionCode.SettingSet)
+
+    statement = select(UserPreference).where(
+        UserPreference.user_id == user_id, UserPreference.key == key
+    )
+    results = await session.exec(statement)
+    try:
+        pref = results.one()
+        pref.value = value
+        pref.modified_time = datetime.now(timezone.utc)
+    except NoResultFound:
+        pref = UserPreference(
+            user_id=user_id,
+            key=key,
+            value=value,
+            created_time=datetime.now(timezone.utc),
+        )
+        session.add(pref)
+
+    if do_commit:
+        await session.commit()
+        await session.refresh(pref)
+
+    return pref
+
+
+async def delete_user_preference(
+    session: AsyncSession, user_id: int, key: str, do_commit: bool = True
+) -> bool:
+    """Delete a user preference.
+
+    Args:
+        session: Database session
+        user_id: User ID
+        key: Preference key
+        do_commit: Whether to commit the transaction
+
+    Returns:
+        True if deleted, False if not found
+    """
+    session_user_id = get_session_user(session)
+
+    # Users can only delete their own preferences, unless admin
+    if session_user_id != user_id:
+        await authorize_database_session(session, PermissionCode.SettingSet)
+
+    statement = select(UserPreference).where(
+        UserPreference.user_id == user_id, UserPreference.key == key
+    )
+    results = await session.exec(statement)
+    try:
+        pref = results.one()
+        await session.delete(pref)
+        if do_commit:
+            await session.commit()
+        return True
+    except NoResultFound:
+        return False
+
+
+async def get_all_user_preferences(
+    session: AsyncSession, user_id: int
+) -> Dict[str, str]:
+    """Get all preferences for a user.
+
+    Args:
+        session: Database session
+        user_id: User ID
+
+    Returns:
+        Dictionary of preference key -> value
+    """
+    statement = select(UserPreference).where(UserPreference.user_id == user_id)
+    results = await session.exec(statement)
+    prefs = results.all()
+    return {p.key: p.value for p in prefs}

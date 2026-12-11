@@ -1,25 +1,39 @@
-"""Who may read and write each setting is what it was before LC2.
+"""Who may read and write each setting is what it was before LC2, or narrower.
 
-docs/roadmap/LIBCVC_INTEGRATION.md section 3: settings are permitted by path
-prefix through ``state_acl``, mapped onto the settings permission codes, and
-nobody may read or write a setting they couldn't before. This asks the old
-functions (tests/legacy_settings.py, over ``globalsettings``) and the new
-shims (over ``state_node``, imported from the same rows) the same questions,
-for every setting in tests/settings_fixture.py (every path the code knows, a
-user-owned one, one that doesn't parse) and for each kind of caller: root, an
-admin, two users (the owner tier), a group admin (the group tier), a caller
-with only the read tiers (as a guest has), and one with no settings codes.
+docs/roadmap/LIBCVC_INTEGRATION.md section 3: nobody may read or write a
+setting they couldn't before. This asks the old functions
+(tests/legacy_settings.py, over ``globalsettings`` and ``userpreference``) and
+the new shims (over ``state_node``, imported from the same rows) the same
+questions, for every setting in tests/settings_fixture.py:
 
-For each: reading it (value or error), whether it exists, listing its parent,
-writing it back, and making a new setting beside it. They must agree, except
-where LC2 means them to differ (``EXPECTED``).
+- every path the code knows that a live database holds, a user-owned one, and
+  one that doesn't parse;
+- the folded ``_fed_*`` settings (the old functions never reached them);
+- known settings no row holds yet;
+- preferences, through the preference functions.
+
+It asks for each kind of caller:
+
+- root;
+- an admin, and a non-admin holding SettingRead and SettingSet;
+- two users (the owner tier) and a group admin (the group tier);
+- a caller with only the read tiers, and a real guest;
+- one with no settings codes, and one signed out.
+
+The questions: reading a setting (value or error), whether it exists, listing
+its parent, writing it back, and making new ones. The answers must agree,
+except where LC2 means them to differ (``_intended``). Of those, only the
+service, root, now reads more: the folded settings, through get_setting too.
 """
 
+import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timezone
 
 import sqlalchemy as sa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sqlmodel import SQLModel
 
 from tests import legacy_settings as old
@@ -28,15 +42,19 @@ from txwtf.core import (
     add_group_permission,
     add_user_to_group,
     create_group,
+    delete_user_preference,
     gen_user,
     get_setting_record,
+    get_user_preference,
     has_setting,
     list_setting,
     register_user,
     set_setting,
+    set_user_preference,
     settings,
     settings_schema,
 )
+from txwtf.core import guests
 from txwtf.core.codes import PermissionCode, PermissionGroups
 from txwtf.core.db import (
     SYSTEM_USER_ID,
@@ -49,37 +67,90 @@ from txwtf.core.errors import PermissionError, TXWTFError
 
 NOW = datetime.now(timezone.utc)
 
-# Where LC2 means the old and new answers to differ. Every other difference is
-# a failure, and every one of these is a narrowing: nothing becomes readable or
-# writable by anyone who couldn't read or write it before.
-EXPECTED = {
-    # The flat _fed_* rows are in the federation tree now, so a listing of it
-    # names them too. (Nobody but the service sees the signing key.)
-    *((c, "list", "federation") for c in ("root", "admin", "alice", "bob", "gadmin")),
-    # Writes are validated: this one's text ("lots") isn't the int it should be.
-    *((c, "write", "media_store.max_grants_per_object") for c in ("root", "admin")),
-    # The owner and group tiers no longer make a secret-named setting.
-    *((c, "write", f"lc2new_{c}.password") for c in ("alice", "bob", "gadmin")),
-}
+CALLERS = (
+    "root",
+    "admin",
+    "setter",
+    "alice",
+    "bob",
+    "gadmin",
+    "reader",
+    "guest",
+    "nocodes",
+    "signed_out",
+)
+# Callers whose codes write any setting (SettingSet), and the owner and group
+# tiers (SettingsSetAsOwner / AsGroup).
+FULL_WRITERS = ("root", "admin", "setter")
+TIERS = ("alice", "bob", "gadmin")
+FLAT = {var for var, _ in fx.FLAT}
+# Known settings no fixture row holds: on a fresh install, or until first set.
+ABSENT_KNOWN = sorted(
+    p
+    for p in settings_schema.known_paths()
+    if p not in {q for q, _ in fx.TREE + fx.UNTYPED}
+    and p not in FLAT
+    and not settings_schema.spec_for(p).secret
+)[:20]
 
 
-def _narrowed(caller, op, path, who):
-    """A user's private retention policy (moved under users.<id>) is now theirs
-    alone, as state_acl's users row says: other callers who could read it as an
-    unowned setting no longer can. (Root still reads it; the sweep runs as root.)"""
-    owner = None
-    segs = path.split(".")
+def _private_owner(path):
     if path.startswith("retention.content.private.u"):
-        owner = int(segs[3][1:])
-    if owner is None or op == "write" or caller == "root":
+        return int(path.split(".")[3][1:])
+    return None
+
+
+def _intended(caller, op, path, who):
+    """Where LC2 means the answers to differ. Each is a narrowing, but root's
+    read of the folded settings."""
+    if op == "list" and path in ("federation", "oidc"):
+        # The folded settings' names are in the federation tree now. (Their
+        # values aren't readable through get_setting, but by the service.)
+        return True
+    if path in FLAT:
+        # Through get_setting, the folded settings' values are the service's
+        # alone, as the old functions never reached them; writing them needs
+        # SettingSet, and the signing key is the service's.
+        if op in ("read", "has"):
+            return True
+        return caller in TIERS or path in settings_schema.SERVICE_ONLY
+    if op == "write":
+        if path == "media_store.max_grants_per_object":
+            return caller in FULL_WRITERS  # "lots" isn't an int: refused
+        if caller in TIERS and (path.endswith(".password") or path in ABSENT_KNOWN):
+            return True  # the tiers make no secret-named or known setting
         return False
-    return who[caller] != owner or path == "retention.content.private"
+    owner = _private_owner(path)
+    if owner is not None or path == settings_schema.PRIVATE_RETENTION:
+        # A user's private retention policy is theirs (and the service's) alone.
+        return caller != "root" and (owner is None or who[caller] != owner)
+    return False
+
+
+def _widening_allowed(caller, op, path):
+    """Where the new answer may show more: root (the service) reads the folded
+    settings through get_setting too, and a listing of federation or oidc names
+    them (their values stay the service's; the old listing had a tree row there
+    only if something had written one beside them)."""
+    if op == "list" and path in ("federation", "oidc"):
+        return True
+    return caller == "root" and path in FLAT and op in ("read", "has")
+
+
+def _value_for(path):
+    """A value of the right type for a known setting."""
+    spec = settings_schema.spec_for(path)
+    if spec.type == "bool":
+        return sorted(spec.words.true)[0]
+    return {"int": "30", "float": "1.5", "decimal": "1", "json": "[]"}.get(
+        spec.type, "v"
+    )
 
 
 def _typed_null(path, val):
-    """The old text of a typed setting with no value ("None", "") reads as None."""
+    """The old text of a nullable setting with no value ("None", "") reads as None."""
     spec = settings_schema.spec_for(path)
-    if spec.type != "str" and val in ("None", ""):
+    if spec.nullable and val in ("None", ""):
         return None
     return val
 
@@ -113,9 +184,17 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
             await conn.run_sync(fx.seed)
         await init_db(self.engine)  # imports the rows into state_node
         await ensure_system_user(self.engine)
-        self.who = {"root": SYSTEM_USER_ID}
+        self.who = {"root": SYSTEM_USER_ID, "signed_out": None}
         async with get_session(self.engine) as s:
-            for name in ("admin", "alice", "bob", "gadmin", "reader", "nocodes"):
+            for name in (
+                "admin",
+                "alice",
+                "bob",
+                "gadmin",
+                "reader",
+                "nocodes",
+                "setter",
+            ):
                 fake = gen_user()
                 user = await register_user(
                     s,
@@ -136,13 +215,42 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
                 s, group.id, self.who["gadmin"], is_group_admin=True
             )
             await add_user_to_group(s, group.id, self.who["alice"])
-            readers = await create_group(s, "readers")
-            await add_group_permission(
-                s,
-                readers.id,
-                [PermissionCode.SettingReadAsOwner, PermissionCode.SettingHasAsOwner],
+            for gname, member, codes in (
+                (
+                    "readers",
+                    "reader",
+                    [
+                        PermissionCode.SettingReadAsOwner,
+                        PermissionCode.SettingHasAsOwner,
+                    ],
+                ),
+                (
+                    "setters",
+                    "setter",
+                    [
+                        PermissionCode.SettingRead,
+                        PermissionCode.SettingHas,
+                        PermissionCode.SettingList,
+                        PermissionCode.SettingSet,
+                    ],
+                ),
+            ):
+                g = await create_group(s, gname)
+                await add_group_permission(s, g.id, codes)
+                await add_user_to_group(s, g.id, self.who[member])
+            key = Ed25519PrivateKey.generate().public_key()
+            raw = key.public_bytes(Encoding.Raw, PublicFormat.Raw)
+            guest = await guests.create_guest(s, guests.b64url_encode(raw))
+            self.who["guest"] = guest.id
+            # Making the guest made the guests group and wrote its id; the old
+            # table gets the same, so both sides hold the same settings.
+            group_id = await get_setting_record(
+                s, "guests", "group_id", check_ownership=False
             )
-            await add_user_to_group(s, readers.id, self.who["reader"])
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                fx.GS.update().where(fx.GS.c.var == "group_id").values(val=group_id.val)
+            )
 
     async def asyncTearDown(self):
         await self.engine.dispose()
@@ -151,12 +259,19 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
     def _paths(self):
         paths = [p for p, _ in fx.TREE + fx.UNTYPED]
         paths += [".".join(segs) for segs, _, _ in fx.OWNED]
-        return paths
+        return paths + sorted(FLAT)
+
+    def _session(self, uid):
+        return get_session(self.engine, user_id=uid)
+
+    def _add(self, diffs, name, op, path, a, b):
+        if a != b:
+            diffs.add((name, op, path, str(a), str(b), _wider(op, a, b)))
 
     async def _compare(self, name, uid, diffs):
         paths = self._paths()
         parents = sorted({p.rpartition(".")[0] for p in paths if "." in p})
-        async with get_session(self.engine, user_id=uid) as s:
+        async with self._session(uid) as s:
             for path in paths:
                 segs = path.split(".")
                 a = await _outcome(old.get_setting_record, s, *segs)
@@ -165,23 +280,21 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
                     a = ("ok", _typed_null(path, a[1].val))
                 if b[0] == "ok":
                     b = ("ok", b[1].val)
-                if a != b:
-                    diffs.add(
-                        (name, "read", path, str(a), str(b), _wider("read", a, b))
-                    )
+                self._add(diffs, name, "read", path, a, b)
                 a = await _outcome(old.has_setting, s, *segs)
                 b = await _outcome(has_setting, s, *segs)
-                if a != b:
-                    diffs.add((name, "has", path, str(a), str(b), _wider("has", a, b)))
+                self._add(diffs, name, "has", path, a, b)
             for parent in parents:
                 segs = parent.split(".")
                 a = await _outcome(old.list_setting, s, *segs)
                 b = await _outcome(list_setting, s, *segs)
                 a = (a[0], sorted(a[1])) if a[0] == "ok" else a
                 b = (b[0], sorted(b[1])) if b[0] == "ok" else b
-                if a != b:
-                    wider = _wider("list", a, b)
-                    diffs.add((name, "list", parent, str(a), str(b), wider))
+                self._add(diffs, name, "list", parent, a, b)
+            for uid_, key, _ in fx.PREFS:
+                a = await _outcome(old.get_user_preference, s, uid_, key)
+                b = await _outcome(get_user_preference, s, uid_, key)
+                self._add(diffs, name, "read", f"pref:{uid_}:{key}", a, b)
 
     async def _compare_writes(self, name, uid, diffs):
         """Write each setting back unchanged, and make new ones beside it. The old
@@ -190,6 +303,9 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
         async with get_session(self.engine, user_id=SYSTEM_USER_ID) as root:
             current = {}
             for path in paths:
+                if path in FLAT:
+                    current[path] = dict(fx.FLAT)[path]
+                    continue
                 rec = await old.get_setting_record(
                     root, *path.split("."), check_ownership=False
                 )
@@ -200,20 +316,33 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
             f"alice_note.lc2_{name}",  # under a user's own setting
             f"lc2new_{name}.password",  # named like a secret
         ]
-        async with get_session(self.engine, user_id=uid) as s:
-            for path in paths + new_paths:
-                segs = path.split(".")
-                value = current.get(path, "v")
+        values = {p: _value_for(p) for p in ABSENT_KNOWN}
+        for path in paths + new_paths + ABSENT_KNOWN:
+            segs = path.split(".")
+            value = current.get(path, values.get(path, "v"))
+            # (For a folded setting, the old set_setting made a tree row beside it.)
+            async with self._session(uid) as s:
                 a = await _outcome(old.set_setting, s, *segs, value)
-                async with get_session(self.engine, user_id=uid) as t:
-                    b = await _outcome(set_setting, t, *segs, value, do_commit=False)
+            async with self._session(uid) as t:
+                b = await _outcome(set_setting, t, *segs, value, do_commit=False)
+                await t.rollback()
+            a = ("ok", None) if a[0] == "ok" else a
+            b = ("ok", None) if b[0] == "ok" else b
+            self._add(diffs, name, "write", path, a, b)
+        for uid_, key, value in fx.PREFS:
+            for fn_old, fn_new, op, args in (
+                (old.set_user_preference, set_user_preference, "write", (value,)),
+                (old.delete_user_preference, delete_user_preference, "delete", ()),
+            ):
+                async with self._session(uid) as s:
+                    a = await _outcome(fn_old, s, uid_, key, *args, do_commit=False)
+                    await s.rollback()
+                async with self._session(uid) as t:
+                    b = await _outcome(fn_new, t, uid_, key, *args, do_commit=False)
                     await t.rollback()
                 a = ("ok", None) if a[0] == "ok" else a
                 b = ("ok", None) if b[0] == "ok" else b
-                if a != b:
-                    diffs.add(
-                        (name, "write", path, str(a), str(b), _wider("write", a, b))
-                    )
+                self._add(diffs, name, op, f"pref:{uid_}:{key}", a, b)
 
     async def _check(self, name, writes):
         diffs = set()
@@ -221,30 +350,23 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
             await self._compare_writes(name, self.who[name], diffs)
         else:
             await self._compare(name, self.who[name], diffs)
-        # Nothing is readable or writable where it wasn't, but the federation
-        # listing's flat names (whose values _fed_get reads unchecked).
-        widened = {d[:5] for d in diffs if d[5] and d[:3] not in EXPECTED}
+        widened = {d[:5] for d in diffs if d[5] and not _widening_allowed(*d[:3])}
         self.assertEqual(widened, set(), "readable or writable where it wasn't")
-        got = {d[:3] for d in diffs if not _narrowed(*d[:3], self.who)}
-        expected = {e for e in EXPECTED if e[0] == name}
-        if writes:
-            expected = {e for e in expected if e[1] == "write"}
-        else:
-            expected = {e for e in expected if e[1] != "write"}
-        self.assertEqual(got, expected, "\n".join(str(d[:5]) for d in sorted(diffs)))
+        unexpected = {d[:5] for d in diffs if not _intended(*d[:3], self.who)}
+        self.assertEqual(unexpected, set())
 
     async def test_the_owner_tier_reads_no_secret(self):
         # The flat signing keys too, now that they're in the tree.
-        async with get_session(self.engine, user_id=self.who["alice"]) as s:
+        async with self._session(self.who["alice"]) as s:
             for path in fx.SECRETS:
                 with self.assertRaises(TXWTFError, msg=path):
                     await get_setting_record(s, *path.split("."))
                 self.assertFalse(await has_setting(s, *path.split(".")), path)
 
     async def test_the_owner_tier_cant_make_a_known_secret_setting(self):
-        """Where LC2 narrows access: an owner-tier caller could make a known secret
-        setting that didn't exist yet (it became theirs, and the code read it
-        unchecked). Only SettingSet may write one now."""
+        """An owner-tier caller could make a known secret setting that didn't exist
+        yet (it became theirs, and the code read it unchecked). Only SettingSet
+        may write one now."""
         async with self.engine.begin() as conn:
             await conn.execute(
                 sa.text("DELETE FROM state_node WHERE path = 'square.access_token'")
@@ -253,15 +375,58 @@ class TestSettingsAccess(unittest.IsolatedAsyncioTestCase):
                 sa.text("DELETE FROM globalsettings WHERE var = 'access_token'")
             )
         settings.forget(self.engine)
-        async with get_session(self.engine, user_id=self.who["alice"]) as s:
+        async with self._session(self.who["alice"]) as s:
             await old.set_setting(s, "square", "access_token", "mine")
             with self.assertRaises(PermissionError):
                 await set_setting(s, "square", "access_token", "mine", do_commit=False)
-        async with get_session(self.engine, user_id=self.who["admin"]) as s:
+        async with self._session(self.who["admin"]) as s:
             await set_setting(s, "square", "access_token", "admins", do_commit=False)
 
+    async def test_the_tiers_cant_make_a_setting_tx_wtf_knows(self):
+        """With no row yet, a known setting was the tiers' to make (and the code
+        then read it as the system's): an owner-tier caller could set who new
+        sign-ups' group is. Now only SettingSet makes one."""
+        for path in ("groups.default_group", "federation.auth_default_groups"):
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    sa.text("DELETE FROM state_node WHERE path = :p"), {"p": path}
+                )
+            settings.forget(self.engine)
+            async with self._session(self.who["alice"]) as s:
+                with self.assertRaises(PermissionError, msg=path):
+                    await set_setting(s, *path.split("."), "admin", do_commit=False)
+            async with self._session(self.who["setter"]) as s:
+                await set_setting(s, *path.split("."), "user", do_commit=False)
+        # An unknown setting is still the tiers' to make, and theirs.
+        async with self._session(self.who["alice"]) as s:
+            rec = await set_setting(s, "ui", "feed_density", "compact")
+        self.assertEqual(rec.user_id, self.who["alice"])
 
-CALLERS = ("root", "admin", "alice", "bob", "gadmin", "reader", "nocodes")
+
+async def _two_tiers_making_one_setting_at_once(self):
+    """Two owner-tier users make the same new setting at once: one makes it
+    (theirs); the other's write is refused, not taken as a change to the
+    first's."""
+
+    async def make(name):
+        async with self._session(self.who[name]) as s:
+            return name, await _outcome(set_setting, s, "ui", "race", name)
+
+    results = await asyncio.gather(make("alice"), make("bob"))
+    made = [name for name, r in results if r[0] == "ok"]
+    self.assertEqual(len(made), 1, results)
+    async with self.engine.connect() as conn:
+        owner, value = (
+            await conn.execute(
+                sa.text("SELECT owner_id, value FROM state_node WHERE path = 'ui.race'")
+            )
+        ).one()
+    self.assertEqual((value, owner), (made[0], self.who[made[0]]))
+
+
+TestSettingsAccess.test_two_tiers_making_one_setting_at_once = (
+    _two_tiers_making_one_setting_at_once
+)
 
 
 def _make(name, writes):

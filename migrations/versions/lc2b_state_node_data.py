@@ -15,9 +15,11 @@ LC2 of docs/roadmap/LIBCVC_INTEGRATION.md (section 3). Runs
   JSON lists; JSON, decimals and datetimes checked), flags the secrets;
 - and gives ``state_acl`` its first rows.
 
-It does nothing if ``state_node`` already has rows: the backend fills an empty
-one from the old tables when it starts (the production script starts it
-before it runs ``alembic upgrade``). The old tables stay, read-only, for one
+On MySQL it first makes the key columns compare byte for byte
+(``utf8mb4_bin``). The import does nothing if ``state_node`` already has rows:
+a backend that starts before ``alembic upgrade`` (the production script's
+order) fills an empty one from the old tables, but only on a database that
+hasn't run this revision (``txwtf.core.settings.prepare``). The old tables stay, read-only, for one
 release; the downgrade empties the new ones, and the old code reads the old
 tables as they were when this ran.
 
@@ -43,7 +45,16 @@ logger = logging.getLogger("alembic.runtime.migration")
 def upgrade() -> None:
     from txwtf.core.settings_import import import_legacy
 
-    report = import_legacy(op.get_bind())
+    bind = op.get_bind()
+    if bind.dialect.name in ("mysql", "mariadb"):
+        # Paths compare byte for byte, as on PostgreSQL and SQLite: MySQL's
+        # default collation would make "Theme" and "theme" one key.
+        for table, column in (("state_node", "path"), ("state_acl", "prefix")):
+            op.execute(
+                f"ALTER TABLE {table} MODIFY {column} VARCHAR(768) "
+                "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
+            )
+    report = import_legacy(bind)
     logger.info("lc2b: %s", report.summary())
 
 

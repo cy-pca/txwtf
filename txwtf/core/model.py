@@ -8,6 +8,7 @@ import uuid
 from pydantic import EmailStr
 
 from sqlmodel import SQLModel, Column, Field
+from sqlalchemy.dialects import mysql as mysql_types
 from sqlalchemy import text as sa_text
 from sqlalchemy import (
     BigInteger,
@@ -523,6 +524,13 @@ class UserPreference(SystemObject, table=True):
     __table_args__ = (UniqueConstraint("user_id", "key", name="uix_user_preference"),)
 
 
+# A settings path: 768 characters (MySQL's limit for a utf8mb4 key), compared
+# byte for byte everywhere (MySQL's default collation ignores case and accents).
+_PATH = String(768).with_variant(
+    mysql_types.VARCHAR(768, collation="utf8mb4_bin"), "mysql", "mariadb"
+)
+
+
 class StateNode(SQLModel, table=True):
     """One setting on TX.WTF's state tree, keyed by its dotted path.
 
@@ -541,7 +549,7 @@ class StateNode(SQLModel, table=True):
 
     __tablename__ = "state_node"
 
-    path: str = Field(sa_type=String(768), max_length=768, primary_key=True)
+    path: str = Field(sa_type=_PATH, max_length=768, primary_key=True)
     value: Optional[str] = Field(default=None, sa_type=Text())
     type: str = Field(default="str", sa_type=String(16), max_length=16)
     secret: bool = Field(
@@ -572,7 +580,7 @@ class StateAcl(SQLModel, table=True):
 
     __tablename__ = "state_acl"
 
-    prefix: str = Field(sa_type=String(768), max_length=768, primary_key=True)
+    prefix: str = Field(sa_type=_PATH, max_length=768, primary_key=True)
     read_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
     write_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
 

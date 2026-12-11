@@ -8,7 +8,11 @@ module holds it in memory as a tree, typed, and writes through to it.
   ``get_bool`` and the rest parse by each node's ``type``. A session sees its
   own writes before it commits them.
 - **Writes** are validated (``settings_schema.encode``) and written to
-  ``state_node`` in the caller's transaction with ``rev + 1``. When it commits,
+  ``state_node`` in the caller's transaction with ``rev + 1``. What a write
+  does is decided from the table's row, read under a lock, not from the tree,
+  which may be behind another worker's write. A delete leaves a tombstone, so a
+  path's rev only goes up. A session's writes are pending per transaction (a
+  savepoint's rollback drops its own). When it commits,
   they apply to the tree and a ``{path, rev}`` event (``system.setting_changed``)
   goes on the bus as ``internal.settings.changed``, which no WebSocket reaches, so every
   other worker reads the node again. A worker that sees a rev it skipped
@@ -17,6 +21,10 @@ module holds it in memory as a tree, typed, and writes through to it.
   event the bus lost.
 - **At start** (``start``), the whole table is loaded, the tree is mirrored
   into ``txwtf.cvc.tree()``, and the worker listens on the bus.
+- **A read that misses** asks the table if it's of a secret, or an internal
+  read with no default of a setting TX.WTF knows (``_read_through``): code that
+  finds no signing key or guests group makes one. Other reads with a default
+  take the tree's answer, as the per-request ones do.
 - **Secrets never enter the tree.** Their rows stay in ``state_node`` with
   ``secret`` set; ``get_secret`` reads one from the table, and the tree holds
   ``<path>.set`` (true when it has a value), so an admin screen can say so.
@@ -70,6 +78,7 @@ RECONCILE_SECONDS = float(os.environ.get("TXWTF_SETTINGS_RECONCILE_SECONDS", "30
 FULL_RELOAD_TICKS = 20
 
 _PENDING = "txwtf.settings.pending"
+_PRINCIPALS = "txwtf.settings.principals"
 # The relay's own namespaces (no client is sent them, and a program mustn't write
 # them) and the one server.ari publishes: settings stay out of these in the mirror.
 _TREE_RESERVED = frozenset(
@@ -97,7 +106,10 @@ class Node:
 
 
 def _node_from_row(r) -> Node:
-    secret = bool(r.secret)
+    if r.type == schema.GONE:  # a deleted setting's tombstone
+        return Node(r.path, None, schema.GONE, rev=int(r.rev or 0), deleted=True)
+    # A path named like a secret is one, even if its row wasn't flagged.
+    secret = bool(r.secret) or schema.is_secret(r.path)
     return Node(
         path=r.path,
         value=None if secret else r.value,
@@ -139,6 +151,7 @@ class Store:
         # Weakly: the store is the value of a weak map keyed by the engine.
         self._engine = weakref.ref(engine)
         self.nodes: Dict[str, Node] = {}
+        self.gone: Dict[str, int] = {}  # a deleted path -> its tombstone's rev
         # path -> how many nodes are at or below it; a path with a count is in the
         # tree, with or without a node of its own (its children's parent).
         self._under: Dict[str, int] = {}
@@ -185,29 +198,47 @@ class Store:
     def _put(self, node: Node) -> None:
         old = self.nodes.get(node.path)
         self.nodes[node.path] = node
+        self.gone.pop(node.path, None)
         if old is None:
             self._link(node.path)
         self._mirror(node)
 
-    def _drop(self, path: str) -> None:
+    def _drop(self, path: str, rev: Optional[int] = None) -> None:
+        """Take ``path`` out; with ``rev``, remember its tombstone."""
         old = self.nodes.pop(path, None)
+        if rev is None:
+            self.gone.pop(path, None)
+        else:
+            self.gone[path] = rev
         if old is not None:
             self._unlink(path)
             self._mirror_gone(old)
 
+    def rev(self, path: str) -> int:
+        """The rev this store holds for ``path``: its node's or its tombstone's."""
+        n = self.nodes.get(path)
+        return n.rev if n is not None else self.gone.get(path, 0)
+
+    def _merge(self, n: Node) -> None:
+        """Take ``n``, a row read from the table, unless this store already holds a
+        later rev of its path (a commit it applied while the read was going)."""
+        if n.rev < self.rev(n.path):
+            return
+        if n.deleted:
+            self._drop(n.path, n.rev)
+        elif self.nodes.get(n.path) != n:
+            self._put(n)
+
     def _replace_all(self, nodes: Iterable[Node], keep_since: Optional[int]) -> None:
-        """Make the store ``nodes``, except a node a commit applied after
-        ``keep_since`` (a read that started before that commit can't know it)."""
+        """Make the store ``nodes``, merged by rev. A path the read didn't see
+        stays if a commit applied it after ``keep_since`` (the read began before
+        that commit)."""
         fresh = {n.path: n for n in nodes}
-        for path in list(self.nodes):
+        for path in list(self.nodes) + list(self.gone):
             if path not in fresh and not self._kept(path, keep_since):
                 self._drop(path)
-        for path, n in fresh.items():
-            if self._kept(path, keep_since):
-                continue
-            old = self.nodes.get(path)
-            if old != n:
-                self._put(n)
+        for n in fresh.values():
+            self._merge(n)
 
     def _kept(self, path: str, keep_since: Optional[int]) -> bool:
         return keep_since is not None and self._touched.get(path, -1) > keep_since
@@ -346,14 +377,11 @@ class Store:
             row = (
                 await conn.execute(_select_nodes().where(STATE_NODE.c.path == path))
             ).first()
-        if self._kept(path, since):
-            return
         if row is None:
-            self._drop(path)
+            if not self._kept(path, since):
+                self._drop(path)
         else:
-            n = _node_from_row(row)
-            if self.nodes.get(path) != n:
-                self._put(n)
+            self._merge(_node_from_row(row))
 
     async def reload(self, prefix: str = "") -> None:
         """Read ``prefix``'s subtree (the whole table for "") again."""
@@ -372,12 +400,14 @@ class Store:
         async with self.engine.connect() as conn:
             rows = (await conn.execute(q)).all()
         fresh = {r.path: _node_from_row(r) for r in rows}
-        for path in [p for p in self.nodes if schema.under(p, prefix)]:
+        local = [
+            p for p in list(self.nodes) + list(self.gone) if schema.under(p, prefix)
+        ]
+        for path in local:
             if path not in fresh and not self._kept(path, since):
                 self._drop(path)
-        for path, n in fresh.items():
-            if not self._kept(path, since) and self.nodes.get(path) != n:
-                self._put(n)
+        for n in fresh.values():
+            self._merge(n)
 
     # -- changes --
 
@@ -385,13 +415,12 @@ class Store:
         """Apply committed changes. A node that is already at the same or a later
         rev here (another commit came first) is left as it is."""
         for n in changes:
-            cur = self.nodes.get(n.path)
-            if cur is not None and cur.rev > n.rev:
+            if self.rev(n.path) > n.rev:
                 continue
             self._seq += 1
             self._touched[n.path] = self._seq
             if n.deleted:
-                self._drop(n.path)
+                self._drop(n.path, n.rev)
             else:
                 self._put(replace(n, deleted=False))
 
@@ -404,8 +433,7 @@ class Store:
             schema.split(path)
         except ValueError:
             return
-        cur = self.nodes.get(path)
-        have = cur.rev if cur is not None else 0
+        have = self.rev(path)
         if rev <= have:
             return
         try:
@@ -434,15 +462,16 @@ class Store:
                     )
                 )
             ).one()
-        return int(count) == len(self.nodes) and int(total) == sum(
-            n.rev for n in self.nodes.values()
-        )
+        held = sum(n.rev for n in self.nodes.values()) + sum(self.gone.values())
+        return int(count) == len(self.nodes) + len(self.gone) and int(total) == held
 
     # -- the libcvc tree --
 
     def _mirror(self, n: Node) -> None:
         tree = self.tree
-        if tree is None or n.path.split(".", 1)[0] in _TREE_RESERVED:
+        root = n.path.split(".", 1)[0]
+        # Users' own data stays out until LC3 scopes reads (host.read_scope).
+        if tree is None or root in _TREE_RESERVED or root == schema.USERS:
             return
         try:
             if n.secret:
@@ -547,6 +576,7 @@ def forget(engine) -> None:
             db is not None and _database(other) == db
         ):
             s.nodes.clear()
+            s.gone.clear()
             s._under.clear()
             s._kids.clear()
             s._touched.clear()
@@ -556,12 +586,27 @@ def forget(engine) -> None:
 # -- a session's uncommitted changes -----------------------------------------------------
 
 
-def _pending(session, s: Store) -> Dict[str, Node]:
+def _txn(session):
+    """The innermost transaction ``session`` is in: a write belongs to it."""
+    ss = session.sync_session
+    return ss.get_nested_transaction() or ss.get_transaction()
+
+
+def _pending(session, s: Store) -> Dict[str, List[Tuple[Node, Any, bool]]]:
+    """A session's uncommitted changes to ``s``: each path's writes, in order, with
+    the transaction each was made in and whether it changed the row."""
     return session.info.setdefault(_PENDING, {}).setdefault(s, {})
 
 
+def _note_pending(session, s: Store, node: Node, changed: bool) -> None:
+    _pending(session, s).setdefault(node.path, []).append(
+        (node, _txn(session), changed)
+    )
+
+
 def _pending_view(session, s: Store) -> Dict[str, Node]:
-    return session.info.get(_PENDING, {}).get(s, {})
+    stacks = session.info.get(_PENDING, {}).get(s, {})
+    return {p: st[-1][0] for p, st in stacks.items() if st}
 
 
 def view(session, s: Store, path: str) -> Optional[Node]:
@@ -633,24 +678,69 @@ def _after_commit(sync_session) -> None:
     if not pending:
         return
     events: List[Tuple[str, int]] = []
-    for s, changes in pending.items():
-        nodes = list(changes.values())
+    for s, stacks in pending.items():
+        nodes = [st[-1][0] for st in stacks.values() if st]
         s.apply(nodes)
         for peer in _peers(s):
             if peer.loaded:
                 peer.apply(nodes)
-        events += [(n.path, n.rev) for n in nodes]
+        events += [
+            (st[-1][0].path, st[-1][0].rev)
+            for st in stacks.values()
+            if st and any(changed for _, _, changed in st)
+        ]
     _announce(events)
 
 
-@event.listens_for(_OrmSession, "after_rollback")
-def _after_rollback(sync_session) -> None:
-    sync_session.info.pop(_PENDING, None)
+def _within(txn, ancestor) -> bool:
+    while txn is not None:
+        if txn is ancestor:
+            return True
+        txn = txn.parent
+    return False
 
 
 @event.listens_for(_OrmSession, "after_soft_rollback")
 def _after_soft_rollback(sync_session, previous_transaction) -> None:
-    sync_session.info.pop(_PENDING, None)
+    """A rollback drops the changes made in the transaction it ended: a savepoint's
+    own, or, for the whole transaction, all of them."""
+    pending = sync_session.info.get(_PENDING)
+    if not pending:
+        return
+    if not previous_transaction.nested:
+        sync_session.info.pop(_PENDING, None)
+        return
+    for stacks in pending.values():
+        for path in list(stacks):
+            kept = [e for e in stacks[path] if not _within(e[1], previous_transaction)]
+            if kept:
+                stacks[path] = kept
+            else:
+                del stacks[path]
+
+
+@event.listens_for(_OrmSession, "after_transaction_end")
+def _after_transaction_end(sync_session, transaction) -> None:
+    """The session's transaction is over, however it ended (a close, too): nothing
+    of it is pending any more, and its caller's permissions may since change."""
+    if transaction.parent is None:
+        sync_session.info.pop(_PENDING, None)
+        sync_session.info.pop(_PRINCIPALS, None)
+
+
+@event.listens_for(_OrmSession, "after_flush")
+def _after_flush(sync_session, flush_context) -> None:
+    """A flushed change to users, groups or their permissions: ask again."""
+    if _PRINCIPALS not in sync_session.info:
+        return
+    from txwtf.core.model import Group, GroupAssociation, GroupPermission, User
+
+    kinds = (User, Group, GroupAssociation, GroupPermission)
+    changed = (
+        list(sync_session.new) + list(sync_session.dirty) + list(sync_session.deleted)
+    )
+    if any(isinstance(o, kinds) for o in changed):
+        sync_session.info.pop(_PRINCIPALS, None)
 
 
 # -- the bus -------------------------------------------------------------------------
@@ -799,15 +889,26 @@ class Principal:
 async def principal(session) -> Principal:
     """Who ``session`` acts for and the codes they hold, decided as
     ``txwtf.core.authorize_database_session`` decides them."""
-    from txwtf.core import _get_groups, _get_users_permissions, _real_user_count
-    from txwtf.core.model import User
-    from sqlmodel import select
-
     if not hasattr(session, "__user_id") or getattr(session, "__user_id") is None:
         return Principal(None, frozenset())
     uid = getattr(session, "__user_id")
     if uid == 0:
         return Principal(0, ALL)
+    # Asked once a transaction (password_check alone asks nine times), and again
+    # after the session changes a user, group or permission.
+    cache = session.info.setdefault(_PRINCIPALS, {})
+    if uid in cache:
+        return cache[uid]
+    who = await _principal(session, uid)
+    cache[uid] = who
+    return who
+
+
+async def _principal(session, uid: int) -> Principal:
+    from txwtf.core import _get_groups, _get_users_permissions, _real_user_count
+    from txwtf.core.model import User
+    from sqlmodel import select
+
     user = (await session.exec(select(User).where(User.id == uid))).first()
     if user is not None and user.is_admin:
         return Principal(uid, ALL)
@@ -941,11 +1042,15 @@ def _modify_denied() -> PermissionError:
     )
 
 
-async def _check_write(session, s: Store, who: Principal, path: str) -> Grant:
-    """The old write check: SettingSet writes anything; the owner and group tiers
-    make new settings (theirs) and change their own (or a group member's).
-    They never write a secret now, new or not. state_acl decides the paths it
-    governs."""
+async def _check_write(session, s: Store, who: Principal, path: str, row) -> Grant:
+    """The old write check, against ``row``: the table's row for ``path``, read
+    under a lock (``_locked_row``), not the tree, which may be behind.
+
+    SettingSet writes anything. The owner and group tiers change their own
+    settings (or a group member's), and make new ones (theirs), but not a
+    setting TX.WTF knows, which it reads as the system's, nor a secret.
+    state_acl decides the paths it governs.
+    """
     if acl_governed(path):
         if acl_allows(s, who, path, "write"):
             return Grant(full=True)
@@ -957,11 +1062,12 @@ async def _check_write(session, s: Store, who: Principal, path: str) -> Grant:
         return g
     if schema.is_secret(path):
         raise _modify_denied()
-    n = view(session, s, path)
-    if n is None and not exists(session, s, path):
-        return g  # a new node, which will be the caller's
-    owner = n.owner_id if n is not None else None
-    if owner is not None and await _tier_allows(session, who, g, owner):
+    live = _live(row)
+    if live is None:
+        if schema.is_known(path) or exists(session, s, path):
+            raise _modify_denied()  # the system's, or a parent of others
+        return g  # a new setting, which will be the caller's
+    if live.owner_id is not None and await _tier_allows(session, who, g, live.owner_id):
         return g
     raise _modify_denied()
 
@@ -969,11 +1075,52 @@ async def _check_write(session, s: Store, who: Principal, path: str) -> Grant:
 # -- writing ---------------------------------------------------------------------------
 
 _KEEP = object()
+_LOCKING = ("postgresql", "mysql", "mariadb")
 
 
-async def _upsert(session, row: Dict[str, Any]) -> Tuple[int, Optional[int]]:
-    """Insert or update ``row`` in the caller's transaction; returns its new rev
-    and its owner (an existing row keeps its own)."""
+def _live(row):
+    """``row``, unless it's missing or a tombstone."""
+    return row if row is not None and row.type != schema.GONE else None
+
+
+def _row_select(path: str):
+    t = STATE_NODE
+    return sa.select(
+        t.c.path,
+        t.c.value,
+        t.c.type,
+        t.c.secret,
+        t.c.owner_id,
+        t.c.rev,
+        t.c.modified_time,
+        t.c.modified_by,
+    ).where(t.c.path == path)
+
+
+async def _locked_row(session, path: str):
+    """The table's row for ``path``, locked for the rest of the caller's
+    transaction where the database locks rows (SQLite has one writer)."""
+    stmt = _row_select(path)
+    if session.get_bind().dialect.name in _LOCKING:
+        stmt = stmt.with_for_update()
+    return await _guarded(path, session.execute(stmt), lambda r: r.first())
+
+
+async def _guarded(path: str, pending, take):
+    """Run a statement; a database error is re-raised outside its handler, as
+    SQLAlchemy's quotes the statement's parameters (a secret's value is one)."""
+    failure = None
+    try:
+        result = await pending
+        return take(result)
+    except sa.exc.StatementError as e:
+        failure = _failure(e)
+    raise _write_failed(path, failure)
+
+
+async def _insert_new(session, row: Dict[str, Any]) -> bool:
+    """Insert ``row`` at rev 1 unless the path has a row (a concurrent writer made
+    it first); returns whether it did."""
     t = STATE_NODE
     dialect = session.get_bind().dialect.name
     if dialect in ("postgresql", "sqlite"):
@@ -981,41 +1128,50 @@ async def _upsert(session, row: Dict[str, Any]) -> Tuple[int, Optional[int]]:
             from sqlalchemy.dialects.postgresql import insert
         else:
             from sqlalchemy.dialects.sqlite import insert
-        ins = insert(t).values(**row, rev=1)
-        set_ = {
-            "value": ins.excluded.value,
-            "type": ins.excluded.type,
-            "secret": ins.excluded.secret,
-            "rev": t.c.rev + 1,
-            "modified_time": ins.excluded.modified_time,
-            "modified_by": ins.excluded.modified_by,
-        }
-        stmt = ins.on_conflict_do_update(index_elements=["path"], set_=set_).returning(
-            t.c.rev, t.c.owner_id
+        stmt = (
+            insert(t).values(**row, rev=1).on_conflict_do_nothing().returning(t.c.rev)
         )
-        rev, owner = (await session.execute(stmt)).one()
-        return int(rev), owner
-    res = await session.execute(
-        t.update()
-        .where(t.c.path == row["path"])
-        .values(
-            value=row["value"],
-            type=row["type"],
-            secret=row["secret"],
-            rev=t.c.rev + 1,
-            modified_time=row["modified_time"],
-            modified_by=row["modified_by"],
-        )
+        rev = await _guarded(row["path"], session.execute(stmt), lambda r: r.scalar())
+        return rev is not None
+    stmt = t.insert().values(**row, rev=1)
+    if dialect in ("mysql", "mariadb"):
+        stmt = stmt.prefix_with("IGNORE")
+    count = await _guarded(row["path"], session.execute(stmt), lambda r: r.rowcount)
+    return bool(count)
+
+
+async def _store_row(session, path: str, row, new: Dict[str, Any], creating=False):
+    """Write ``new`` over ``row`` (the locked row, or None): returns the stored
+    (rev, owner_id, changed). An unchanged value isn't written; a missing row is
+    inserted, or, if a concurrent writer got there first, updated as theirs.
+    A tombstone continues its rev. With ``creating`` (an owner or group tier
+    making a setting), losing that race refuses the write instead."""
+    t = STATE_NODE
+    if row is None:
+        if await _insert_new(session, {**new, "path": path}):
+            return 1, new["owner_id"], True
+        if creating:
+            raise _modify_denied()
+        row = await _locked_row(session, path)
+    live = _live(row)
+    if (
+        live is not None
+        and live.value == new["value"]
+        and live.type == new["type"]
+        and bool(live.secret) == new["secret"]
+    ):
+        return int(live.rev), live.owner_id, False
+    values = {k: v for k, v in new.items() if k != "owner_id"}
+    owner = live.owner_id if live is not None else new["owner_id"]
+    values["owner_id"] = owner
+    await _guarded(
+        path,
+        session.execute(
+            t.update().where(t.c.path == path).values(**values, rev=t.c.rev + 1)
+        ),
+        lambda r: r,
     )
-    if res.rowcount:
-        rev, owner = (
-            await session.execute(
-                sa.select(t.c.rev, t.c.owner_id).where(t.c.path == row["path"])
-            )
-        ).one()
-        return int(rev), owner
-    await session.execute(t.insert().values(**row, rev=1))
-    return 1, row["owner_id"]
+    return int(row.rev) + 1, owner, True
 
 
 def _failure(e: Exception) -> str:
@@ -1024,8 +1180,6 @@ def _failure(e: Exception) -> str:
 
 
 def _write_failed(path: str, failure: str) -> SettingsError:
-    """A database error, re-raised outside its handler: SQLAlchemy's quotes the
-    statement's parameters, and a secret's value is one of them."""
     return SettingsError(
         ErrorCode.InvalidInput, f"{path}: the database refused the write ({failure})"
     )
@@ -1033,6 +1187,9 @@ def _write_failed(path: str, failure: str) -> SettingsError:
 
 def _session_user(session) -> Optional[int]:
     return getattr(session, "__user_id", None)
+
+
+_UNREAD = object()
 
 
 async def write(
@@ -1046,16 +1203,27 @@ async def write(
     legacy: Optional[str] = None,
     commit: bool = False,
     s: Optional[Store] = None,
+    row: Any = _UNREAD,
+    creating: bool = False,
 ) -> Node:
     """Write ``value`` at ``path`` in ``session``'s transaction. No permission
-    check: callers check (``can_write``) or are the system. The type is ``type``,
-    else the node's own if it has one other than str, else the known spec's.
-    Raises SettingsError (InvalidInput) for a value that isn't that type."""
-    schema.split(path)
+    check: callers check (``can_write``) or are the system. The decision is the
+    table's, under a lock on the row (``row`` if the caller locked it): the tree
+    may be behind another worker's write.
+
+    The type is ``type``, else the node's own if it has one other than str, else
+    the known spec's. Raises SettingsError (InvalidInput) for a value that isn't
+    that type. A new node's owner is ``owner_id``; an existing one keeps its own."""
+    try:
+        schema.split(path)
+    except ValueError as e:
+        raise SettingsError(ErrorCode.InvalidInput, str(e)) from None
     s = s or await loaded(session)
+    if row is _UNREAD:
+        row = await _locked_row(session, path)
+    live = _live(row)
     spec = schema.spec_for(path)
-    cur = view(session, s, path)
-    t = type or (spec.type if spec.type != "str" else (cur.type if cur else "str"))
+    t = type or (spec.type if spec.type != "str" else (live.type if live else "str"))
     try:
         if t == spec.type:
             text = schema.encode(
@@ -1072,37 +1240,22 @@ async def write(
     is_secret = (
         bool(secret)
         if secret is not None
-        else (spec.secret or (cur.secret if cur else False))
+        else (spec.secret or bool(live is not None and live.secret))
     )
-    owner = (cur.owner_id if cur else None) if owner_id is _KEEP else owner_id
-    if (
-        cur is not None
-        and cur.type == t
-        and cur.secret == is_secret
-        and cur.owner_id == owner
-        and not is_secret
-        and cur.value == text
-    ):
-        return cur  # unchanged: no write, as before
     now = datetime.now(timezone.utc)
-    row = {
-        "path": path,
+    new = {
         "value": text,
         "type": t,
         "secret": is_secret,
-        "owner_id": owner,
+        "owner_id": None if owner_id is _KEEP else owner_id,
         "modified_time": now,
         "modified_by": _session_user(session),
     }
-    # A node's owner is set when it's made: an existing row (even one this worker
-    # hasn't seen yet) keeps its own.
-    failure = None
-    try:
-        rev, owner = await _upsert(session, row)
-    except sa.exc.StatementError as e:
-        failure = _failure(e)
-    if failure is not None:
-        raise _write_failed(path, failure)
+    rev, owner, changed = await _store_row(session, path, row, new, creating)
+    if changed:
+        when, by = now, new["modified_by"]
+    else:  # as the table has it; the tree may not have caught up with it
+        when, by = row.modified_time, row.modified_by
     node = Node(
         path=path,
         value=None if is_secret else text,
@@ -1110,11 +1263,11 @@ async def write(
         secret=is_secret,
         owner_id=owner,
         rev=rev,
-        modified_time=now,
-        modified_by=row["modified_by"],
+        modified_time=when,
+        modified_by=by,
         secret_set=bool(is_secret and text),
     )
-    _pending(session, s)[path] = node
+    _note_pending(session, s, node, changed)
     if commit:
         await session.commit()
     return node
@@ -1122,24 +1275,40 @@ async def write(
 
 async def delete(session, path: str, *, commit: bool = False) -> bool:
     """Delete the node at ``path`` (not its children) in ``session``'s transaction;
-    returns whether there was one."""
+    returns whether there was one. The row stays as a tombstone (type ``gone``,
+    no value), so a later write to the path goes on from its rev."""
     s = await loaded(session)
-    cur = view(session, s, path)
-    stmt = STATE_NODE.delete().where(STATE_NODE.c.path == path)
-    failure = rev = None
     try:
-        if session.get_bind().dialect.name in ("postgresql", "sqlite"):
-            rev = (await session.execute(stmt.returning(STATE_NODE.c.rev))).scalar()
-        elif (await session.execute(stmt)).rowcount:
-            rev = cur.rev if cur else 0
-    except sa.exc.StatementError as e:
-        failure = _failure(e)
-    if failure is not None:
-        raise _write_failed(path, failure)
-    if rev is None:
+        schema.split(path)
+    except ValueError:
         return False
-    _pending(session, s)[path] = Node(
-        path=path, value=None, rev=int(rev or 0) + 1, deleted=True
+    row = _live(await _locked_row(session, path))
+    if row is None:
+        return False
+    t = STATE_NODE
+    await _guarded(
+        path,
+        session.execute(
+            t.update()
+            .where(t.c.path == path)
+            .values(
+                value=None,
+                type=schema.GONE,
+                secret=False,
+                rev=t.c.rev + 1,
+                modified_time=datetime.now(timezone.utc),
+                modified_by=_session_user(session),
+            )
+        ),
+        lambda r: r,
+    )
+    _note_pending(
+        session,
+        s,
+        Node(
+            path=path, value=None, type=schema.GONE, rev=int(row.rev) + 1, deleted=True
+        ),
+        True,
     )
     if commit:
         await session.commit()
@@ -1258,6 +1427,36 @@ def _record(n: Optional[Node], path: str, val: Optional[str]) -> SettingRecord:
     )
 
 
+def _read_through(path: str, internal: bool, defaulted: bool) -> bool:
+    """Whether a read that misses in the tree asks the table. The tree may be
+    behind another worker's write, and code that finds no key makes one: a
+    secret always asks, and so does an internal read of a setting TX.WTF knows
+    when it has no default (guests.group_id, say). A read with a default (the
+    per-request ones) takes the tree's answer."""
+    if schema.spec_for(path).secret:
+        return True
+    return internal and not defaulted and schema.is_known(path)
+
+
+async def _row_node(session, s: Store, path: str) -> Optional[Node]:
+    """The table's node at ``path`` (read in ``session``), which the store takes
+    too if it's newer than what it holds; None if there's none."""
+    row = (
+        await session.execute(_select_nodes().where(STATE_NODE.c.path == path))
+    ).first()
+    if row is None:
+        return None
+    n = _node_from_row(row)
+    s._merge(n)
+    return None if n.deleted else n
+
+
+def _flat_hidden(who: Principal, path: str) -> bool:
+    """The folded _fed_* settings' values were never reachable through
+    get_setting: only the service reads them there."""
+    return path in schema.FLAT_PATHS and who.user_id != 0
+
+
 async def legacy_get(
     session,
     path: str,
@@ -1272,6 +1471,9 @@ async def legacy_get(
     SettingDoesntExist (named ``shown``), or with ``create`` is ``str(default)``,
     which is no longer written."""
     s = await loaded(session)
+    n = view(session, s, path)
+    if n is None and _read_through(path, not check, create):
+        n = await _row_node(session, s, path)
     if check:
         who = await principal(session)
         if not _legacy_entitled(s, who, path, "read"):
@@ -1283,7 +1485,8 @@ async def legacy_get(
         except SettingsError:
             if not create:
                 raise SettingsError(ErrorCode.SettingDoesntExist, shown) from None
-    n = view(session, s, path)
+        if n is not None and _flat_hidden(who, path):
+            raise _denied()
     if n is None:
         if legacy_exists(session, s, path):
             return _record(None, path, None)  # a parent: no value of its own
@@ -1297,9 +1500,12 @@ async def legacy_get(
 
 async def legacy_value(session, path: str) -> Optional[str]:
     """``_fed_get``: the text at ``path`` in its legacy spelling, or None. No
-    permission check, as before."""
+    permission check, as before. A miss asks the table (``_read_through``):
+    finding no signing key, the caller would make a new one."""
     s = await loaded(session)
     n = view(session, s, path)
+    if n is None and _read_through(path, True, False):
+        n = await _row_node(session, s, path)
     if n is None:
         return None
     return await legacy_text(session, n)
@@ -1309,23 +1515,26 @@ async def legacy_set(
     session, path: str, value: Any, *, check: bool = True, commit: bool = True
 ) -> SettingRecord:
     """``set_setting``: write ``value`` at ``path`` as ``str(value)`` was written,
-    typed by its spec. With ``check``, the caller's settings tiers apply: a new
-    node written under an owner or group tier is the caller's."""
+    typed by its spec. With ``check``, the caller's settings tiers apply, against
+    the table's row (locked): a new node written under an owner or group tier is
+    the caller's."""
     s = await loaded(session)
+    try:
+        schema.split(path)
+    except ValueError as e:
+        raise SettingsError(ErrorCode.InvalidInput, str(e)) from None
+    row = await _locked_row(session, path)
     owner: Any = _KEEP
+    creating = False
     if check:
         who = await principal(session)
-        g = await _check_write(session, s, who, path)
-        if (
-            not g.full
-            and view(session, s, path) is None
-            and not exists(session, s, path)
-            and who.user_id
-        ):
-            owner = who.user_id
+        g = await _check_write(session, s, who, path, row)
+        if not g.full and _live(row) is None:
+            creating = True
+            owner = who.user_id or None
     # The text the old code would have stored, typed (or refused) from there.
     v = value if isinstance(value, str) else str(value)
-    n = await write(session, path, v, owner_id=owner, s=s)
+    n = await write(session, path, v, owner_id=owner, s=s, row=row, creating=creating)
     if commit:
         await session.commit()
     return _record(n, path, await legacy_text(session, n))
@@ -1340,7 +1549,7 @@ async def legacy_has(session, path: str) -> bool:
         await _walk(session, s, who, path, op="has")
     except (SettingsError, PermissionError):
         return False
-    return True
+    return not _flat_hidden(who, path)
 
 
 async def legacy_list(session, path: str, *, shown: str) -> List[str]:
@@ -1411,25 +1620,60 @@ async def _pref_value(session, n: Node) -> Optional[str]:
     return (await get_secret(session, n.path)) if n.secret else n.value
 
 
+def _pref_path(user_id: int, key: str) -> Optional[str]:
+    try:
+        path = schema.pref_path(user_id, key)
+        schema.split(path)
+    except ValueError:
+        return None
+    return path
+
+
 async def get_preference(session, user_id: int, key: str, default=None):
+    path = _pref_path(user_id, key)
+    if path is None:
+        return default
     s = await loaded(session)
-    n = view(session, s, schema.pref_path(user_id, key))
+    n = view(session, s, path)
     return default if n is None else await _pref_value(session, n)
+
+
+def _bad_pref(why: str) -> SettingsError:
+    return SettingsError(ErrorCode.InvalidInput, why)
 
 
 async def set_preference(
     session, user_id: int, key: str, value, *, commit: bool = True
 ) -> PreferenceRecord:
-    path = schema.pref_path(user_id, key)
+    """Set a preference, held as the old table held them: a key of up to 256
+    characters, a value of up to 512, and at most MAX_PREFS_PER_USER a user."""
+    if not isinstance(key, str) or len(key) > schema.MAX_PREF_KEY:
+        raise _bad_pref(f"a preference key is at most {schema.MAX_PREF_KEY} characters")
+    path = _pref_path(user_id, key)
+    if path is None:
+        raise _bad_pref("this preference key can't be stored (it's too long escaped)")
     v = value if value is None or isinstance(value, str) else str(value)
-    n = await write(session, path, v, type="str", owner_id=int(user_id))
+    if v is not None and len(v) > schema.MAX_PREF_VALUE:
+        raise _bad_pref(
+            f"a preference value is at most {schema.MAX_PREF_VALUE} characters"
+        )
+    s = await loaded(session)
+    base = f"{schema.USERS}.{int(user_id)}.{schema.PREFS}"
+    if view(session, s, path) is None and (
+        len(children(session, s, base)) >= schema.MAX_PREFS_PER_USER
+    ):
+        raise _bad_pref(f"a user has at most {schema.MAX_PREFS_PER_USER} preferences")
+    n = await write(session, path, v, type="str", owner_id=int(user_id), s=s)
     if commit:
         await session.commit()
     return PreferenceRecord(int(user_id), key, v, n.modified_time)
 
 
 async def delete_preference(session, user_id: int, key: str, *, commit=True) -> bool:
-    gone = await delete(session, schema.pref_path(user_id, key))
+    path = _pref_path(user_id, key)
+    if path is None:
+        return False
+    gone = await delete(session, path)
     if gone and commit:
         await session.commit()
     return gone
@@ -1449,13 +1693,120 @@ async def all_preferences(session, user_id: int) -> Dict[str, Optional[str]]:
 # -- startup ---------------------------------------------------------------------------
 
 
+# Every alembic revision before LC2's data step (lc2b). A database at one of
+# these (or with no alembic_version: built by create_all) hasn't had its old
+# settings imported; any other has, and an empty state_node there is a restore
+# to look at, not something to fill from the old tables.
+_PRE_LC2 = frozenset(
+    {
+        "a1b2c3",
+        "a335fa1d1ae0",
+        "a3b4c5",
+        "a7b8c9",
+        "a9b0c1",
+        "b0c1d2",
+        "b1c2d3e4f5g6",
+        "b2c3d4",
+        "b4c5d6",
+        "b8c9d0",
+        "b9c0d1",
+        "c1a0e7",
+        "c1a0e8",
+        "c1a0e9",
+        "c1a0ea",
+        "c1a0eb",
+        "c1a0ec",
+        "c1a0ed",
+        "c1a0ee",
+        "c1a0ef",
+        "c1a0f0",
+        "c1a0f1",
+        "c1d2e3",
+        "c2d3e4f5g6h7",
+        "c3d4e5",
+        "c9d0e1",
+        "d0e1f2",
+        "d21c1a",
+        "d21c1b",
+        "d21c1c",
+        "d21c1e",
+        "d2e3f4",
+        "d3e4f5g6h7i8",
+        "d5e6f7",
+        "e1f2a3",
+        "e3f4g5",
+        "e4f5g6h7i8j9",
+        "f2a3b4",
+        "f5g6h7i8j9k0",
+        "f7a8b9",
+        "g6h7i8j9k0l1",
+        "g8h9i0",
+        "h1i2j3",
+        "h7i8j9k0l2",
+        "i2j3k4",
+        "i8j9k0l3m4n5",
+        "initial_baseline",
+        "j3k4l5",
+        "j9k0l3m4n6o7",
+        "k0l3m4n7p8q9",
+        "k4l5m6",
+        "l1m2n3o4p6",
+        "l5m6n7",
+        "lc2a",
+        "m2n3o4p5q6",
+        "m6n7o8",
+        "n3o4p5q6r7",
+        "n7o8p9",
+        "o4p5q6r7s8",
+        "p5q6r7s8t9",
+        "q6r7s8t9u0",
+        "r7s8t9u0v1",
+        "s8t9u0v1w2",
+        "s8t9u0v2",
+        "t9u0v3",
+        "u1v2w3",
+        "v2w3x4",
+        "w3x4y5",
+        "x4y5z6",
+        "y5z6a7",
+        "z6a7b8",
+    }
+)
+
+
+def _lc2_imported(conn) -> bool:
+    """Whether alembic says LC2's import (lc2b) has run on this database."""
+    if "alembic_version" not in set(sa.inspect(conn).get_table_names()):
+        return False
+    versions = {
+        r[0] for r in conn.execute(sa.text("SELECT version_num FROM alembic_version"))
+    }
+    return bool(versions) and not versions <= _PRE_LC2
+
+
 def prepare(conn) -> None:
     """Make state_node ready on a sync connection, in its transaction (``init_db``
-    runs it after creating tables): import the old tables if state_node is empty
-    and they have rows, and write state_acl's first rows if it has none."""
+    runs it after creating tables).
+
+    - Before LC2's migration has run (the production script starts the backend
+      before ``alembic upgrade``), an empty state_node is filled from the old
+      tables once, so nothing reads it empty and makes new signing keys.
+    - After it, an empty state_node isn't filled: the old tables are a release
+      old, and their secrets with them. That's logged as an error to look at.
+    - state_acl gets its first rows if it has none.
+    """
     from txwtf.core import settings_import
 
     if settings_import.state_node_empty(conn) and settings_import.legacy_rows(conn):
+        if _lc2_imported(conn):
+            logger.error(
+                "settings: state_node is empty but this database ran LC2's import "
+                "(lc2b); the old settings tables are NOT imported again. Restore "
+                "state_node, or import them deliberately "
+                "(txwtf.core.settings_import.import_legacy)."
+            )
+            settings_import.ensure_acl(conn)
+            return
         report = settings_import.import_legacy(conn)
         logger.warning(
             "settings: state_node was empty and the old settings tables weren't; "
