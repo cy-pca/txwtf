@@ -145,6 +145,17 @@ def schedule_in_call_changed(session: AsyncSession, user_id: int) -> None:
 
 
 async def drain() -> None:
-    """Wait for the fan-outs in flight (tests)."""
-    while _pending:
-        await asyncio.gather(*list(_pending), return_exceptions=True)
+    """Wait for the fan-outs in flight (tests).
+
+    Waits only for the unfinished ones of this loop. A finished fan-out leaves
+    ``_pending`` in a done callback, which runs only once this yields, and
+    gathering finished tasks never yields: looping on ``_pending`` itself spun
+    forever whenever one finished just before this looked. A fan-out of another
+    test's closed loop never finishes.
+    """
+    loop = asyncio.get_running_loop()
+    while True:
+        running = [t for t in _pending if t.get_loop() is loop and not t.done()]
+        if not running:
+            return
+        await asyncio.gather(*running, return_exceptions=True)

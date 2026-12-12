@@ -544,6 +544,13 @@ class TestReviewFixes(CallCase):
                 self.assertTrue(again["created"])
 
     async def test_two_starts_at_once_share_one_call(self):
+        """Simulates a start that looked before another committed, which the
+        conversation lock rules out; what remains is the partial unique
+        index, which MySQL lacks (TestConcurrencyOnAServer covers it there)."""
+        import os
+
+        if (os.environ.get("TXWTF_API_DB_URL") or "").startswith("mysql"):
+            self.skipTest("MySQL has no partial unique index")
         async with LifespanManager(self._app, startup_timeout=60) as manager:
             await self._calls_on()
             async with get_client(manager.app) as ac:
@@ -641,32 +648,84 @@ class TestReviewFixes(CallCase):
                 await engine.dispose()
 
 
-class TestConcurrencyOnPostgres(unittest.IsolatedAsyncioTestCase):
-    """Row locks only exist on a real server: set TXWTF_TEST_POSTGRES_URL
-    (postgresql+asyncpg://...) to a scratch database to run these."""
+class TestDrain(unittest.IsolatedAsyncioTestCase):
+    async def test_a_finished_fan_out_still_listed_does_not_spin(self):
+        """A fan-out that finished just before drain looked stays in _pending
+        until its done callback runs, which needs drain to yield. Before, drain
+        spun on it and the test timed out (seen on MySQL)."""
+        import asyncio
+
+        task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+        await task
+        call_presence._pending.add(task)  # as if its done callback hadn't run
+        try:
+            await asyncio.wait_for(call_presence.drain(), 5)
+        finally:
+            call_presence._pending.discard(task)
+
+
+class TestLocksRefusePendingChanges(unittest.IsolatedAsyncioTestCase):
+    """lock_call and lock_conversation commit the session's read-only
+    transaction before locking, so a change the caller hadn't written yet
+    would be committed early, outside the lock. They refuse instead."""
+
+    async def test_a_session_with_changes_is_refused(self):
+        from sqlalchemy.orm import make_transient_to_detached
+        from sqlmodel import SQLModel
+        from sqlmodel.ext.asyncio.session import AsyncSession
+
+        from txwtf.core.db import get_engine
+
+        engine = get_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(SQLModel.metadata.create_all)
+            async with AsyncSession(engine, expire_on_commit=False) as s:
+                self.assertIsNone(await calls.lock_call(s, "x" * 22))  # clean: fine
+
+                added = Call(id="a" * 22, conversation_id=1, creator_id=1)
+                s.add(added)
+                with self.assertRaisesRegex(RuntimeError, "lock_call"):
+                    await calls.lock_call(s, added.id)
+                with self.assertRaisesRegex(RuntimeError, "lock_conversation"):
+                    await calls.lock_conversation(s, 1)
+                self.assertIn(added, s.new)
+                s.expunge(added)
+
+                loaded = Call(id="b" * 22, conversation_id=1, creator_id=1)
+                make_transient_to_detached(loaded)
+                s.add(loaded)  # as if read earlier, then changed
+                loaded.state = "ended"
+                with self.assertRaisesRegex(RuntimeError, "lock_call"):
+                    await calls.lock_call(s, loaded.id)
+            async with AsyncSession(engine) as s:
+                self.assertIsNone(await s.get(Call, added.id))  # nothing committed
+        finally:
+            await engine.dispose()
+
+
+class TestConcurrencyOnAServer(unittest.IsolatedAsyncioTestCase):
+    """Row locks only exist on a database server, so these run in the
+    PostgreSQL and MySQL lanes (TXWTF_API_DB_URL) and skip on SQLite."""
 
     async def asyncSetUp(self):
         import os
 
-        url = os.environ.get("TXWTF_TEST_POSTGRES_URL")
-        if not url:
-            self.skipTest("TXWTF_TEST_POSTGRES_URL not set")
         from txwtf.core.db import get_engine
 
-        self.engine = get_engine(url)
+        url = os.environ.get("TXWTF_API_DB_URL") or ""
+        if not url.startswith(("postgresql", "mysql")):
+            self.skipTest("needs a PostgreSQL or MySQL TXWTF_API_DB_URL")
+        self.engine = get_engine(
+            url, use_null_pool=os.environ.get("TXWTF_TEST_MODE", "0") == "1"
+        )
         await self._reset()
 
     async def _reset(self):
-        from sqlalchemy import text
+        from tests.utils import reset_test_database
 
-        from txwtf.core.db import ensure_system_user, init_db
-
-        await call_presence.drain()  # fan-outs still reading would deadlock
-        async with self.engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-        await init_db(self.engine)
-        await ensure_system_user(self.engine)
+        await call_presence.drain()  # fan-outs still reading would block it
+        await reset_test_database()
 
     async def asyncTearDown(self):
         await call_presence.drain()
@@ -746,6 +805,38 @@ class TestConcurrencyOnPostgres(unittest.IsolatedAsyncioTestCase):
         with patch.object(calls, "members_of", slow_members_of):
             results = await asyncio.gather(*(self._accept(call_id, u) for u in ids[1:]))
         self.assertEqual(sorted(results), ["CallFull", "CallFull", "accepted"])
+
+    async def test_two_starts_at_once_make_one_call(self):
+        """Two members start a call in one conversation at the same moment:
+        one call, on PostgreSQL and on MySQL (which has no partial index, so
+        the conversation's row lock is what holds it)."""
+        import asyncio
+
+        from txwtf.core.model import User
+
+        for _ in range(3):
+            call_id, ids = await self._setup(2, 8)
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                conv_id = (await s.get(Call, call_id)).conversation_id
+                await calls.delete_calls(s, Call.id == call_id)
+                await s.commit()
+            real = calls.live_call_for_conversation
+
+            async def slow_look(session, conversation_id):
+                found = await real(session, conversation_id)
+                await asyncio.sleep(0.3)  # both look before either inserts
+                return found
+
+            async def start(user_id):
+                async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+                    user = await s.get(User, user_id)
+                    call, _ = await calls.start_call(s, user, conv_id, False)
+                    return call.id
+
+            with patch.object(calls, "live_call_for_conversation", slow_look):
+                first, second = await asyncio.gather(*(start(u) for u in ids))
+            self.assertEqual(first, second)
+            await self._reset()
 
     async def test_an_accept_racing_the_sweep_never_revives_the_call(self):
         import asyncio
