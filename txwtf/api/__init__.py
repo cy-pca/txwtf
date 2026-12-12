@@ -765,26 +765,21 @@ class UserActivityMiddleware:
         self.app = app
         self.engine = engine
         self.jwt_secret = jwt_secret
-        self._excluded_prefixes = None
 
     async def _get_excluded_prefixes(self) -> list:
-        """Get cached excluded endpoint prefixes."""
-        if self._excluded_prefixes is None:
-            try:
-                async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
-                    from txwtf.core import get_activity_excluded_endpoints
+        """The excluded endpoint prefixes. Settings are read from memory (LC2),
+        so this reads them each time and sees a change at once; it used to cache
+        them for the process's lifetime."""
+        try:
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
+                from txwtf.core import get_activity_excluded_endpoints
 
-                    self._excluded_prefixes = await get_activity_excluded_endpoints(
-                        session
-                    )
-            except Exception:
-                # Fallback to defaults
-                self._excluded_prefixes = [
-                    e.strip()
-                    for e in ACTIVITY_EXCLUDED_ENDPOINTS.split(",")
-                    if e.strip()
-                ]
-        return self._excluded_prefixes
+                return await get_activity_excluded_endpoints(session)
+        except Exception:
+            # Fallback to defaults
+            return [
+                e.strip() for e in ACTIVITY_EXCLUDED_ENDPOINTS.split(",") if e.strip()
+            ]
 
     def _is_excluded_path(self, path: str, excluded: list) -> bool:
         """Check if the path should be excluded from activity tracking."""
@@ -7458,6 +7453,11 @@ def create_app(
             await reset_db(engine)
         await init_db(engine)  # TODO: flag for init or something
         await ensure_system_user(engine)  # Ensure system user exists for FK constraints
+        # Settings (LC2): the whole table into memory, mirrored into the state
+        # tree. It listens on the bus once the bus is up, below.
+        from txwtf.core import settings as settings_tree
+
+        settings_store = await settings_tree.start(engine, listen_bus=False)
 
         async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             # Disable email deliverability verification for now to
@@ -7908,6 +7908,8 @@ def create_app(
             kafka_servers=kafka_servers,
             kafka_group_id=kafka_group_id,
         )
+        # Other workers' settings changes arrive on the bus.
+        await settings_tree.listen(settings_store)
 
         # Initialize storage backend for file uploads (always needed)
         await init_storage_backend(backend_storage_config(config))
@@ -8022,6 +8024,7 @@ def create_app(
             set_traffic_counters(None)
 
         # Always shutdown event bus and storage
+        await settings_tree.stop(engine)
         await shutdown_event_bus()
         await shutdown_storage_backend()
 
@@ -8554,6 +8557,11 @@ def create_app(
     from txwtf.api.admin_calls import get_admin_calls_router
 
     app.include_router(get_admin_calls_router(engine, jwt_secret, jwt_algorithm))
+
+    # The settings tree (LC2), for admins: GET /settings/tree?prefix=
+    from txwtf.api.settings_tree import get_settings_tree_router
+
+    app.include_router(get_settings_tree_router(engine, jwt_secret, jwt_algorithm))
 
     # Calls: the call-signing public keys (CALLS_AND_GUESTS.md, C1e).
     from txwtf.api.calls import get_calls_router

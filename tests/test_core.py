@@ -134,7 +134,7 @@ from txwtf.core.errors import (
 from txwtf.core.db import get_engine, init_db, get_session
 from txwtf.core.model import (
     AuthorizedSession,
-    GlobalSettings,
+    StateNode,
     User,
     SystemLog,
     UserFile,
@@ -232,36 +232,29 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await get_setting(session, var), val)
             self.assertTrue(await has_setting(session, var))
 
-    async def test_duplicate_setting_rows_use_the_oldest(self):
+    async def test_one_setting_is_one_row(self):
         """
-        Two rows for one setting (two callers created it at once) must not
-        break reads: the oldest row is the setting, for reads and writes.
+        Two callers creating the same setting at once used to leave two rows
+        (tx.wtf had two root "retention" rows, which broke every read). A
+        setting's path is state_node's key now: the second write updates the
+        row the first made, one rev on.
         """
+        async with get_session(self._engine) as first:
+            async with get_session(self._engine) as second:
+                await set_setting(first, "dup_setting", "first", do_commit=False)
+                await first.commit()
+                await set_setting(second, "dup_setting", "second", do_commit=False)
+                await second.commit()
         async with get_session(self._engine) as session:
-            now = datetime.now()
-            rows = []
-            for val in ("first", "second"):
-                row = GlobalSettings(
-                    var="dup_setting",
-                    val=val,
-                    parent_id=None,
-                    created_time=now,
-                    modified_time=now,
-                    accessed_time=now,
-                )
-                session.add(row)
-                await session.commit()
-                rows.append(row)
-
-            self.assertEqual(await get_setting(session, "dup_setting"), "first")
-            self.assertTrue(await has_setting(session, "dup_setting"))
+            self.assertEqual(await get_setting(session, "dup_setting"), "second")
             record = await get_setting_record(session, "dup_setting")
-            self.assertEqual(record.id, min(r.id for r in rows))
-
-            await set_setting(session, "dup_setting", "updated")
-            self.assertEqual(await get_setting(session, "dup_setting"), "updated")
-            other = await session.get(GlobalSettings, max(r.id for r in rows))
-            self.assertEqual(other.val, "second")
+            self.assertEqual((record.id, record.rev), ("dup_setting", 2))
+            rows = (
+                await session.exec(
+                    select(StateNode).where(StateNode.path == "dup_setting")
+                )
+            ).all()
+            self.assertEqual(len(rows), 1)
 
     async def test_get_setting_record_recursive(self):
         """
@@ -275,31 +268,12 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             val1 = "r"
 
             # when
-            now0 = datetime.now()
-            setting0 = GlobalSettings(
-                var=var0,
-                val=val0,
-                parent_id=None,
-                created_time=now0,
-                modified_time=now0,
-                accessed_time=now0,
-            )
-            session.add(setting0)
-            await session.commit()
-            now1 = datetime.now()
-            setting1 = GlobalSettings(
-                var=var1,
-                val=val1,
-                parent_id=setting0.id,
-                created_time=now1,
-                modified_time=now1,
-                accessed_time=now1,
-            )
-            session.add(setting1)
-            await session.commit()
+            await set_setting(session, var0, val0)
+            await set_setting(session, var0, var1, val1)
 
             # then
-            self.assertEqual(setting0, await get_setting_record(session, var0))
+            setting0 = await get_setting_record(session, var0)
+            self.assertEqual((setting0.var, setting0.val), (var0, val0))
 
             code = None
             try:
@@ -308,15 +282,18 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(e, SettingsError)
                 code, _ = e.args
             self.assertEqual(code, ErrorCode.SettingDoesntExist)
+            # A record's id is its path, so it still names it as a parent.
+            setting1 = await get_setting_record(session, var1, parent_id=setting0.id)
+            self.assertEqual((setting1.var, setting1.val), (var1, val1))
+            self.assertEqual(setting1.parent_id, setting0.id)
             self.assertEqual(
-                setting1, await get_setting_record(session, var1, parent_id=setting0.id)
+                setting1.val, (await get_setting_record(session, var0, var1)).val
             )
-            self.assertEqual(setting1, await get_setting_record(session, var0, var1))
 
     async def test_get_setting_record_recursive_create(self):
         """
-        Test that we can get child settings, creating
-        records on demand.
+        Test that a missing child setting reads as its default, which a read
+        no longer stores.
         """
         async with get_session(self._engine) as session:
             # with
@@ -326,26 +303,17 @@ class TestCore(unittest.IsolatedAsyncioTestCase):
             val1 = "r"
 
             # when
-            now0 = datetime.now()
-            setting0 = GlobalSettings(
-                var=var0,
-                val=val0,
-                parent_id=None,
-                created_time=now0,
-                modified_time=now0,
-                accessed_time=now0,
-            )
-            session.add(setting0)
-            await session.commit()
+            await set_setting(session, var0, val0)
 
             # then
             setting1 = await get_setting_record(
-                session, var0, var1, create=True, default=val1, now=now0
+                session, var0, var1, create=True, default=val1
             )
             self.assertIsNotNone(setting1)
-            self.assertEqual(setting1.parent_id, setting0.id)
+            self.assertEqual(setting1.parent_id, var0)
             self.assertEqual(setting1.val, val1)
-            self.assertEqual(setting1.created_time, now0)
+            self.assertFalse(setting1.stored)
+            self.assertFalse(await has_setting(session, var0, var1))
 
     async def test_set_setting_child(self):
         """

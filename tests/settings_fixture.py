@@ -205,7 +205,7 @@ TREE = [
     ("guests.offer_merge_on_signin", "true"),
     ("guests.idle_days", "30"),
     ("guests.salt", SECRETS["guests.salt"]),
-    ("guests.group_id", "5"),
+    ("guests.group_id", "9001"),  # no group has this id: the guests group is made
     ("media_store.max_encrypted_bytes", "26214400"),
     ("federation.transfer_max_per_tx", "10000"),
     ("federation.reserve_max", "100000"),

@@ -774,7 +774,7 @@ the `user` group except where noted:
 
 ## Configuration Settings
 
-Monetization settings live in `GlobalSettings` (defaults in
+Monetization settings are the `monetization.*` settings (`state_node`; defaults in
 `MONETIZATION_SETTINGS_DEFAULTS`). Percentages are decimals in `0.0–1.0`.
 
 | Key | Default | Purpose |

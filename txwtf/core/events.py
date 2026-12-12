@@ -88,6 +88,8 @@ class EventType(str, Enum):
     # System events
     SYSTEM_STARTUP = "system.startup"
     SYSTEM_SHUTDOWN = "system.shutdown"
+    # A setting committed at a new rev (txwtf.core.settings, LC2): {path, rev},
+    # on internal.settings.changed only, which no WebSocket reaches.
     SYSTEM_SETTING_CHANGED = "system.setting_changed"
     SESSIONS_REVOKED = "system.sessions_revoked"  # Internal; see emit_sessions_revoked
 

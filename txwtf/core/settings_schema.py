@@ -700,6 +700,49 @@ def known_paths() -> Iterable[str]:
     return sorted(k for k in KNOWN if "*" not in k)
 
 
+def is_known(path: str) -> bool:
+    """Whether ``path`` is a setting TX.WTF knows, exactly or by a pattern."""
+    if path in KNOWN:
+        return True
+    segs = path.split(".")
+    return any(
+        len(pattern) == len(segs)
+        and all(p == "*" or p == g for p, g in zip(pattern, segs))
+        for pattern, _ in _PATTERNS
+    )
+
+
+# The flat _fed_* rows, folded into the tree by LC2. The old get_setting and
+# set_setting never reached them (a var is an identifier; these hold dots), so
+# the shims keep them for _fed_get, _fed_set and the service alone.
+FLAT_PATHS = frozenset(
+    {
+        "federation.local_domain",
+        "federation.enabled",
+        "federation.peering_policy",
+        "federation.signing_private_pem",
+        "federation.auth_enabled",
+        "federation.auth_provisioning",
+        "federation.auth_min_trust",
+        "federation.auth_email_trust_floor",
+        "federation.auth_default_groups",
+        "federation.auth_allow_discovery",
+        "oidc.signing_private_pem",
+        "oidc.subject_format",
+    }
+)
+
+# A deleted setting's row: kept, with no value, so its rev only ever goes up
+# (a new write to the path continues from it). It's in no tree.
+GONE = "gone"
+
+# Preferences, as the old userpreference table held them: a key of up to 256
+# characters, a value of up to 512; and at most this many a user.
+MAX_PREF_KEY = 256
+MAX_PREF_VALUE = 512
+MAX_PREFS_PER_USER = 256
+
+
 _index_patterns()
 
 
