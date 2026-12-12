@@ -32,9 +32,12 @@ as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
 ## Prerequisites (once per host)
 
 - A `txwtf` system account (the services run as it) and a deploy account with
-  the cvcpkg CLI (`$CVCPKG`, default `~/.local/bin/cvcpkg`). No token is
-  needed; `deploy.sh` passes `~/.config/txwtf/cvcpkg-token` (mode 0600) to
-  cvcpkg if that file exists.
+  the cvcpkg CLI (`$CVCPKG`, default `~/.local/bin/cvcpkg`): the
+  `cvcpkg-linux-x86_64` binary from a cy-pca/cvcpkg release, checked against
+  its `.sha256`. No token is needed; `deploy.sh` passes
+  `~/.config/txwtf/cvcpkg-token` (mode 0600) to cvcpkg if that file exists.
+- glibc 2.35 or newer (Ubuntu 22.04 or later): the bundle's `libpython3.12`
+  needs `GLIBC_2.35`.
 - `/opt/txwtf` owned by the deploy account.
 - `/srv/txwtf/txwtf.env`: the variables `docker-compose.production.yml` gives
   the backend container, in systemd's `KEY=VALUE` format, plus the database
@@ -61,7 +64,10 @@ as a systemd unit. These files ship in the bundle under `share/txwtf/deploy/`.
   have root install a unit file it writes is effectively root, so treat the
   deploy account accordingly. `install-services.sh` is run once by an admin
   with full sudo (state directories, `initdb` as `txwtf`, the two service
-  units).
+  units). Run as root instead (with `CVCPKG` naming the deploy account's CLI),
+  it gives `$TXWTF_STATE_DIR` and `backups/` root's group; `chgrp` them to the
+  deploy account's group afterwards, since `deploy.sh` reads `txwtf.env` and
+  writes pre-deploy dumps there.
 
 ## First setup
 
@@ -162,6 +168,37 @@ Do this in a maintenance window, with the compose stack stopped:
    `./data/geoip` to `/srv/txwtf/data/geoip/`.
 4. Deploy the release with `deploy.sh`, check `/health`, then retire the
    compose stack.
+
+The new services can be set up and rehearsed beside a running compose stack:
+compose publishes 5432, 6379 and 8086, so give `install-services.sh`
+`PG_PORT`/`VALKEY_PORT`, point `TXWTF_DB_URL`/`TXWTF_REDIS_URL` in `txwtf.env`
+at them, and set `TXWTF_BACKEND_PORT` there for the backend. Stop
+`txwtf-backend` after the rehearsal: it runs the site's jobs and federation
+under the site's identity. To go back to the standard ports, stop
+`txwtf-postgres` and `txwtf-valkey` first, then run `install-services.sh`
+again without the overrides; it re-renders the units, but `enable --now`
+doesn't restart a running service.
+
+### An unstamped database
+
+A database with tables but no `alembic_version` either predates the
+migrations or was made by `txwtf init-db` (`create_all`) at some later
+version, which never stamps. `deploy.sh` can't tell them apart, so it refuses
+such a database until `TXWTF_DEPLOY_STAMP` names the revision to stamp:
+
+1. Compare the schema with the release's models (alembic's
+   `compare_metadata`). What is missing names the revision the schema stops
+   at. dev.tx.wtf's (`create_all` at an old master) matched `k4l5m6`.
+2. Fix any drift no migration covers. dev.tx.wtf's
+   `emailverification.verified_at` was `timestamp`, where migrated databases
+   have `timestamptz`.
+3. `TXWTF_DEPLOY_STAMP=<revision> deploy.sh <version> <label>`. Only a schema
+   from before the migrations takes `initial_baseline`.
+
+Stamping `initial_baseline` on a `create_all` schema re-runs migrations whose
+changes are already there: on a copy of dev.tx.wtf's database that committed
+v2w3x4 to t9u0v3 and then failed at a1b2c3 (`relation "ownershipledger"
+already exists`), leaving it half-migrated.
 
 Compose's `.env.production` is not a `txwtf.env` as it is. Build `txwtf.env`
 from the backend container's environment (`docker inspect txwtf-prod-backend`)

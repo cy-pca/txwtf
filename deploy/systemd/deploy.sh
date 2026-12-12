@@ -39,6 +39,12 @@
 #                                deploy the backend alone, without the web app
 #                                (/app answers 404; the web app is served
 #                                elsewhere, pointed here by its config.json)
+#   TXWTF_DEPLOY_STAMP=<revision>
+#                                for a database with tables but no
+#                                alembic_version: the revision its schema
+#                                matches, stamped before `upgrade head`. Such a
+#                                database is refused without it (README.md,
+#                                "An unstamped database")
 #
 # Moving a host to txwtf-full: a live release older than this script installs
 # txwtf-cp312 and hands over too late, so run this release's deploy.sh itself
@@ -178,8 +184,16 @@ fail_migrations() { rm -rf "$NEW"; die "migrations failed; still on ${PREV_TARGE
 # The migrations start from an existing schema, so a database is classified
 # first (scripts/run-production.sh and docs/PRODUCTION_DEPLOYMENT.md do the
 # same): an empty one is created at this release's schema by `txwtf init-db`
-# and stamped `head`; tables without alembic_version predate the migrations
-# and are stamped `initial_baseline`; then `upgrade head` either way.
+# and stamped `head`; tables without alembic_version are stamped
+# $TXWTF_DEPLOY_STAMP; then `upgrade head` either way.
+#
+# Tables without alembic_version may predate the migrations (initial_baseline),
+# or may have come from `txwtf init-db` (create_all) at any later version, which
+# never stamps. Stamping initial_baseline on the second kind re-runs migrations
+# whose changes are already there: dev.tx.wtf's database (create_all at k4l5m6)
+# got through t9u0v3 that way, committing each, then failed at a1b2c3
+# ("ownershipledger" already exists), half-migrated. So the operator names the
+# revision, and without one such a database is refused before anything runs.
 DB_STATE="$(in_env "$NEW/bin/python3.12" -I - <<'PY' 2>>"$DEPLOY_LOG"
 import asyncio, os
 from sqlalchemy import inspect
@@ -194,6 +208,16 @@ asyncio.run(main())
 PY
 )" || fail_migrations
 log "database: $DB_STATE"
+STAMP="${TXWTF_DEPLOY_STAMP:-}"
+if [[ "$DB_STATE" == legacy ]]; then
+    if [[ -z "$STAMP" ]]; then
+        rm -rf "$NEW"
+        die "the database has tables but no alembic_version; nothing changed. Find the revision its schema matches and run again with TXWTF_DEPLOY_STAMP=<revision> (initial_baseline only for a schema from before the migrations; deploy/systemd/README.md, \"An unstamped database\")"
+    fi
+    [[ "$STAMP" =~ ^[0-9A-Za-z_]{1,64}$ ]] || { rm -rf "$NEW"; die "invalid TXWTF_DEPLOY_STAMP: $STAMP"; }
+elif [[ -n "$STAMP" ]]; then
+    log "TXWTF_DEPLOY_STAMP ignored: the database is $DB_STATE"
+fi
 
 # The dump before migrating (an empty database has nothing to keep). backup.sh
 # comes from the release's templates, or from beside this script when the
@@ -235,8 +259,8 @@ case "$DB_STATE" in
             fail_migrations
         fi ;;
     legacy)
-        log "alembic stamp initial_baseline (tables without migration tracking)"
-        if ! alembic stamp initial_baseline 2>&1 | tail -5 | tee -a "$DEPLOY_LOG"; then
+        log "alembic stamp $STAMP (tables without migration tracking; TXWTF_DEPLOY_STAMP)"
+        if ! alembic stamp "$STAMP" 2>&1 | tail -5 | tee -a "$DEPLOY_LOG"; then
             fail_migrations
         fi ;;
     versioned) ;;
