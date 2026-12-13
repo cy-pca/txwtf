@@ -6298,6 +6298,33 @@ async def get_conversations(
     return conversations, total
 
 
+async def get_own_read_states(
+    session: AsyncSession,
+    user_id: int,
+    conversation_ids: List[int],
+) -> Dict[int, Tuple[int, Optional[datetime]]]:
+    """
+    The caller's own read state in each of ``conversation_ids``: its unread
+    count and when it last read the conversation (``POST .../read``), from its
+    own participant row only, never another member's. A conversation the user
+    isn't in (or has left) is absent.
+    """
+    if not conversation_ids:
+        return {}
+    result = await session.exec(
+        select(
+            ConversationParticipant.conversation_id,
+            ConversationParticipant.unread_count,
+            ConversationParticipant.last_read_at,
+        ).where(
+            ConversationParticipant.user_id == user_id,
+            col(ConversationParticipant.conversation_id).in_(conversation_ids),
+            ConversationParticipant.left_at == None,  # noqa: E711
+        )
+    )
+    return {cid: (count or 0, read_at) for cid, count, read_at in result.all()}
+
+
 async def get_conversation_messages(
     session: AsyncSession,
     conversation_id: int,
