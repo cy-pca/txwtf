@@ -161,6 +161,8 @@ class Store:
         self.tree = None  # txwtf.cvc's tree, once mirrored (start)
         self._seq = 0  # one more for every node a commit applied here
         self._touched: Dict[str, int] = {}
+        # One more for every forget(): a read begun before one takes nothing.
+        self._generation = 0
         self._lock: Optional[asyncio.Lock] = None
         self._lock_loop = None
         self._subscription = None
@@ -339,7 +341,8 @@ class Store:
         )
 
     async def ensure_loaded(self, session=None) -> "Store":
-        if not self.loaded:
+        # Again if a forget() overtook the load, which then took nothing.
+        while not self.loaded:
             async with self._the_lock():
                 if not self.loaded:
                     await self.load(session)
@@ -359,24 +362,31 @@ class Store:
                 acl = (await conn.execute(acl_q)).all()
         return [_node_from_row(r) for r in rows], [tuple(a) for a in acl]
 
-    async def load(self, session=None) -> None:
+    async def load(self, session=None) -> bool:
         """Read the whole table (a few hundred rows) into memory, through
-        ``session`` if given."""
-        since = self._seq
+        ``session`` if given. False, taking nothing, if ``forget`` ran while it
+        read: the rows may be the dropped tables', at revs the new ones' writes
+        would never outrank."""
+        gen, since = self._generation, self._seq
         nodes, acl = await self._read_table(session)
+        if gen != self._generation:
+            return False
         self.acl = acl or list(schema.default_acl())
         self._replace_all(nodes, since if self.loaded else None)
         self.loaded = True
+        return True
 
     async def reload_node(self, path: str) -> None:
-        """Read the node at ``path`` again."""
+        """Read the node at ``path`` again (unless ``forget`` runs meanwhile)."""
         if self.shared_connection:
             return
-        since = self._seq
+        gen, since = self._generation, self._seq
         async with self.engine.connect() as conn:
             row = (
                 await conn.execute(_select_nodes().where(STATE_NODE.c.path == path))
             ).first()
+        if gen != self._generation:
+            return
         if row is None:
             if not self._kept(path, since):
                 self._drop(path)
@@ -384,13 +394,14 @@ class Store:
             self._merge(_node_from_row(row))
 
     async def reload(self, prefix: str = "") -> None:
-        """Read ``prefix``'s subtree (the whole table for "") again."""
+        """Read ``prefix``'s subtree (the whole table for "") again (unless
+        ``forget`` runs meanwhile)."""
         if self.shared_connection:
             return
         if not prefix:
             await self.load()
             return
-        since = self._seq
+        gen, since = self._generation, self._seq
         q = _select_nodes().where(
             sa.or_(
                 STATE_NODE.c.path == prefix,
@@ -399,6 +410,8 @@ class Store:
         )
         async with self.engine.connect() as conn:
             rows = (await conn.execute(q)).all()
+        if gen != self._generation:
+            return
         fresh = {r.path: _node_from_row(r) for r in rows}
         local = [
             p for p in list(self.nodes) + list(self.gone) if schema.under(p, prefix)
@@ -566,7 +579,8 @@ def _peers(s: Store) -> List[Store]:
 
 def forget(engine) -> None:
     """Drop what every store on ``engine``'s database holds (its tables were
-    dropped): the next read loads them again."""
+    dropped): the next read loads them again. A load or reload reading when
+    this runs (the reconciler's, a bus event's) takes nothing when it returns."""
     db = _database(engine)
     for k, s in list(_stores.items()):
         other = s._engine()
@@ -580,6 +594,7 @@ def forget(engine) -> None:
             s._under.clear()
             s._kids.clear()
             s._touched.clear()
+            s._generation += 1
             s.loaded = False
 
 
@@ -1476,13 +1491,15 @@ def _read_through(path: str, internal: bool, defaulted: bool) -> bool:
 async def _row_node(session, s: Store, path: str) -> Optional[Node]:
     """The table's node at ``path`` (read in ``session``), which the store takes
     too if it's newer than what it holds; None if there's none."""
+    gen = s._generation
     row = (
         await session.execute(_select_nodes().where(STATE_NODE.c.path == path))
     ).first()
     if row is None:
         return None
     n = _node_from_row(row)
-    s._merge(n)
+    if gen == s._generation:
+        s._merge(n)
     return None if n.deleted else n
 
 

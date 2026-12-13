@@ -136,8 +136,18 @@ async def reset_db(engine: AsyncEngine) -> None:
     """
     from txwtf.core import settings
 
-    # Settings held in memory for this database are gone with its tables.
-    settings.forget(engine)
+    try:
+        await _drop_all(engine)
+    finally:
+        # Settings held in memory for this database are gone with its tables.
+        # Forgotten once they're gone, not before: a reconcile or a bus reload
+        # that read them while they were being dropped would bring their rows
+        # back, at revs the new tables' writes don't reach. In a finally, as
+        # MySQL drops (and commits) one table at a time.
+        settings.forget(engine)
+
+
+async def _drop_all(engine: AsyncEngine) -> None:
     backend = db_backend(engine)
     async with engine.begin() as conn:
         if backend == "postgresql":
