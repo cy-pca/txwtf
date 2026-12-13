@@ -13,6 +13,7 @@ settings, imported as the backend's start imports an empty ``state_node``:
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -22,6 +23,7 @@ from unittest.mock import patch
 import sqlalchemy as sa
 from asgi_lifespan import LifespanManager
 from sqlalchemy import event
+from sqlalchemy.util import await_only
 from sqlmodel import SQLModel
 
 from tests import settings_fixture as fx
@@ -655,6 +657,114 @@ class TestWorkers(SettingsCase):
         await self.b.load()
         self.assertTrue(await self.b.checksum_matches())
         self.assertEqual(self.b.get_str("site_description"), "lost")
+
+
+class TestForget(SettingsCase):
+    """A reconcile or bus reload that reads across a wipe (reset_db, then
+    init_db) mustn't bring the old tables' rows back: their revs outrank the new
+    tables' writes, which the store would then skip as older. This is how
+    test_federated_auth's mesh found federated auth still off after its reset."""
+
+    async def _write_title(self, value):
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            await set_setting(s, "site_title", value)
+
+    async def _wipe(self):
+        await reset_db(self.engine)
+        await init_db(self.engine)
+        await ensure_system_user(self.engine)
+
+    async def _held_load(self):
+        """A load, as the reconciler runs it, held once it has read the table
+        until the returned event is set."""
+        read, release = asyncio.Event(), asyncio.Event()
+        real = self.store._read_table
+
+        async def held(session=None):
+            out = await real(session)
+            read.set()
+            await release.wait()
+            return out
+
+        with patch.object(self.store, "_read_table", held):
+            task = asyncio.create_task(self.store.load())
+            await read.wait()
+        return task, release
+
+    async def _assert_title(self, value, rev):
+        self.assertEqual(
+            (self.store.get_str("site_title"), self.store.rev("site_title")),
+            (value, rev),
+        )
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            self.assertEqual(await get_setting(s, "site_title"), value)
+
+    async def test_a_load_that_read_before_a_wipe_and_returns_after_a_write(self):
+        await self._write_title("before")  # rev 2
+        task, release = await self._held_load()
+        await self._wipe()
+        await self._write_title("after")  # rev 1, in the new table
+        release.set()
+        self.assertFalse(await task)
+        await self._assert_title("after", 1)
+
+    async def test_a_load_that_read_before_a_wipe_and_returns_before_a_write(self):
+        await self._write_title("before")
+        task, release = await self._held_load()
+        await self._wipe()
+        release.set()
+        self.assertFalse(await task)
+        self.assertFalse(self.store.loaded)
+        await self._write_title("after")
+        await self._assert_title("after", 1)
+
+    async def test_a_reload_that_read_before_a_wipe_takes_nothing(self):
+        # A bus event's reload_node, and a missed rev's reload of a subtree.
+        await self._write_title("before")
+        reads, release = asyncio.Queue(), asyncio.Event()
+        engine = self.engine
+
+        class Held:
+            """The store's engine, whose reads are held once their connection
+            has closed."""
+
+            def __getattr__(self, name):
+                return getattr(engine, name)
+
+            @contextlib.asynccontextmanager
+            async def connect(self):
+                async with engine.connect() as conn:
+                    yield conn
+                reads.put_nowait(None)
+                await release.wait()
+
+        held = Held()
+        with patch.object(self.store, "_engine", lambda: held):
+            node = asyncio.create_task(self.store.reload_node("site_title"))
+            tree = asyncio.create_task(self.store.reload("site_title"))
+            for _ in range(2):
+                await reads.get()
+        await self._wipe()
+        await self._write_title("after")
+        release.set()
+        await asyncio.gather(node, tree)
+        await self._assert_title("after", 1)
+
+    async def test_a_load_while_the_tables_are_being_dropped(self):
+        # A reconcile tick lands inside reset_db, before the drop: it reads the
+        # old tables in full, and the drop comes after it.
+        await self._write_title("before")
+        drop_all = SQLModel.metadata.drop_all
+
+        def load_then_drop(conn, *args, **kwargs):
+            await_only(self.store.load())
+            self.assertEqual(self.store.get_str("site_title"), "before")
+            return drop_all(conn, *args, **kwargs)
+
+        with patch.object(SQLModel.metadata, "drop_all", load_then_drop):
+            await self._wipe()
+        await self._write_title("after")
+        await self._assert_title("after", 1)
 
 
 class TestSecrets(SettingsCase):
