@@ -682,7 +682,7 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/social/dm/conversations` | List conversations |
+| GET | `/social/dm/conversations` | List conversations, each with the caller's own `unread_count` and `last_read_at` |
 | POST | `/social/dm/conversations` | Start a 1-to-1 conversation |
 | POST | `/social/dm/conversations/group` | Create a group |
 | GET | `/social/dm/conversations/{id}/messages` | List messages |
@@ -702,6 +702,12 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | POST | `/social/dm/messages/{id}/reactions` | Add a reaction |
 | GET | `/social/dm/messages/{id}/reactions` | List reactions |
 | DELETE | `/social/dm/messages/{id}/reactions/{emoji}` | Remove a reaction |
+
+The list carries the caller's own read state only, never another participant's:
+`unread_count` is how many messages from others came since it last read the
+conversation, and `last_read_at` is when it did (`POST .../read`, which clears the
+count). Both are `null` in a conversation's other responses. Guests get theirs too,
+since the list is one of their routes.
 
 ### Treasury & Monetization (admin / self)
 

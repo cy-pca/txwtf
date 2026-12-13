@@ -354,6 +354,12 @@ class ConversationResponse(BaseModel):
     # Opt-in end-to-end encryption: once true, the conversation carries only
     # opaque ciphertext (see docs/ENCRYPTED_MESSAGING.md).
     is_encrypted: bool = False
+    # The caller's own read state, in GET /social/dm/conversations only (None
+    # elsewhere): messages from others since it last read the conversation,
+    # and when that was (POST .../read clears the one and sets the other).
+    # Never another participant's.
+    unread_count: Optional[int] = None
+    last_read_at: Optional[datetime] = None
 
 
 class GroupParticipantResponse(BaseModel):
@@ -3996,6 +4002,11 @@ def create_social_router(
                     limit=limit,
                     offset=offset,
                 )
+                read = await social.get_own_read_states(
+                    session=session,
+                    user_id=token_payload["user_id"],
+                    conversation_ids=[c.id for c in conversations],
+                )
 
                 return [
                     ConversationResponse(
@@ -4009,6 +4020,8 @@ def create_social_router(
                         created_at=c.created_at,
                         default_message_ttl=c.default_message_ttl,
                         is_encrypted=bool(c.is_encrypted),
+                        unread_count=read.get(c.id, (None, None))[0],
+                        last_read_at=read.get(c.id, (None, None))[1],
                     )
                     for c in conversations
                 ]
