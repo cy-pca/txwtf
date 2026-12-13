@@ -1230,8 +1230,32 @@ def create_social_router(
     )
     async def get_site_info() -> SiteInfoResponse:
         """Get public site information."""
+        from sqlmodel import select
+
         from txwtf.core.model import UserFile
         from txwtf.core.storage import get_storage_backend
+
+        async def _file_url(session, file_id: Optional[int], setting: str):
+            """The URL of a site image setting's UserFile, or None."""
+            if file_id is None:
+                return None
+            stmt = select(UserFile).where(
+                UserFile.id == file_id,
+                UserFile.deleted == False,
+            )
+            user_file = (await session.exec(stmt)).first()
+            if user_file is None:
+                return None
+            # A storage backend that can't give a URL leaves the field null
+            # rather than failing the public endpoint, but says why.
+            try:
+                return await get_storage_backend().get_url(user_file.storage_key)
+            except Exception as e:
+                logger.warning(
+                    f"site-info: no URL for {setting} {file_id} "
+                    f"({type(e).__name__}: {e})"
+                )
+                return None
 
         async with map_txwtf_errors():
             # Use the root/system session to guarantee settings read permissions even before
@@ -1248,55 +1272,15 @@ def create_social_router(
                 default_theme = await get_site_default_theme(session)
 
                 # Resolve file URLs for logo attachments
-                logo_file_url = None
-                logo_small_file_url = None
-                login_hero_file_url = None
-
-                if logo_file_id is not None:
-                    try:
-                        stmt = select(UserFile).where(
-                            UserFile.id == logo_file_id,
-                            UserFile.deleted == False,
-                        )
-                        result = await session.exec(stmt)
-                        user_file = result.first()
-                        if user_file is not None:
-                            storage = get_storage_backend()
-                            logo_file_url = await storage.get_url(user_file.storage_key)
-                    except Exception:
-                        pass
-
-                if logo_small_file_id is not None:
-                    try:
-                        stmt = select(UserFile).where(
-                            UserFile.id == logo_small_file_id,
-                            UserFile.deleted == False,
-                        )
-                        result = await session.exec(stmt)
-                        user_file = result.first()
-                        if user_file is not None:
-                            storage = get_storage_backend()
-                            logo_small_file_url = await storage.get_url(
-                                user_file.storage_key
-                            )
-                    except Exception:
-                        pass
-
-                if login_hero_file_id is not None:
-                    try:
-                        stmt = select(UserFile).where(
-                            UserFile.id == login_hero_file_id,
-                            UserFile.deleted == False,
-                        )
-                        result = await session.exec(stmt)
-                        user_file = result.first()
-                        if user_file is not None:
-                            storage = get_storage_backend()
-                            login_hero_file_url = await storage.get_url(
-                                user_file.storage_key
-                            )
-                    except Exception:
-                        pass
+                logo_file_url = await _file_url(
+                    session, logo_file_id, "site_logo_file_id"
+                )
+                logo_small_file_url = await _file_url(
+                    session, logo_small_file_id, "site_logo_small_file_id"
+                )
+                login_hero_file_url = await _file_url(
+                    session, login_hero_file_id, "login_hero_file_id"
+                )
 
                 return SiteInfoResponse(
                     title=title,
