@@ -19,6 +19,12 @@ module holds it in memory as a tree, typed, and writes through to it.
   reloads that subtree, and every worker checks the table's revision sum
   every ``RECONCILE_SECONDS`` and reloads it when it differs, which catches an
   event the bus lost.
+- **A restore** under a running backend takes revs back. A read of the table
+  on the store's own connection then takes a row whose rev went down, unless
+  the path changed here after the read began (``Store._merge``), so the next
+  reconcile serves the restored table. Until then a write to such a path, at
+  the restored rev + 1, is skipped here as older. Stop the backend around a
+  restore all the same: it would read and write a half-restored database.
 - **At start** (``start``), the whole table is loaded, the tree is mirrored
   into ``txwtf.cvc.tree()``, and the worker listens on the bus.
 - **A read that misses** asks the table if it's of a secret, or an internal
@@ -159,7 +165,9 @@ class Store:
         self.acl: List[Tuple[str, Optional[str], Optional[str]]] = []
         self.loaded = False
         self.tree = None  # txwtf.cvc's tree, once mirrored (start)
-        self._seq = 0  # one more for every node a commit applied here
+        # One more for every change to a path here (a commit applied, a read
+        # taken); _touched maps each path to the count at its last change.
+        self._seq = 0
         self._touched: Dict[str, int] = {}
         # One more for every forget(): a read begun before one takes nothing.
         self._generation = 0
@@ -221,29 +229,62 @@ class Store:
         n = self.nodes.get(path)
         return n.rev if n is not None else self.gone.get(path, 0)
 
-    def _merge(self, n: Node) -> None:
-        """Take ``n``, a row read from the table, unless this store already holds a
-        later rev of its path (a commit it applied while the read was going)."""
-        if n.rev < self.rev(n.path):
+    def _touch(self, path: str) -> None:
+        self._seq += 1
+        self._touched[path] = self._seq
+
+    def _merge(self, n: Node, since: Optional[int] = None) -> None:
+        """Take ``n``, a row read from the table, unless this store holds a later
+        rev of its path that the read may not have seen.
+
+        ``since`` is the ``_seq`` when the read began, for a read on the store's
+        own connection. All the store holds of a path it hasn't changed since came
+        from the table before that read began, so a lower rev means the table went
+        back (a restore), and the row is taken: held on to, the old value would
+        stay, and every later write's rev + 1 would be skipped as older. A path
+        changed since (``_kept``: a commit applied, another read taken) keeps a
+        later rev. Without ``since`` (a read in a caller's transaction, which may
+        have begun before what the store holds), a later rev always stays.
+
+        So the store's own connection must be the primary's: a replica's lagging
+        revs would be taken for a restore. It is: the backend starts the store
+        on ``TXWTF_API_DB_URL``'s engine, and only that store reconciles and
+        hears the bus. A session on a replica (``db.get_read_session``,
+        ``TXWTF_API_READ_DATABASE_URL``; nothing in txwtf uses one yet) gets a
+        store of its own that reads only through sessions."""
+        if n.rev < self.rev(n.path) and (since is None or self._kept(n.path, since)):
             return
         if n.deleted:
-            self._drop(n.path, n.rev)
+            if n.path in self.nodes or self.gone.get(n.path) != n.rev:
+                self._drop(n.path, n.rev)
+                self._touch(n.path)
         elif self.nodes.get(n.path) != n:
             self._put(n)
+            self._touch(n.path)
 
-    def _replace_all(self, nodes: Iterable[Node], keep_since: Optional[int]) -> None:
-        """Make the store ``nodes``, merged by rev. A path the read didn't see
-        stays if a commit applied it after ``keep_since`` (the read began before
-        that commit)."""
+    def _unseen(self, path: str, since: Optional[int]) -> None:
+        """A read didn't find ``path``: drop it, unless it changed here after
+        ``since`` (the read began before that change)."""
+        if (path in self.nodes or path in self.gone) and not self._kept(path, since):
+            self._drop(path)
+            self._touch(path)
+
+    def _replace_all(
+        self, nodes: Iterable[Node], since: Optional[int], own_read: bool
+    ) -> None:
+        """Make the store ``nodes``, a read of the whole table that began at
+        ``since`` (``_merge``, ``_unseen``); ``own_read`` if it was on the store's
+        own connection."""
         fresh = {n.path: n for n in nodes}
         for path in list(self.nodes) + list(self.gone):
-            if path not in fresh and not self._kept(path, keep_since):
-                self._drop(path)
+            if path not in fresh:
+                self._unseen(path, since)
         for n in fresh.values():
-            self._merge(n)
+            self._merge(n, since if own_read else None)
 
-    def _kept(self, path: str, keep_since: Optional[int]) -> bool:
-        return keep_since is not None and self._touched.get(path, -1) > keep_since
+    def _kept(self, path: str, since: Optional[int]) -> bool:
+        """Whether ``path`` changed here after ``since``."""
+        return since is not None and self._touched.get(path, -1) > since
 
     # -- reads --
 
@@ -372,7 +413,7 @@ class Store:
         if gen != self._generation:
             return False
         self.acl = acl or list(schema.default_acl())
-        self._replace_all(nodes, since if self.loaded else None)
+        self._replace_all(nodes, since, own_read=session is None)
         self.loaded = True
         return True
 
@@ -388,10 +429,9 @@ class Store:
         if gen != self._generation:
             return
         if row is None:
-            if not self._kept(path, since):
-                self._drop(path)
+            self._unseen(path, since)
         else:
-            self._merge(_node_from_row(row))
+            self._merge(_node_from_row(row), since)
 
     async def reload(self, prefix: str = "") -> None:
         """Read ``prefix``'s subtree (the whole table for "") again (unless
@@ -417,10 +457,10 @@ class Store:
             p for p in list(self.nodes) + list(self.gone) if schema.under(p, prefix)
         ]
         for path in local:
-            if path not in fresh and not self._kept(path, since):
-                self._drop(path)
+            if path not in fresh:
+                self._unseen(path, since)
         for n in fresh.values():
-            self._merge(n)
+            self._merge(n, since)
 
     # -- changes --
 
@@ -430,8 +470,7 @@ class Store:
         for n in changes:
             if self.rev(n.path) > n.rev:
                 continue
-            self._seq += 1
-            self._touched[n.path] = self._seq
+            self._touch(n.path)
             if n.deleted:
                 self._drop(n.path, n.rev)
             else:
