@@ -51,6 +51,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from txwtf.core.codes import ErrorCode
+from txwtf.core.dm_bridge import is_bridged
 from txwtf.core.e2ee_keys import LEGACY_DEVICE_ID, get_device
 from txwtf.core.errors import E2EEDeviceMismatchError, E2EEError, SocialError
 from txwtf.core.model import (
@@ -207,12 +208,22 @@ async def mark_conversation_encrypted(
 
     Sets ``is_encrypted`` and soft-deletes any legacy plaintext
     :class:`DirectMessage` history so the server no longer serves readable
-    content for the conversation. Idempotent.
+    content for the conversation. Idempotent. Both ways in (the encrypt
+    route, and the first encrypted send) come here, so a conversation that
+    reaches a Direct Connect hub is refused here (``E2EEConversationBridged``,
+    txwtf.core.dm_bridge); one encrypted before it was bridged stays so.
     """
     await _verify_participant(session, conversation_id, user_id)
     conv = await _load_conversation(session, conversation_id)
 
     if not conv.is_encrypted:
+        if await is_bridged(session, conversation_id):
+            raise E2EEError(
+                ErrorCode.E2EEConversationBridged,
+                "This conversation reaches a Direct Connect hub, whose users "
+                "can't read end-to-end encrypted messages, so it can't be "
+                "encrypted",
+            )
         conv.is_encrypted = True
         # Hide legacy plaintext history at cutover.
         await session.exec(

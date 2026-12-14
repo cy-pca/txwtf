@@ -688,6 +688,7 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | GET | `/social/dm/conversations/{id}/messages` | List messages |
 | POST | `/social/dm/conversations/{id}/messages` | Send a message (`price_scrip`, `expires_in`) |
 | POST | `/social/dm/conversations/{id}/read` | Mark read |
+| POST | `/social/dm/conversations/{id}/bridged` | Mark it as reaching a Direct Connect hub, so it can't be encrypted (participants; set once) |
 | PUT | `/social/dm/conversations/{id}/settings` | Set conversation settings (TTL) |
 | PUT | `/social/dm/conversations/{id}` | Rename / update group |
 | DELETE | `/social/dm/conversations/{id}` | Delete group (owner) |

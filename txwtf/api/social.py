@@ -42,6 +42,7 @@ from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import PostVisibility
 from txwtf.core.model import PostGoneReason
 from txwtf.core import social
+from txwtf.core import dm_bridge
 from txwtf.core import links
 from txwtf.core import emoji_images
 from txwtf.core.storage import get_storage_backend, StoredFile
@@ -360,6 +361,10 @@ class ConversationResponse(BaseModel):
     # Never another participant's.
     unread_count: Optional[int] = None
     last_read_at: Optional[datetime] = None
+    # Whether it reaches a Direct Connect hub (txwtf.core.dm_bridge): marked by
+    # a participant, or with an active hub guest. A bridged conversation can't
+    # be end-to-end encrypted.
+    bridged: bool = False
 
 
 class GroupParticipantResponse(BaseModel):
@@ -3991,6 +3996,9 @@ def create_social_router(
                     user_id=token_payload["user_id"],
                     conversation_ids=[c.id for c in conversations],
                 )
+                bridged = await dm_bridge.bridged_conversation_ids(
+                    session, [c.id for c in conversations]
+                )
 
                 return [
                     ConversationResponse(
@@ -4006,6 +4014,7 @@ def create_social_router(
                         is_encrypted=bool(c.is_encrypted),
                         unread_count=read.get(c.id, (None, None))[0],
                         last_read_at=read.get(c.id, (None, None))[1],
+                        bridged=c.id in bridged,
                     )
                     for c in conversations
                 ]
@@ -4041,6 +4050,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    bridged=await dm_bridge.is_bridged(session, conv.id),
                 )
 
     @router.post(
@@ -4075,6 +4085,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    bridged=await dm_bridge.is_bridged(session, conv.id),
                 )
 
     @router.get(
@@ -4369,6 +4380,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    bridged=await dm_bridge.is_bridged(session, conv.id),
                 )
 
     @router.post(
@@ -4617,6 +4629,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    bridged=await dm_bridge.is_bridged(session, conv.id),
                 )
 
     @router.delete(
@@ -4657,6 +4670,33 @@ def create_social_router(
                 )
 
                 return {"message": "Conversation marked as read"}
+
+    @router.post(
+        "/dm/conversations/{conversation_id}/bridged",
+        summary="Mark a conversation as reaching a Direct Connect hub",
+    )
+    async def mark_bridged(
+        conversation_id: int,
+        token_payload: Annotated[
+            dict, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
+        ] = None,
+    ) -> Dict[str, Any]:
+        """Mark a conversation as one a Direct Connect hub carries to its users,
+        who read it in plaintext, so it can't be end-to-end encrypted
+        (txwtf.core.dm_bridge). Any active participant may; set once, never
+        cleared, idempotent."""
+        async with map_txwtf_errors():
+            async with get_session(engine, user_id=token_payload["user_id"]) as session:
+                conv = await dm_bridge.mark_conversation_bridged(
+                    session,
+                    conversation_id=conversation_id,
+                    user_id=token_payload["user_id"],
+                )
+                return {
+                    "conversation_id": conv.id,
+                    "bridged": True,
+                    "bridged_at": conv.bridged_at,
+                }
 
     # ==========================================================================
     # File Upload Endpoints
