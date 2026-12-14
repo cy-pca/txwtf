@@ -67,6 +67,7 @@ from txwtf.core.errors import SettingsError
 from txwtf.core.events import EventBus, MemoryBackend
 from txwtf.core.federation import _fed_get, _fed_set, is_federation_enabled
 from txwtf.core.model import User
+from txwtf.core.settings_import import STATE_NODE
 
 
 def _users(conn):
@@ -659,20 +660,10 @@ class TestWorkers(SettingsCase):
         self.assertEqual(self.b.get_str("site_description"), "lost")
 
 
-class TestForget(SettingsCase):
-    """A reconcile or bus reload that reads across a wipe (reset_db, then
-    init_db) mustn't bring the old tables' rows back: their revs outrank the new
-    tables' writes, which the store would then skip as older. This is how
-    test_federated_auth's mesh found federated auth still off after its reset."""
-
+class _TitleCase(SettingsCase):
     async def _write_title(self, value):
         async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
             await set_setting(s, "site_title", value)
-
-    async def _wipe(self):
-        await reset_db(self.engine)
-        await init_db(self.engine)
-        await ensure_system_user(self.engine)
 
     async def _held_load(self):
         """A load, as the reconciler runs it, held once it has read the table
@@ -698,6 +689,18 @@ class TestForget(SettingsCase):
         )
         async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
             self.assertEqual(await get_setting(s, "site_title"), value)
+
+
+class TestForget(_TitleCase):
+    """A reconcile or bus reload that reads across a wipe (reset_db, then
+    init_db) mustn't bring the old tables' rows back: their revs outrank the new
+    tables' writes, which the store would then skip as older. This is how
+    test_federated_auth's mesh found federated auth still off after its reset."""
+
+    async def _wipe(self):
+        await reset_db(self.engine)
+        await init_db(self.engine)
+        await ensure_system_user(self.engine)
 
     async def test_a_load_that_read_before_a_wipe_and_returns_after_a_write(self):
         await self._write_title("before")  # rev 2
@@ -765,6 +768,105 @@ class TestForget(SettingsCase):
             await self._wipe()
         await self._write_title("after")
         await self._assert_title("after", 1)
+
+
+class TestRestore(_TitleCase):
+    """A database restored under a running backend (pg_restore --clean, say)
+    takes each setting back to the backup's rev, often below the one a worker
+    holds. The worker must serve the restored table: holding its later rev, it
+    kept the old value and skipped every write after the restore, whose rev + 1
+    stayed below it, until it restarted. A read that began before a change here
+    must still not undo it."""
+
+    async def _backup(self):
+        async with self.engine.connect() as conn:
+            rows = (await conn.execute(sa.select(STATE_NODE))).all()
+        return [dict(r._mapping) for r in rows]
+
+    async def _restore(self, rows):
+        # Outside the settings service, as pg_restore is: no commit reaches the
+        # store, and nothing goes on the bus.
+        async with self.engine.begin() as conn:
+            await conn.execute(sa.delete(STATE_NODE))
+            await conn.execute(sa.insert(STATE_NODE), rows)
+
+    async def _changes_after_the_backup(self):
+        await self._write_title("after the backup")  # rev 2
+        await self._write_title("and again")  # rev 3
+        async with get_session(self.engine, user_id=SYSTEM_USER_ID) as s:
+            await settings.delete(s, "guests.group_id")  # a tombstone
+            await set_setting(s, "email", "smtp", "host", "new.example")
+            await set_setting(s, "retention", "oidc_tokens", "days", "12")  # new
+        self.assertEqual(self.store.rev("site_title"), 3)
+
+    async def test_a_reconcile_serves_the_restored_table(self):
+        backup = await self._backup()
+        await self._changes_after_the_backup()
+        await self._restore(backup)
+        self.assertFalse(await self.store.checksum_matches())
+        self.assertTrue(await self.store.load())  # what the reconciler runs then
+        self.assertTrue(await self.store.checksum_matches())
+        await self._assert_title("tx.wtf", 1)
+        group = next(r for r in backup if r["path"] == "guests.group_id")
+        self.assertEqual(
+            (self.store.get_str("guests.group_id"), self.store.rev("guests.group_id")),
+            (group["value"], group["rev"]),
+        )
+        self.assertEqual(self.store.get_str("email.smtp.host"), "smtp.example.com")
+        self.assertIsNone(self.store.node("retention.oidc_tokens.days"))
+        # A write after it lands here too, at the restored rev + 1.
+        await self._write_title("after the restore")
+        await self._assert_title("after the restore", 2)
+
+    async def test_a_write_before_the_reconcile_is_served_after_it(self):
+        backup = await self._backup()
+        await self._changes_after_the_backup()
+        await self._restore(backup)
+        await self._write_title("after the restore")  # rev 2, below the 3 held
+        await self.store.load()
+        await self._assert_title("after the restore", 2)
+
+    async def test_a_start_in_the_same_process_serves_the_restored_table(self):
+        backup = await self._backup()
+        await self._changes_after_the_backup()
+        await self._restore(backup)
+        await settings.start(self.engine, tree=None, reconcile=False, listen_bus=False)
+        await self._assert_title("tx.wtf", 1)
+
+    async def test_a_bus_reload_takes_a_restored_rev(self):
+        # A node's reload, and a subtree's (a missed rev).
+        backup = await self._backup()
+        await self._changes_after_the_backup()
+        await self._restore(backup)
+        await self.store.reload_node("site_title")
+        await self._assert_title("tx.wtf", 1)
+        await self.store.reload("email")
+        self.assertEqual(
+            (self.store.get_str("email.smtp.host"), self.store.rev("email.smtp.host")),
+            ("smtp.example.com", 1),
+        )
+
+    async def test_a_load_that_read_before_a_commit_here_keeps_it(self):
+        task, release = await self._held_load()  # it read site_title at rev 1
+        await self._write_title("mine")  # rev 2, applied here
+        release.set()
+        self.assertTrue(await task)
+        await self._assert_title("mine", 2)
+
+    async def test_a_load_that_read_before_a_bus_reload_keeps_what_it_took(self):
+        task, release = await self._held_load()  # it read site_title at rev 1
+        # Another worker writes rev 2, and its event reaches this one.
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                sa.update(STATE_NODE)
+                .where(STATE_NODE.c.path == "site_title")
+                .values(value="elsewhere", rev=STATE_NODE.c.rev + 1)
+            )
+        await self.store.on_changed("site_title", 2)
+        self.assertEqual(self.store.get_str("site_title"), "elsewhere")
+        release.set()
+        self.assertTrue(await task)
+        await self._assert_title("elsewhere", 2)
 
 
 class TestSecrets(SettingsCase):
@@ -867,6 +969,11 @@ class TestTransactionsPostgres(_OnPostgres, TestTransactions):
     pass
 
 
+@_PG
+class TestRestorePostgres(_OnPostgres, TestRestore):
+    pass
+
+
 class _OnMySQL:
     async def _database_url(self):
         url = await _worker_url(_mysql_url())
@@ -905,6 +1012,11 @@ class TestTransactionsMySQL(_OnMySQL, TestTransactions):
     pass
 
 
+@_MY
+class TestRestoreMySQL(_OnMySQL, TestRestore):
+    pass
+
+
 # One test of each server class, on the lane's shared database.
 _LEFT_FRESH = {
     "postgresql": (
@@ -916,6 +1028,7 @@ _LEFT_FRESH = {
         ),
         (TestSecretsPostgres, "test_a_new_secret_set_through_the_shim_is_flagged"),
         (TestTransactionsPostgres, "test_a_deleted_setting_comes_back_at_a_later_rev"),
+        (TestRestorePostgres, "test_a_reconcile_serves_the_restored_table"),
     ),
     "mysql": (
         (TestReadsMySQL, "test_the_start_imported_the_old_tables"),
@@ -923,6 +1036,7 @@ _LEFT_FRESH = {
         (TestWorkersMySQL, "test_a_change_reaches_the_second_worker_through_the_bus"),
         (TestSecretsMySQL, "test_a_new_secret_set_through_the_shim_is_flagged"),
         (TestTransactionsMySQL, "test_a_deleted_setting_comes_back_at_a_later_rev"),
+        (TestRestoreMySQL, "test_a_reconcile_serves_the_restored_table"),
     ),
 }
 

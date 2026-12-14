@@ -250,10 +250,18 @@ Database backups are stored in `./backups/postgres/`:
 # List backups
 ls -la backups/postgres/
 
-# Restore from backup
+# Restore from backup, with the backend stopped
+docker stop txwtf-prod-backend
 gunzip -c backups/postgres/txwtf_20260129_120000.sql.gz | \
   docker exec -i txwtf-prod-postgres psql -U txwtf -d txwtf
+docker start txwtf-prod-backend
 ```
+
+Stop the backend for a restore (`./scripts/deploy-production.sh --restore-db`
+does). A running one reads and writes the database while it is half restored,
+and serves the settings it held before the restore until it reloads them (a
+settings reconcile runs every `TXWTF_SETTINGS_RECONCILE_SECONDS`, 30 s by
+default).
 
 ### Security Checklist
 

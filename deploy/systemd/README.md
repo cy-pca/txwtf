@@ -145,8 +145,18 @@ The site only misses the backend restart (about 10-30 s).
 - Each dump is written to a `.part` file, read back with `pg_restore --list`,
   and only then renamed into place, so a failed or truncated dump never
   replaces a good one. Dumps are mode 0600.
-- Restore one with the package's client:
-  `pg_restore --clean --if-exists --no-owner -h 127.0.0.1 -U <user> -d <db> <dump>`.
+- Restore one with the package's client, with the backend stopped (as an
+  admin; the deploy account's sudo rules don't cover `stop`):
+
+  ```
+  sudo systemctl stop txwtf-backend
+  pg_restore --clean --if-exists --no-owner -h 127.0.0.1 -U <user> -d <db> <dump>
+  sudo systemctl start txwtf-backend
+  ```
+  A running backend reads and writes the database while it is half restored,
+  and serves the settings it held before the restore until it reloads them (a
+  settings reconcile runs every `TXWTF_SETTINGS_RECONCILE_SECONDS`, 30 s by
+  default).
 - **These dumps live on the host's own disk, and uploads (`data/uploads/`) are
   not in them.** Off-host copies are the host backup's job: copy the newest
   dump, `txwtf.env` and `data/uploads/` (incrementally) to wherever the host's
