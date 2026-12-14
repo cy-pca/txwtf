@@ -7106,6 +7106,38 @@ async def add_group_participants(
     # Someone who has blocked the inviter isn't added.
     blockers = await _blockers_of(session, inviter_id, user_ids)
 
+    # A guest has no /e2ee routes, so it can't join an encrypted group. The
+    # whole list is checked first, so a refusal adds nobody.
+    if conv.is_encrypted:
+        joining = [u for u in user_ids if u != SYSTEM_USER_ID and u not in blockers]
+        guests = set(
+            (
+                await session.exec(
+                    select(User.id).where(
+                        col(User.id).in_(joining),
+                        User.is_guest == True,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        if guests:
+            active = set(
+                (
+                    await session.exec(
+                        select(ConversationParticipant.user_id).where(
+                            ConversationParticipant.conversation_id == conversation_id,
+                            ConversationParticipant.left_at == None,  # noqa: E711
+                        )
+                    )
+                ).all()
+            )
+            if guests - active:
+                raise SocialError(
+                    ErrorCode.E2EEConversationHasGuest,
+                    "Guests can't use end-to-end encryption, so a guest can't "
+                    "join an encrypted group",
+                )
+
     for uid in user_ids:
         if uid == SYSTEM_USER_ID or uid in blockers:
             continue
@@ -7131,13 +7163,6 @@ async def add_group_participants(
         user = (await session.exec(select(User).where(User.id == uid))).first()
         if user is None:
             continue
-        # A guest has no /e2ee routes, so it can't join an encrypted group.
-        if user.is_guest and conv.is_encrypted:
-            raise SocialError(
-                ErrorCode.E2EEConversationHasGuest,
-                "Guests can't use end-to-end encryption, so a guest can't join "
-                "an encrypted group",
-            )
 
         if existing is not None:
             # Re-join: clear left_at, reset to member, record inviter.

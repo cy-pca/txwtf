@@ -24,6 +24,7 @@ from tests.test_dm_bridged import BridgedCase
 from tests.test_guests import _bearer, get_client
 from tests.test_ws_session_revocation import LiveSocket
 from txwtf.core import events as events_mod
+from txwtf.core import notification as notification_mod
 from txwtf.core.db import get_session
 from txwtf.core.model import Conversation, DirectMessage
 
@@ -75,6 +76,13 @@ class RefusalCase(BridgedCase):
                 select(DirectMessage).where(DirectMessage.conversation_id == conv)
             )
             return rows.all()
+
+    async def _members(self, ac, token, conv):
+        resp = await ac.get(
+            f"/social/dm/conversations/{conv}/participants", headers=_bearer(token)
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return {p["user_id"] for p in resp.json()}
 
     def _refused(self, resp, code, words):
         self.assertEqual(resp.status_code, 409, resp.text)
@@ -189,7 +197,7 @@ class TestGuestsCantBeEncrypted(RefusalCase):
     async def test_a_guest_cant_join_an_encrypted_group(self):
         async with LifespanManager(self._app, startup_timeout=60) as manager:
             async with get_client(manager.app) as ac:
-                _, _, _, a = await self._register(ac)
+                a_id, _, _, a = await self._register(ac)
                 b_id, _, _, _ = await self._register(ac)
                 c_id, _, _, _ = await self._register(ac)
                 g_id, _ = await self._guest(ac)
@@ -201,8 +209,30 @@ class TestGuestsCantBeEncrypted(RefusalCase):
                     "E2EEConversationHasGuest",
                     "a guest can't join an encrypted group",
                 )
+                # an account listed before a guest isn't added either, nor
+                # told it was (its notification would go out before a
+                # rollback)
+                sent = []
+
+                async def capture(event):
+                    sent.append(event)
+
+                with (
+                    patch.object(events_mod, "emit_event", capture),
+                    patch.object(notification_mod, "emit_event", capture),
+                ):
+                    self._refused(
+                        await self._add(ac, a, grp, [c_id, g_id]),
+                        "E2EEConversationHasGuest",
+                        "a guest can't join an encrypted group",
+                    )
+                self.assertEqual(
+                    [e for e in sent if c_id in (e.target_user_ids or [])], []
+                )
+                self.assertEqual(await self._members(ac, a, grp), {a_id, b_id})
                 added = await self._add(ac, a, grp, [c_id])
                 self.assertEqual(added.status_code, 200, added.text)
+                self.assertEqual(await self._members(ac, a, grp), {a_id, b_id, c_id})
                 # a plaintext group takes guests as before
                 other = await self._group(ac, a, [b_id])
                 added = await self._add(ac, a, other, [g_id])
