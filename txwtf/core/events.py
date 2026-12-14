@@ -184,6 +184,9 @@ class EventType(str, Enum):
     DM_PARTICIPANT_ROLE_CHANGED = "social.dm_participant_role_changed"
     DM_CONVERSATION_UPDATED = "social.dm_conversation_updated"
     DM_CONVERSATION_DELETED = "social.dm_conversation_deleted"
+    # Sent to each participant's own events.user.<id> (not social.dm.<id>,
+    # which no client may subscribe to): the conversation is now encrypted.
+    DM_CONVERSATION_ENCRYPTED = "social.dm_conversation_encrypted"
 
     # Account monetization & revenue sharing events (POST_TYPES feature 16)
     ACCOUNT_MONETIZED = "social.account_monetized"

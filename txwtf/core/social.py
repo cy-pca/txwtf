@@ -6109,6 +6109,27 @@ async def send_direct_message(
     if await blocked_in_conversation(session, conversation_id, sender_id):
         raise _conversation_refused()
 
+    # An end-to-end encrypted conversation takes no plaintext: its members'
+    # clients read only the encrypted channel, so it would sit readable on the
+    # server and go unseen (docs/ENCRYPTED_MESSAGING.md). Group system
+    # messages don't come through here and stay as they are.
+    encrypted = (
+        await session.exec(
+            select(Conversation.is_encrypted).where(Conversation.id == conversation_id)
+        )
+    ).first()
+    if encrypted:
+        sender = await session.get(User, sender_id)
+        raise SocialError(
+            ErrorCode.E2EEConversationEncrypted,
+            (
+                "Guests can't send in an end-to-end encrypted conversation"
+                if sender is not None and sender.is_guest
+                else "This conversation is end-to-end encrypted: send the message "
+                "encrypted"
+            ),
+        )
+
     # Validate content
     if not content or not content.strip():
         raise SocialError(ErrorCode.InvalidInput, "Message content cannot be empty")
@@ -7110,6 +7131,13 @@ async def add_group_participants(
         user = (await session.exec(select(User).where(User.id == uid))).first()
         if user is None:
             continue
+        # A guest has no /e2ee routes, so it can't join an encrypted group.
+        if user.is_guest and conv.is_encrypted:
+            raise SocialError(
+                ErrorCode.E2EEConversationHasGuest,
+                "Guests can't use end-to-end encryption, so a guest can't join "
+                "an encrypted group",
+            )
 
         if existing is not None:
             # Re-join: clear left_at, reset to member, record inviter.

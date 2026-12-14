@@ -24,6 +24,7 @@
     "CALL_UPDATED": "call.updated",
     "DM_CONVERSATION_CREATED": "social.dm_conversation_created",
     "DM_CONVERSATION_DELETED": "social.dm_conversation_deleted",
+    "DM_CONVERSATION_ENCRYPTED": "social.dm_conversation_encrypted",
     "DM_CONVERSATION_UPDATED": "social.dm_conversation_updated",
     "DM_MESSAGE_DELETED": "social.dm_message_deleted",
     "DM_MESSAGE_EXPIRED": "social.dm_message_expired",

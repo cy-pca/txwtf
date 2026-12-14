@@ -523,6 +523,50 @@ side off, so TX.WTF refuses it (`txwtf/core/dm_bridge.py`).
   settings and rename responses), so a client can leave out its lock button
   and say why.
 
+## Encrypted conversations take no plaintext
+
+Once a conversation is encrypted, its members' clients read only the
+encrypted channel. A plaintext post into it would sit readable on the server
+and go unseen, so TX.WTF refuses one, and keeps guests, who can't encrypt,
+out of encrypted conversations.
+
+- **Plaintext is refused.** `POST /social/dm/conversations/{id}/messages`
+  into an encrypted conversation gets a 409, `E2EEConversationEncrypted`:
+  "This conversation is end-to-end encrypted: send the message encrypted", or
+  for a guest "Guests can't send in an end-to-end encrypted conversation".
+  Nothing is stored. The check is in `send_direct_message`, the path users
+  post through.
+- **Group system messages stay as they are.** The server writes them (add,
+  remove, role, transfer, leave, rename, the idle-guest sweep), about
+  membership changes it made itself, so they reveal nothing it doesn't
+  already hold. They go into encrypted groups in plaintext, as before.
+- **A conversation with a guest can't be encrypted.** Guests have no `/e2ee`
+  routes, so one would be shut out. Encrypting a conversation with an active
+  guest (one who hasn't left) is refused with a 409,
+  `E2EEConversationHasGuest`: "Guests can't use end-to-end encryption, so a
+  conversation with one can't be encrypted". As with bridging, that covers
+  the encrypt route and the first encrypted send. A hub guest is a guest too,
+  but its conversation answers `E2EEConversationBridged` (above), the more
+  specific reason. A conversation encrypted before this rule stays
+  encrypted, guests and all; they then get the plaintext refusal above.
+- **A guest can't join an encrypted group.** Adding one
+  (`POST /social/dm/conversations/{id}/participants`) is refused with the
+  same code: "Guests can't use end-to-end encryption, so a guest can't join
+  an encrypted group".
+- **`can_encrypt`** is on every conversation response (the list, start,
+  group, settings and rename responses). It's false once the conversation is
+  encrypted, when it's bridged, or with an active guest, so a client shows or
+  hides its lock button by it without working out the reasons, and keeps its
+  own words for `bridged`.
+- **Participants are told at cutover.** When a conversation is encrypted,
+  each active participant gets `social.dm_conversation_encrypted` on their
+  own `events.user.<id>` (`target_user_ids` them alone), carrying
+  `{"conversation_id": …, "is_encrypted": true}` and nothing else. An open
+  client then seals its next message instead of sending plaintext. Nobody
+  else gets it. It goes on each user's channel because the conversation's
+  `social.dm.<id>` is one no client may subscribe to (Known limitations).
+  Encrypting again sends nothing.
+
 ## Server API — cross-domain federation (Phase E4)
 
 Cross-domain federation of encrypted DMs. Servers forward opaque ciphertext
@@ -634,7 +678,18 @@ group message is granted to every current participant. See
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.
 - **Bridged conversations can't be encrypted** (above). Their NMDC side reads
-  them in plaintext through a sublevels hub.
+  them in plaintext through a sublevels hub. Nor can conversations with a
+  guest (above).
+- **Group system messages aren't shown in encrypted groups.** They stay
+  plaintext (above), and encryption-aware clients read only the encrypted
+  channel, so they don't show them there. It's a display gap, not a leak.
+- **The live DM events reach no client.** The events on `social.dm.<id>`
+  (messages sent and read, reactions, group changes, the content-free
+  encrypted-send ping) go to a channel the socket doesn't offer, so clients'
+  live DM updates come from the DM notification on `notifications.user.<id>`.
+  Opening `social.dm.<id>` needs a per-conversation check of who may
+  subscribe. `social.dm_conversation_encrypted` goes to each participant's
+  own channel instead.
 
 ## Testing
 

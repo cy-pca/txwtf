@@ -365,6 +365,10 @@ class ConversationResponse(BaseModel):
     # a participant, or with an active hub guest. A bridged conversation can't
     # be end-to-end encrypted.
     bridged: bool = False
+    # Whether it can be encrypted now: not yet encrypted, not bridged, and no
+    # active guest (guests have no /e2ee routes). A client shows its lock
+    # button by this, and its own words for ``bridged``.
+    can_encrypt: bool = False
 
 
 class GroupParticipantResponse(BaseModel):
@@ -3996,9 +4000,7 @@ def create_social_router(
                     user_id=token_payload["user_id"],
                     conversation_ids=[c.id for c in conversations],
                 )
-                bridged = await dm_bridge.bridged_conversation_ids(
-                    session, [c.id for c in conversations]
-                )
+                flags = await dm_bridge.encryption_flags(session, conversations)
 
                 return [
                     ConversationResponse(
@@ -4014,7 +4016,7 @@ def create_social_router(
                         is_encrypted=bool(c.is_encrypted),
                         unread_count=read.get(c.id, (None, None))[0],
                         last_read_at=read.get(c.id, (None, None))[1],
-                        bridged=c.id in bridged,
+                        **flags[c.id],
                     )
                     for c in conversations
                 ]
@@ -4050,7 +4052,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
-                    bridged=await dm_bridge.is_bridged(session, conv.id),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.post(
@@ -4085,7 +4087,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
-                    bridged=await dm_bridge.is_bridged(session, conv.id),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.get(
@@ -4380,7 +4382,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
-                    bridged=await dm_bridge.is_bridged(session, conv.id),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.post(
@@ -4629,7 +4631,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
-                    bridged=await dm_bridge.is_bridged(session, conv.id),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.delete(

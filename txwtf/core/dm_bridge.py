@@ -21,10 +21,15 @@ A conversation is bridged when either:
 ``mark_conversation_encrypted`` refuses a bridged conversation
 (``E2EEConversationBridged``). A conversation encrypted before it was bridged
 stays encrypted.
+
+It refuses one with any other active guest too (``E2EEConversationHasGuest``):
+guests have no /e2ee routes. A hub guest's conversation answers as bridged,
+the more specific reason. ``encryption_flags`` gives clients both answers,
+``bridged`` and ``can_encrypt``, so they needn't work out the reasons.
 """
 
 from datetime import datetime, timezone
-from typing import Iterable, Set
+from typing import Dict, Iterable, Set
 
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -64,6 +69,47 @@ async def bridged_conversation_ids(
 
 async def is_bridged(session: AsyncSession, conversation_id: int) -> bool:
     return conversation_id in await bridged_conversation_ids(session, [conversation_id])
+
+
+async def guest_conversation_ids(
+    session: AsyncSession, conversation_ids: Iterable[int]
+) -> Set[int]:
+    """Which of ``conversation_ids`` have an active guest participant, hub
+    guest or not."""
+    ids = list(conversation_ids)
+    if not ids:
+        return set()
+    rows = await session.exec(
+        select(ConversationParticipant.conversation_id)
+        .join(User, User.id == ConversationParticipant.user_id)
+        .where(
+            col(ConversationParticipant.conversation_id).in_(ids),
+            ConversationParticipant.left_at == None,  # noqa: E711
+            User.is_guest == True,  # noqa: E712
+        )
+    )
+    return set(rows.all())
+
+
+async def encryption_flags(
+    session: AsyncSession, conversations: Iterable[Conversation]
+) -> Dict[int, Dict[str, bool]]:
+    """For each conversation, ``{"bridged": ..., "can_encrypt": ...}``, as
+    ConversationResponse carries them. ``can_encrypt`` is false once it's
+    encrypted, when it's bridged, or with an active guest."""
+    convs = list(conversations)
+    ids = [c.id for c in convs]
+    bridged = await bridged_conversation_ids(session, ids)
+    with_guest = await guest_conversation_ids(session, ids)
+    return {
+        c.id: {
+            "bridged": c.id in bridged,
+            "can_encrypt": not c.is_encrypted
+            and c.id not in bridged
+            and c.id not in with_guest,
+        }
+        for c in convs
+    }
 
 
 async def mark_conversation_bridged(

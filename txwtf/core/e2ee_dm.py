@@ -51,7 +51,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from txwtf.core.codes import ErrorCode
-from txwtf.core.dm_bridge import is_bridged
+from txwtf.core.dm_bridge import guest_conversation_ids, is_bridged
 from txwtf.core.e2ee_keys import LEGACY_DEVICE_ID, get_device
 from txwtf.core.errors import E2EEDeviceMismatchError, E2EEError, SocialError
 from txwtf.core.model import (
@@ -211,12 +211,19 @@ async def mark_conversation_encrypted(
     content for the conversation. Idempotent. Both ways in (the encrypt
     route, and the first encrypted send) come here, so a conversation that
     reaches a Direct Connect hub is refused here (``E2EEConversationBridged``,
-    txwtf.core.dm_bridge); one encrypted before it was bridged stays so.
+    txwtf.core.dm_bridge), and so is one with an active guest
+    (``E2EEConversationHasGuest``: guests have no /e2ee routes, so one would
+    be shut out). One encrypted before either stays so.
+
+    With ``do_commit`` a cutover tells the participants
+    (:func:`emit_conversation_encrypted`); without it, the caller does once
+    it has committed.
     """
     await _verify_participant(session, conversation_id, user_id)
     conv = await _load_conversation(session, conversation_id)
 
-    if not conv.is_encrypted:
+    cut_over = not conv.is_encrypted
+    if cut_over:
         if await is_bridged(session, conversation_id):
             raise E2EEError(
                 ErrorCode.E2EEConversationBridged,
@@ -224,6 +231,8 @@ async def mark_conversation_encrypted(
                 "can't read end-to-end encrypted messages, so it can't be "
                 "encrypted",
             )
+        if conversation_id in await guest_conversation_ids(session, [conversation_id]):
+            raise E2EEError(ErrorCode.E2EEConversationHasGuest, GUEST_REFUSAL)
         conv.is_encrypted = True
         # Hide legacy plaintext history at cutover.
         await session.exec(
@@ -237,7 +246,56 @@ async def mark_conversation_encrypted(
     if do_commit:
         await session.commit()
         await session.refresh(conv)
+        if cut_over:
+            await emit_conversation_encrypted(session, conversation_id)
     return conv
+
+
+GUEST_REFUSAL = (
+    "Guests can't use end-to-end encryption, so a conversation with one "
+    "can't be encrypted"
+)
+
+
+async def emit_conversation_encrypted(
+    session: AsyncSession, conversation_id: int
+) -> None:
+    """Tell each active participant that the conversation is now encrypted
+    (``social.dm_conversation_encrypted``), so an open client seals its next
+    message instead of sending plaintext the server would refuse.
+
+    Each gets it on their own ``events.user.<id>``, with ``target_user_ids``
+    them alone, as call events go: the conversation's ``social.dm.<id>`` is a
+    channel no client may subscribe to. It carries the conversation id and
+    the flag, nothing else. A failed send doesn't undo the cutover; the
+    client's next read of the conversation, or a refused send, tells it.
+    """
+    try:
+        from txwtf.core.events import EventCategory, EventType, TxEvent, emit_event
+
+        ids = (
+            await session.exec(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conversation_id,
+                    ConversationParticipant.left_at == None,  # noqa: E711
+                )
+            )
+        ).all()
+        for uid in ids:
+            await emit_event(
+                TxEvent(
+                    event_type=EventType.DM_CONVERSATION_ENCRYPTED,
+                    category=EventCategory.SOCIAL,
+                    channel=f"events.user.{uid}",
+                    user_id=uid,
+                    target_user_ids=[uid],
+                    data={"conversation_id": conversation_id, "is_encrypted": True},
+                )
+            )
+    except Exception as exc:  # the event must not undo the cutover
+        logger.warning(
+            "conversation.encrypted event for %s failed: %s", conversation_id, exc
+        )
 
 
 def _key_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -482,7 +540,8 @@ async def send_encrypted_message(
     if await blocked_in_conversation(session, conversation_id, sender_id):
         raise _conversation_refused()
 
-    if not conv.is_encrypted:
+    cut_over = not conv.is_encrypted
+    if cut_over:
         if not auto_encrypt:
             raise E2EEError(
                 ErrorCode.E2EEConversationNotEncrypted,
@@ -667,6 +726,8 @@ async def send_encrypted_message(
             )
     except Exception as exc:  # a failed ping must not void the send
         logger.warning("Encrypted DM event emit failed: %s", exc)
+    if cut_over:
+        await emit_conversation_encrypted(session, conversation_id)
 
     logger.info("Sent encrypted DM %s in conversation %s", message.id, conversation_id)
     return message
