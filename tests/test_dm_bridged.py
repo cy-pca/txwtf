@@ -112,7 +112,9 @@ class TestHubGuests(BridgedCase):
                 self.assertTrue(group.json()["bridged"])
                 self._refused_as_bridged(await self._encrypt(ac, a, group.json()["id"]))
 
-    async def test_a_device_key_guests_conversation_can_be_encrypted(self):
+    async def test_a_device_key_guest_doesnt_bridge_it(self):
+        # It can't be encrypted either, for its guest
+        # (tests/test_dm_encrypted_refusal.py), but not as bridged.
         async with LifespanManager(self._app, startup_timeout=60) as manager:
             async with get_client(manager.app) as ac:
                 a_id, _, _, a = await self._register(ac)
@@ -121,7 +123,8 @@ class TestHubGuests(BridgedCase):
                 started = await self._conversation(ac, signed.json()["token"], a_id)
                 self.assertFalse(started["bridged"])
                 resp = await self._encrypt(ac, a, started["id"])
-                self.assertEqual(resp.status_code, 200, resp.text)
+                self.assertEqual(resp.status_code, 409, resp.text)
+                self.assertIn("E2EEConversationHasGuest", resp.json()["detail"])
 
 
 class TestTheMark(BridgedCase):

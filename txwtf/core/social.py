@@ -6109,6 +6109,27 @@ async def send_direct_message(
     if await blocked_in_conversation(session, conversation_id, sender_id):
         raise _conversation_refused()
 
+    # An end-to-end encrypted conversation takes no plaintext: its members'
+    # clients read only the encrypted channel, so it would sit readable on the
+    # server and go unseen (docs/ENCRYPTED_MESSAGING.md). Group system
+    # messages don't come through here and stay as they are.
+    encrypted = (
+        await session.exec(
+            select(Conversation.is_encrypted).where(Conversation.id == conversation_id)
+        )
+    ).first()
+    if encrypted:
+        sender = await session.get(User, sender_id)
+        raise SocialError(
+            ErrorCode.E2EEConversationEncrypted,
+            (
+                "Guests can't send in an end-to-end encrypted conversation"
+                if sender is not None and sender.is_guest
+                else "This conversation is end-to-end encrypted: send the message "
+                "encrypted"
+            ),
+        )
+
     # Validate content
     if not content or not content.strip():
         raise SocialError(ErrorCode.InvalidInput, "Message content cannot be empty")
@@ -7084,6 +7105,38 @@ async def add_group_participants(
     inviter_name = await _username_for(session, inviter_id)
     # Someone who has blocked the inviter isn't added.
     blockers = await _blockers_of(session, inviter_id, user_ids)
+
+    # A guest has no /e2ee routes, so it can't join an encrypted group. The
+    # whole list is checked first, so a refusal adds nobody.
+    if conv.is_encrypted:
+        joining = [u for u in user_ids if u != SYSTEM_USER_ID and u not in blockers]
+        guests = set(
+            (
+                await session.exec(
+                    select(User.id).where(
+                        col(User.id).in_(joining),
+                        User.is_guest == True,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        if guests:
+            active = set(
+                (
+                    await session.exec(
+                        select(ConversationParticipant.user_id).where(
+                            ConversationParticipant.conversation_id == conversation_id,
+                            ConversationParticipant.left_at == None,  # noqa: E711
+                        )
+                    )
+                ).all()
+            )
+            if guests - active:
+                raise SocialError(
+                    ErrorCode.E2EEConversationHasGuest,
+                    "Guests can't use end-to-end encryption, so a guest can't "
+                    "join an encrypted group",
+                )
 
     for uid in user_ids:
         if uid == SYSTEM_USER_ID or uid in blockers:

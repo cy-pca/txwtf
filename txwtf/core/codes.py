@@ -356,8 +356,11 @@ ErrorCode = IntEnum(
         # preserve values). E2EEConversationBridged: encrypting a conversation
         # that reaches a Direct Connect hub. E2EEConversationEncrypted: a
         # plaintext message into an end-to-end encrypted conversation.
+        # E2EEConversationHasGuest: encrypting a conversation with a guest, or
+        # adding a guest to an encrypted group (guests have no /e2ee routes).
         "E2EEConversationBridged",
         "E2EEConversationEncrypted",
+        "E2EEConversationHasGuest",
     ],
 )
 

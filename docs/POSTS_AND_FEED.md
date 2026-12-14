@@ -686,7 +686,7 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | POST | `/social/dm/conversations` | Start a 1-to-1 conversation |
 | POST | `/social/dm/conversations/group` | Create a group |
 | GET | `/social/dm/conversations/{id}/messages` | List messages |
-| POST | `/social/dm/conversations/{id}/messages` | Send a message (`price_scrip`, `expires_in`) |
+| POST | `/social/dm/conversations/{id}/messages` | Send a message (`price_scrip`, `expires_in`); refused into an encrypted conversation (409 `E2EEConversationEncrypted`, ENCRYPTED_MESSAGING.md) |
 | POST | `/social/dm/conversations/{id}/read` | Mark read |
 | POST | `/social/dm/conversations/{id}/bridged` | Mark it as reaching a Direct Connect hub, so it can't be encrypted (participants; set once) |
 | PUT | `/social/dm/conversations/{id}/settings` | Set conversation settings (TTL) |
@@ -694,7 +694,7 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | DELETE | `/social/dm/conversations/{id}` | Delete group (owner) |
 | POST | `/social/dm/conversations/{id}/leave` | Leave group |
 | GET | `/social/dm/conversations/{id}/participants` | List participants |
-| POST | `/social/dm/conversations/{id}/participants` | Add participants |
+| POST | `/social/dm/conversations/{id}/participants` | Add participants (not a guest to an encrypted group: 409 `E2EEConversationHasGuest`) |
 | DELETE | `/social/dm/conversations/{id}/participants/{user_id}` | Remove participant |
 | PUT | `/social/dm/conversations/{id}/participants/{user_id}/role` | Change role |
 | POST | `/social/dm/conversations/{id}/participants/{user_id}/transfer-ownership` | Transfer ownership |
