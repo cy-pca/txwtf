@@ -488,6 +488,41 @@ SPA can render the lock state.
 Tables (`migration e1f2a3`): `conversation.is_encrypted`, `encrypted_message`,
 `encrypted_message_key`.
 
+## Bridged conversations
+
+A sublevels hub carries TX.WTF conversations to its Direct Connect (NMDC)
+users, who read them in plaintext. It posts and reads with an NMDC user's own
+TX.WTF session, and signs in its NMDC guests as hub guests
+(`POST /guest/login/hub`). Encrypting such a conversation would cut its NMDC
+side off, so TX.WTF refuses it (`txwtf/core/dm_bridge.py`).
+
+**What counts as bridged:**
+- a participant marked it, with `POST /social/dm/conversations/{id}/bridged`
+  (`conversation.bridged_at`, migration `dm3c4a`). Any active participant may
+  mark it: they already hold the plaintext and may decline encryption, so
+  marking their own conversation reveals nothing and takes away nothing they
+  couldn't. A non-participant gets a 403, as on the other conversation routes.
+  The mark is set once and never cleared, so it can only keep a conversation
+  unencrypted. Or
+- an active participant is a hub guest. That needs no mark, so 1:1
+  conversations and groups with one are covered from the start.
+
+**What happens:**
+- Encrypting a bridged conversation is refused with a 409:
+  `E2EEConversationBridged`, "This conversation reaches a Direct Connect hub,
+  whose users can't read end-to-end encrypted messages, so it can't be
+  encrypted". That covers both the encrypt route and the first encrypted
+  send, since both cut over in `mark_conversation_encrypted`.
+- A conversation encrypted before it was bridged stays encrypted. The hub
+  keeps its own guard for those: it doesn't post into them, and it only
+  announces their messages.
+- A mark that lands between `mark_conversation_encrypted`'s check and its
+  commit leaves a conversation both encrypted and bridged. The hub's guard
+  for encrypted conversations covers that case as it covers the others.
+- `bridged` is on every conversation response (the list, start, group,
+  settings and rename responses), so a client can leave out its lock button
+  and say why.
+
 ## Server API — cross-domain federation (Phase E4)
 
 Cross-domain federation of encrypted DMs. Servers forward opaque ciphertext
@@ -598,6 +633,8 @@ group message is granted to every current participant. See
 - **Metadata is not hidden.** The server sees who talks to whom and when.
 - **Cutover is one-way.** Encrypting a conversation hides its prior plaintext
   history and cannot be undone.
+- **Bridged conversations can't be encrypted** (above). Their NMDC side reads
+  them in plaintext through a sublevels hub.
 
 ## Testing
 

@@ -352,6 +352,12 @@ ErrorCode = IntEnum(
         "CallFull",
         "CallEnded",
         "CallBusy",
+        # Bridged conversations (docs/ENCRYPTED_MESSAGING.md, appended to
+        # preserve values). E2EEConversationBridged: encrypting a conversation
+        # that reaches a Direct Connect hub. E2EEConversationEncrypted: a
+        # plaintext message into an end-to-end encrypted conversation.
+        "E2EEConversationBridged",
+        "E2EEConversationEncrypted",
     ],
 )
 

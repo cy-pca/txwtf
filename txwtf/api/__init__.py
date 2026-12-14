@@ -834,6 +834,8 @@ async def map_txwtf_errors(default_status_code=400, code_map=None):
         ErrorCode.DMMessageNotFound: 404,
         ErrorCode.ConversationNotFound: 404,
         ErrorCode.ConversationAccessDenied: 403,
+        ErrorCode.E2EEConversationBridged: 409,
+        ErrorCode.E2EEConversationEncrypted: 409,
         # A guest on something only an account may do (CALLS_AND_GUESTS.md).
         ErrorCode.GuestNotAllowed: 403,
         # Wallet errors

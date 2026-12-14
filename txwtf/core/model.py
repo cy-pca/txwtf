@@ -2347,6 +2347,15 @@ class Conversation(SystemObject, table=True):
     # plaintext DirectMessage rows, and legacy plaintext history is hidden.
     is_encrypted: bool = Field(default=False, index=True)
 
+    # When a participant marked the conversation as reaching a Direct Connect
+    # hub (POST .../bridged; txwtf.core.dm_bridge): set once, never cleared.
+    # A bridged conversation can't be end-to-end encrypted, since the hub's
+    # users read it in plaintext (docs/ENCRYPTED_MESSAGING.md, "Bridged
+    # conversations"). One with an active hub guest is bridged without it.
+    bridged_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
     # Last activity for sorting
     last_message_at: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True))
