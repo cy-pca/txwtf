@@ -244,7 +244,14 @@ class Store:
         stay, and every later write's rev + 1 would be skipped as older. A path
         changed since (``_kept``: a commit applied, another read taken) keeps a
         later rev. Without ``since`` (a read in a caller's transaction, which may
-        have begun before what the store holds), a later rev always stays."""
+        have begun before what the store holds), a later rev always stays.
+
+        So the store's own connection must be the primary's: a replica's lagging
+        revs would be taken for a restore. It is: the backend starts the store
+        on ``TXWTF_API_DB_URL``'s engine, and only that store reconciles and
+        hears the bus. A session on a replica (``db.get_read_session``,
+        ``TXWTF_API_READ_DATABASE_URL``; nothing in txwtf uses one yet) gets a
+        store of its own that reads only through sessions."""
         if n.rev < self.rev(n.path) and (since is None or self._kept(n.path, since)):
             return
         if n.deleted:
