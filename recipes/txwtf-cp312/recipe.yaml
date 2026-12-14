@@ -46,9 +46,9 @@ depends:
     # (tests/test_libcvc_pins.py), both names, or the resolve may pick
     # libcvc-cuda or a libcvc build pycvc wasn't built against.
     - name: pycvc-cp312
-      version: "==4.0.14+cvc.1"
+      version: "==4.0.17+cvc.1"
     - name: libcvc
-      version: "==4.0.14+cvc.2"
+      version: "==4.0.17+cvc.2"
     # Everything poetry.lock installs for `--only main --extras "postgres s3
     # mail geo perf"` on CPython 3.12 linux, txwtf-client included. Written
     # and checked by scripts/cvcpkg_pins.py (recipe-write / recipe-check);
