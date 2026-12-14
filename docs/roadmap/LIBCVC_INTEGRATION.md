@@ -90,9 +90,10 @@ in cvcpkg. It is in sublevels' prefix already.
   2026-12-09) and was removed in #77.
 - `txwtf.cvc.run_dsl` runs a program through `pycvc.Exec`, off the event loop, under a resource
   policy (steps, time, memory) in a fresh, private app tree with no access to server state.
-  - libcvc 4.0.14 doesn't pass these limits on to processes a program spawns or forks, and an
-    `Exec.run` can't be cancelled. So until libcvc does, TX.WTF refuses `spawn`, `spawn-isolated`
-    and `fork`, checks a deadline in every native, and caps concurrent native calls per run.
+  - libcvc (4.0.14 through 4.0.17; transfix/libcvc#1817) doesn't pass these limits on to processes
+    a program spawns or forks, and an `Exec.run` can't be cancelled. So until libcvc does, TX.WTF
+    refuses `spawn`, `spawn-isolated` and `fork`, checks a deadline in every native, and caps
+    concurrent native calls per run.
   - No route runs user programs yet. One is added only after those limits hold.
 - TX.WTF's financial verbs (bank, market) are defined once, in `txwtf.dsl`, over two backends:
   - txwtf.core, in a session as the caller (never the system user);
