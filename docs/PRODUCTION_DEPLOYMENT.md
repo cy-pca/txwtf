@@ -532,7 +532,8 @@ cd /root/txwtf
 ```
 
 Rollback does not run migrations or restore backups; if the bad commit ran a
-destructive migration, restore the backup `auto-deploy.sh` took first.
+destructive migration, restore the backup `auto-deploy.sh` took first, with
+the backend stopped ([Restore from Backup](#restore-from-backup)).
 
 ### Re-running or dispatching a deploy
 
@@ -1013,6 +1014,12 @@ Use the built-in restore commands:
 # Restore uploaded files
 ./scripts/deploy-production.sh --restore-files backups/uploads/txwtf_uploads_YYYYMMDD_HHMMSS.tar.gz
 ```
+
+`--restore-db` stops the backend for the restore and starts it again after.
+Restore with the backend stopped however you do it: a running backend reads
+and writes the database while it is half restored, and serves the settings it
+held before the restore until it reloads them (a settings reconcile runs
+every `TXWTF_SETTINGS_RECONCILE_SECONDS`, 30 s by default).
 
 Or manually:
 

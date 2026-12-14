@@ -565,22 +565,41 @@ restore_database() {
     # Source env file for credentials
     source "$ENV_FILE" 2>/dev/null || true
     
-    # Decompress and restore
+    # Stop the backend for the restore. Left running, it would read and write
+    # a half-restored database, and keep serving the settings it held before
+    # (txwtf/core/settings.py) until its next reconcile.
+    local compose_cmd=$(get_compose_cmd)
+    local backend_was_running=false
+    if [ "$(docker inspect -f '{{.State.Running}}' txwtf-prod-backend 2>/dev/null)" = "true" ]; then
+        backend_was_running=true
+        log_info "Stopping the backend for the restore..."
+        $compose_cmd stop backend
+    fi
+    
+    # Decompress and restore (keeping psql's status: set -e would exit here)
+    local status=0
     if [[ "$backup_file" == *.gz ]]; then
         gunzip -c "$backup_file" | docker exec -i txwtf-prod-postgres psql \
             -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}"
+            -d "${POSTGRES_DB:-txwtf}" || status=$?
     else
         cat "$backup_file" | docker exec -i txwtf-prod-postgres psql \
             -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}"
+            -d "${POSTGRES_DB:-txwtf}" || status=$?
     fi
     
-    if [ $? -eq 0 ]; then
+    if [ "$status" -eq 0 ]; then
         log_success "Database restored successfully"
     else
         log_error "Database restore failed"
+        if [ "$backend_was_running" = true ]; then
+            log_warn "The backend is still stopped; check the database, then: $compose_cmd up -d backend"
+        fi
         exit 1
+    fi
+    
+    if [ "$backend_was_running" = true ]; then
+        start_backend
     fi
 }
 
