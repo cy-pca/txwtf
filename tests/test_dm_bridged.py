@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 import sqlalchemy as sa
+import sqlalchemy.ext.asyncio
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from asgi_lifespan import LifespanManager
@@ -248,3 +249,84 @@ class TestBridgedMigration(unittest.TestCase):
         self.assertIsNone(value)  # existing conversations aren't bridged
         self._run(self.m.downgrade)
         self.assertNotIn("bridged_at", self._columns())
+
+
+def _server_urls():
+    """The PostgreSQL and MySQL databases configured here: the integration lane's
+    ``TXWTF_API_DB_URL``, else ``TXWTF_TEST_POSTGRES_URL`` and ``TXWTF_TEST_MYSQL_URL``
+    (as tests/test_settings_import.py reads them)."""
+    lane = os.environ.get("TXWTF_API_DB_URL", "")
+    urls = []
+    for scheme, var in (
+        ("postgresql", "TXWTF_TEST_POSTGRES_URL"),
+        ("mysql", "TXWTF_TEST_MYSQL_URL"),
+    ):
+        url = lane if lane.startswith(scheme) else os.environ.get(var, "")
+        if url:
+            urls.append(url)
+    return urls
+
+
+class TestBridgedMigrationOnServers(unittest.IsolatedAsyncioTestCase):
+    """dm3c4a on PostgreSQL and MySQL, where one is configured: in a database of its
+    own, made and dropped here, whose conversation table predates it."""
+
+    async def test_up_twice_then_down(self):
+        urls = _server_urls()
+        if not urls:
+            self.skipTest("no PostgreSQL or MySQL configured")
+        m = _load_migration("dm3c4a_conversation_bridged_at.py")
+        for url in urls:
+            with self.subTest(backend=sa.engine.make_url(url).get_backend_name()):
+                await self._on(url, m)
+
+    async def _on(self, url, m):
+        base = sa.engine.make_url(url)
+        pg = base.get_backend_name() == "postgresql"
+        name = f"{base.database}_dm3c4a_{os.urandom(4).hex()}"
+        quoted = f'"{name}"' if pg else f"`{name}`"
+        admin = sa.ext.asyncio.create_async_engine(url, isolation_level="AUTOCOMMIT")
+        async with admin.connect() as conn:
+            await conn.execute(sa.text(f"CREATE DATABASE {quoted}"))
+        engine = sa.ext.asyncio.create_async_engine(base.set(database=name))
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    sa.text(
+                        "CREATE TABLE conversation (id INTEGER PRIMARY KEY, "
+                        "is_encrypted BOOLEAN NOT NULL DEFAULT false)"
+                    )
+                )
+                await conn.execute(sa.text("INSERT INTO conversation (id) VALUES (7)"))
+
+            async def run(fn):
+                def go(sync_conn):
+                    with Operations.context(MigrationContext.configure(sync_conn)):
+                        fn()
+
+                async with engine.begin() as conn:
+                    await conn.run_sync(go)
+
+            async def columns():
+                async with engine.connect() as conn:
+                    return await conn.run_sync(
+                        lambda c: {
+                            x["name"] for x in sa.inspect(c).get_columns("conversation")
+                        }
+                    )
+
+            await run(m.upgrade)
+            await run(m.upgrade)  # guarded: a second run changes nothing
+            self.assertIn("bridged_at", await columns())
+            async with engine.connect() as conn:
+                value = await conn.scalar(
+                    sa.text("SELECT bridged_at FROM conversation WHERE id = 7")
+                )
+            self.assertIsNone(value)
+            await run(m.downgrade)
+            self.assertNotIn("bridged_at", await columns())
+        finally:
+            await engine.dispose()
+            async with admin.connect() as conn:
+                await conn.execute(sa.text(f"DROP DATABASE IF EXISTS {quoted}"))
+            await admin.dispose()

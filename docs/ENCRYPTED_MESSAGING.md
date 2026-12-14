@@ -516,6 +516,9 @@ side off, so TX.WTF refuses it (`txwtf/core/dm_bridge.py`).
 - A conversation encrypted before it was bridged stays encrypted. The hub
   keeps its own guard for those: it doesn't post into them, and it only
   announces their messages.
+- A mark that lands between `mark_conversation_encrypted`'s check and its
+  commit leaves a conversation both encrypted and bridged. The hub's guard
+  for encrypted conversations covers that case as it covers the others.
 - `bridged` is on every conversation response (the list, start, group,
   settings and rename responses), so a client can leave out its lock button
   and say why.
