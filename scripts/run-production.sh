@@ -759,7 +759,8 @@ restore_database() {
     
     # Read the whole backup before anything changes. A truncated one would
     # load part of the data and commit it (psql ends a COPY at the end of its
-    # input). A plain pg_dump ends with this line, and gunzip fails on a
+    # input). A plain pg_dump writes this line last, followed only by
+    # \unrestrict from pg_dump 16.10 and 17.6 on, and gunzip fails on a
     # truncated .gz.
     log_info "Checking the backup..."
     local backup_tail
