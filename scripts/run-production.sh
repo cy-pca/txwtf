@@ -731,6 +731,15 @@ backup_database() {
     log_info "To restore, use: $(basename "$0") --restore ${backup_file}.gz"
 }
 
+# Print a database backup's SQL, decompressing a .gz one
+read_backup() {
+    if [[ "$1" == *.gz ]]; then
+        gunzip -c -- "$1"
+    else
+        cat -- "$1"
+    fi
+}
+
 # Restore database from backup
 restore_database() {
     local backup_file="$1"
@@ -748,31 +757,72 @@ restore_database() {
         exit 1
     fi
     
+    # Read the whole backup before anything changes. A truncated one would
+    # load part of the data and commit it (psql ends a COPY at the end of its
+    # input). A plain pg_dump ends with this line, and gunzip fails on a
+    # truncated .gz.
+    log_info "Checking the backup..."
+    local backup_tail
+    if ! backup_tail=$(set -o pipefail; read_backup "$backup_file" | tail -n 5) \
+        || ! grep -qx -- '-- PostgreSQL database dump complete' <<< "$backup_tail"; then
+        log_error "Not a complete pg_dump backup (plain SQL, as --backup writes): $backup_file"
+        exit 1
+    fi
+
     log_warn "This will REPLACE ALL DATA in the database!"
     read -p "Are you sure you want to restore from $backup_file? (yes/no): " confirm
-    
+
     if [ "$confirm" != "yes" ]; then
         log_info "Restore cancelled"
         exit 0
     fi
-    
+
     # Source env file for credentials
     source "$ENV_FILE" 2>/dev/null || true
-    
+
     log_info "Restoring database from: $backup_file"
-    
-    # Decompress and restore
-    if [[ "$backup_file" == *.gz ]]; then
-        gunzip -c "$backup_file" | docker exec -i txwtf-prod-postgres psql \
-            -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}"
-    else
-        docker exec -i txwtf-prod-postgres psql \
-            -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}" < "$backup_file"
+
+    # Stop the backend for the restore. Left running, it would read and write
+    # a half-restored database, and keep serving the settings it held before
+    # (txwtf/core/settings.py) until its next reconcile.
+    local backend_was_running=false
+    if [ "$(docker inspect -f '{{.State.Running}}' txwtf-prod-backend 2>/dev/null)" = "true" ]; then
+        backend_was_running=true
+        log_info "Stopping the backend for the restore..."
+        $DOCKER_COMPOSE -f "$COMPOSE_FILE" --env-file "$ENV_FILE" stop backend
     fi
-    
+
+    # Empty the public schema, then load the backup, all in one transaction,
+    # as deploy-production.sh --restore-db does (its comment says why).
+    # Keeping psql's status: set -e would exit here.
+    local status=0
+    read_backup "$backup_file" | docker exec -i txwtf-prod-postgres psql \
+        -X --quiet --output=/dev/null --single-transaction -v ON_ERROR_STOP=1 \
+        -U "${POSTGRES_USER:-txwtf}" \
+        -d "${POSTGRES_DB:-txwtf}" \
+        -c "SET lock_timeout = '1min'" \
+        -c 'SET client_min_messages = warning' \
+        -c 'DROP SCHEMA public CASCADE' \
+        -c 'CREATE SCHEMA public AUTHORIZATION pg_database_owner' \
+        -c 'GRANT USAGE ON SCHEMA public TO PUBLIC' \
+        -c "COMMENT ON SCHEMA public IS 'standard public schema'" \
+        -f - || status=$?
+
+    if [ "$status" -ne 0 ]; then
+        log_error "Database restore failed; it ran as one transaction, so the database is unchanged"
+        if [ "$backend_was_running" = true ]; then
+            log_warn "The backend is still stopped; check the database, then: $DOCKER_COMPOSE -f $COMPOSE_FILE --env-file $ENV_FILE up -d backend"
+        fi
+        exit 1
+    fi
+
     log_success "Database restored from: $backup_file"
+
+    if [ "$backend_was_running" = true ]; then
+        log_info "Starting the backend again..."
+        $DOCKER_COMPOSE -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d backend
+        log_info "View logs with: $(basename "$0") --logs backend"
+    fi
 }
 
 # Reset database (dangerous!)
