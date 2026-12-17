@@ -1018,9 +1018,9 @@ Use the built-in restore commands:
 `--restore-db` replaces everything in the database with the backup's
 contents:
 
-- It first reads the whole backup. The file must decompress and end with
-  pg_dump's `-- PostgreSQL database dump complete` line, so a truncated backup
-  is refused before anything changes.
+- It first reads the whole backup. The file must decompress, and its last
+  lines must include pg_dump's `-- PostgreSQL database dump complete` line, so
+  a truncated backup is refused before anything changes.
 - It stops the backend, then empties the `public` schema and loads the dump in
   one transaction. If any statement fails, the whole restore rolls back, the
   database is unchanged, the command exits non-zero, and the backend is left
@@ -1070,6 +1070,11 @@ Keep the schema reset and `ON_ERROR_STOP`. The backups have no `DROP`
 statements, so a dump piped into a database that has its tables fails on
 every `CREATE`, and the `COPY`s that don't collide add the backup's rows to
 the current ones. psql still exits 0.
+
+Run the restore with the database container's own `psql`, as above and as the
+scripts do. pg_dump from PostgreSQL 16.10 and 17.6 on starts a plain dump with
+a `\restrict` meta-command and ends it with `\unrestrict`, and an older `psql`
+doesn't know them.
 
 ---
 
