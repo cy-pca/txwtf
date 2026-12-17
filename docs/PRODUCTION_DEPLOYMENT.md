@@ -1015,7 +1015,23 @@ Use the built-in restore commands:
 ./scripts/deploy-production.sh --restore-files backups/uploads/txwtf_uploads_YYYYMMDD_HHMMSS.tar.gz
 ```
 
-`--restore-db` stops the backend for the restore and starts it again after.
+`--restore-db` replaces everything in the database with the backup's
+contents:
+
+- It first reads the whole backup. The file must decompress and end with
+  pg_dump's `-- PostgreSQL database dump complete` line, so a truncated backup
+  is refused before anything changes.
+- It stops the backend, then empties the `public` schema and loads the dump in
+  one transaction. If any statement fails, the whole restore rolls back, the
+  database is unchanged, the command exits non-zero, and the backend is left
+  stopped.
+- After a successful restore, it starts the backend again.
+- The schema is made again as a new PostgreSQL 15+ database has it. Extensions
+  in `public` come back from the dump's `CREATE EXTENSION` lines.
+- Only `public` is reset, and that's the only schema TX.WTF uses. A database
+  with another schema makes the dump's `CREATE SCHEMA` fail, so the restore is
+  rolled back.
+
 Restore with the backend stopped however you do it: a running backend reads
 and writes the database while it is half restored, and serves the settings it
 held before the restore until it reloads them (a settings reconcile runs
@@ -1033,13 +1049,27 @@ docker compose -f docker-compose.production.yml --env-file .env.production up -d
 # Wait for it to be healthy
 sleep 10
 
-# Restore the backup
+# Check that the backup is whole: this prints the line only if it is
+gunzip -c backups/postgres/txwtf_YYYYMMDD_HHMMSS.sql.gz | tail -n 5 | \
+  grep -x -- '-- PostgreSQL database dump complete'
+
+# Replace the database's contents with the backup, in one transaction
 gunzip -c backups/postgres/txwtf_YYYYMMDD_HHMMSS.sql.gz | \
-  docker exec -i txwtf-prod-postgres psql -U txwtf -d txwtf
+  docker exec -i txwtf-prod-postgres psql -X --single-transaction -v ON_ERROR_STOP=1 \
+    -U txwtf -d txwtf \
+    -c 'DROP SCHEMA public CASCADE' \
+    -c 'CREATE SCHEMA public AUTHORIZATION pg_database_owner' \
+    -c 'GRANT USAGE ON SCHEMA public TO PUBLIC' \
+    -f -
 
 # Restart everything
 ./scripts/deploy-production.sh
 ```
+
+Keep the schema reset and `ON_ERROR_STOP`. The backups have no `DROP`
+statements, so a dump piped into a database that has its tables fails on
+every `CREATE`, and the `COPY`s that don't collide add the backup's rows to
+the current ones. psql still exits 0.
 
 ---
 

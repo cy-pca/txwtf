@@ -250,18 +250,28 @@ Database backups are stored in `./backups/postgres/`:
 # List backups
 ls -la backups/postgres/
 
-# Restore from backup, with the backend stopped
-docker stop txwtf-prod-backend
-gunzip -c backups/postgres/txwtf_20260129_120000.sql.gz | \
-  docker exec -i txwtf-prod-postgres psql -U txwtf -d txwtf
-docker start txwtf-prod-backend
+# Restore from backup: replaces everything in the database
+./scripts/run-production.sh --restore backups/postgres/txwtf_20260129_120000.sql.gz
 ```
 
-Stop the backend for a restore (`./scripts/deploy-production.sh --restore-db`
-does). A running one reads and writes the database while it is half restored,
-and serves the settings it held before the restore until it reloads them (a
-settings reconcile runs every `TXWTF_SETTINGS_RECONCILE_SECONDS`, 30 s by
-default).
+`--restore` works the same way as `./scripts/deploy-production.sh --restore-db`:
+
+- It refuses a backup that doesn't decompress or doesn't end with pg_dump's
+  `-- PostgreSQL database dump complete` line.
+- It stops the backend, then empties the `public` schema and loads the dump in
+  one transaction. If anything fails, the database is unchanged, the command
+  exits non-zero, and the backend stays stopped.
+- After a successful restore, it starts the backend again.
+
+The backend must be stopped for a restore. A running one reads and writes the
+database while it is half restored, and serves the settings it held before
+the restore until it reloads them (a settings reconcile runs every
+`TXWTF_SETTINGS_RECONCILE_SECONDS`, 30 s by default).
+
+To restore by hand, follow
+[Restore from Backup](PRODUCTION_DEPLOYMENT.md#restore-from-backup). A dump
+piped straight into `psql` doesn't replace a database that has its tables. It
+mixes the backup's rows into the current ones, and psql still exits 0.
 
 ### Security Checklist
 

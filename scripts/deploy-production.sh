@@ -534,10 +534,19 @@ backup_database() {
     ls -lh "$BACKUP_DIR/postgres/"*.gz 2>/dev/null | tail -5
 }
 
+# Print a database backup's SQL, decompressing a .gz one
+read_backup() {
+    if [[ "$1" == *.gz ]]; then
+        gunzip -c -- "$1"
+    else
+        cat -- "$1"
+    fi
+}
+
 # Restore database from backup
 restore_database() {
     local backup_file="$1"
-    
+
     if [ -z "$backup_file" ]; then
         log_error "No backup file specified"
         echo ""
@@ -547,24 +556,36 @@ restore_database() {
         log_info "Usage: $0 --restore-db <backup_file>"
         exit 1
     fi
-    
+
     if [ ! -f "$backup_file" ]; then
         log_error "Backup file not found: $backup_file"
         exit 1
     fi
-    
-    log_warn "This will overwrite the current database!"
+
+    # Read the whole backup before anything changes. A truncated one would
+    # load part of the data and commit it (psql ends a COPY at the end of its
+    # input). A plain pg_dump ends with this line, and gunzip fails on a
+    # truncated .gz.
+    log_info "Checking the backup..."
+    local backup_tail
+    if ! backup_tail=$(set -o pipefail; read_backup "$backup_file" | tail -n 5) \
+        || ! grep -qx -- '-- PostgreSQL database dump complete' <<< "$backup_tail"; then
+        log_error "Not a complete pg_dump backup (plain SQL, as --backup writes): $backup_file"
+        exit 1
+    fi
+
+    log_warn "This will replace everything in the database with the backup's contents!"
     read -p "Are you sure you want to continue? (yes/no): " confirm
     if [ "$confirm" != "yes" ]; then
         log_info "Aborted."
         exit 0
     fi
-    
+
     log_info "Restoring database from: $backup_file"
-    
+
     # Source env file for credentials
     source "$ENV_FILE" 2>/dev/null || true
-    
+
     # Stop the backend for the restore. Left running, it would read and write
     # a half-restored database, and keep serving the settings it held before
     # (txwtf/core/settings.py) until its next reconcile.
@@ -575,29 +596,41 @@ restore_database() {
         log_info "Stopping the backend for the restore..."
         $compose_cmd stop backend
     fi
-    
-    # Decompress and restore (keeping psql's status: set -e would exit here)
+
+    # Empty the public schema, then load the backup, all in one transaction.
+    # The backup has no DROP statements (pg_dump without --clean). Loaded over
+    # the current tables, every CREATE fails, a COPY whose rows collide fails,
+    # the other COPYs add the backup's rows to the current ones, and psql
+    # still exits 0. With ON_ERROR_STOP the first error rolls everything back,
+    # the drop included. The schema is made again as initdb makes it on
+    # PostgreSQL 15+ (owned by the database owner, USAGE for everyone).
+    # lock_timeout (the drop's; the backup sets its own) fails the restore
+    # rather than waiting on another connection's lock, and
+    # client_min_messages leaves out the drop's list of every table.
+    # Keeping psql's status: set -e would exit here.
     local status=0
-    if [[ "$backup_file" == *.gz ]]; then
-        gunzip -c "$backup_file" | docker exec -i txwtf-prod-postgres psql \
-            -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}" || status=$?
-    else
-        cat "$backup_file" | docker exec -i txwtf-prod-postgres psql \
-            -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}" || status=$?
-    fi
-    
+    read_backup "$backup_file" | docker exec -i txwtf-prod-postgres psql \
+        -X --quiet --output=/dev/null --single-transaction -v ON_ERROR_STOP=1 \
+        -U "${POSTGRES_USER:-txwtf}" \
+        -d "${POSTGRES_DB:-txwtf}" \
+        -c "SET lock_timeout = '1min'" \
+        -c 'SET client_min_messages = warning' \
+        -c 'DROP SCHEMA public CASCADE' \
+        -c 'CREATE SCHEMA public AUTHORIZATION pg_database_owner' \
+        -c 'GRANT USAGE ON SCHEMA public TO PUBLIC' \
+        -c "COMMENT ON SCHEMA public IS 'standard public schema'" \
+        -f - || status=$?
+
     if [ "$status" -eq 0 ]; then
         log_success "Database restored successfully"
     else
-        log_error "Database restore failed"
+        log_error "Database restore failed; it ran as one transaction, so the database is unchanged"
         if [ "$backend_was_running" = true ]; then
             log_warn "The backend is still stopped; check the database, then: $compose_cmd up -d backend"
         fi
         exit 1
     fi
-    
+
     if [ "$backend_was_running" = true ]; then
         start_backend
     fi
@@ -1074,7 +1107,7 @@ Backup & Restore:
     --backup                Create database backup only
     --backup-files          Create uploaded files backup only  
     --backup-all            Create full backup (database + files)
-    --restore-db FILE       Restore database from backup file
+    --restore-db FILE       Replace the database with a --backup file's contents
     --restore-files FILE    Restore uploaded files from backup file
 
 Quick Start (Filesystem Storage):
