@@ -17,7 +17,9 @@
 # Either way a .pth file in its site-packages appends PREFIX's site-packages to
 # sys.path, after its own: its packages win, and pycvc and numpy come from
 # PREFIX. The versions are deploy/libcvc.pins'. ARISRVX=1 installs arisrvx too
-# (PREFIX/bin/arisrvx). Needs the cvcpkg CLI at $CVCPKG (default: cvcpkg on PATH).
+# (PREFIX/bin/arisrvx), and ari (PREFIX/bin/ari), the client that runs
+# share/txwtf/server.ari's tests against it (tests/test_arisrvx.py). Needs the
+# cvcpkg CLI at $CVCPKG (default: cvcpkg on PATH).
 set -euo pipefail
 
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: $0 PREFIX [VENV | PYTHON]" >&2; exit 2; }
@@ -32,7 +34,7 @@ while read -r line; do
   line="${line//[[:space:]]/}"
   [ -n "$line" ] || continue
   case "$line" in
-    arisrvx==*) [ "${ARISRVX:-}" = 1 ] && pins+=("$line") ;;
+    arisrvx==* | ari==*) [ "${ARISRVX:-}" = 1 ] && pins+=("$line") ;;
     *) pins+=("$line") ;;
   esac
 done < "$here/deploy/libcvc.pins"
@@ -46,9 +48,13 @@ if ldd "$site/_pycvc.so" | grep 'not found'; then
   echo "error: pycvc cannot find a shared library" >&2
   exit 1
 fi
-if [ "${ARISRVX:-}" = 1 ] && ldd "$prefix/bin/arisrvx" | grep 'not found'; then
-  echo "error: arisrvx cannot find a shared library" >&2
-  exit 1
+if [ "${ARISRVX:-}" = 1 ]; then
+  for exe in arisrvx ari; do
+    if ldd "$prefix/bin/$exe" | grep 'not found'; then
+      echo "error: $exe cannot find a shared library" >&2
+      exit 1
+    fi
+  done
 fi
 
 target="${2:-}"

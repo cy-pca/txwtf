@@ -36,7 +36,7 @@ numpy, libcvc and their libraries), makes `.venv` from the prefix's
 packages. Poetry then installs into the active venv. Use cvcpkg's interpreter,
 not the system's: on Ubuntu 24.04 the system Python links OpenSSL 3.0, and
 pycvc's libraries need 3.2 or later, so `import pycvc` fails once `ssl` is
-imported. With `ARISRVX=1` the script installs arisrvx too (below).
+imported. With `ARISRVX=1` the script installs arisrvx and ari too (below).
 
 `--all-extras` installs every optional feature. The extras and what each one
 enables are listed in [CLI.md](CLI.md#installation). Poetry installs
@@ -102,6 +102,22 @@ available: point `TXWTF_DB_URL` at a database the plain command above created.
 `GET /health` says which mode a process runs in
 (`"mode": "plain"` or `"hosted"`). Without arisrvx, `python -m txwtf.arisrvx`
 runs the same way on a standalone pycvc Host.
+
+`share/txwtf/server.ari` decides what every relay client is sent: the `txwtf`
+namespace, and none of the settings the backend mirrors into the relay's tree.
+Its tests are a client's, `tests/ari/server_client.ari`, since no relay runs a
+`tests:` block. `tests/test_arisrvx.py` starts arisrvx as above and runs
+`ari test --relay URL` on it:
+
+```bash
+TXWTF_TEST_ARISRVX=~/.cache/txwtf-cvc/bin/arisrvx TXWTF_TEST_ARI=~/.cache/txwtf-cvc/bin/ari \
+  poetry run pytest tests/test_arisrvx.py -v
+```
+
+With `CVC_ARI_COVERAGE=DIR` set as well (libcvc 4.0.19 or newer), both hosts
+write Ariadne document coverage shards to `DIR`, and libcvc's
+`ari coverage report --code-base ci/ari_coverage/code_base.txt --shards DIR
+--lcov out.info --summary out.md` reports `server.ari`'s figure.
 
 ## Tests
 
