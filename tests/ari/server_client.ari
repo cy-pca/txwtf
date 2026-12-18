@@ -14,32 +14,44 @@
 #
 # A subscribed root is linked under this document's root as soon as it joins, sent or not, so
 # (state-exists "email") holds either way: the tests look at what is under each root.
+#
+# The tests run in document order. The first waits for txwtf.version, so the joiner's snapshot
+# has arrived before the others look; (state-get) is nil, not "", until a node arrives. ari's
+# assert doesn't print a value, so each message carries what was found.
 meta: { name: TX.WTF server document client, min_libcvc: 4.0.17 }
 relay:
   subscribe: [txwtf, email, email_validate_deliv_enabled, guests]
 tests:
   txwtf_version_arrives: |
-    (while (= (state-get "txwtf.version") "") (sleep 0.05))
-    (assert (= (state-children "txwtf") (list "txwtf.version")) "txwtf holds only the version"
-            (state-children "txwtf"))
+    ; Few long sleeps (a tight loop meets the run's step cap first), and less than the run's
+    ; 30 s timeout, so a version that never comes fails here with this test's message.
+    (set waited 0)
+    (while (and (< waited 40) (not (state-exists "txwtf.version")))
+      (begin (sleep 0.5) (set waited (+ waited 1))))
+    (assert (state-exists "txwtf.version") "txwtf.version didn't arrive in 20 s")
+    (assert (= (state-children "txwtf") (list "txwtf.version"))
+            (str-concat "txwtf holds more than the version: " (str (state-children "txwtf"))))
     ; test_arisrvx.py compares it with txwtf.version.version.
     (print (str-concat "txwtf.version=" (state-get "txwtf.version")))
     ; The joiner's snapshot held it, and the backend mirrored its settings before it answered
     ; /health; give a live write time to land before the tests below look.
     (sleep 0.5)
   no_email_setting_is_sent: |
-    (assert (not (state-exists "email.smtp.host")) "email.smtp.host reached a client"
-            (state-get "email.smtp.host"))
+    (assert (not (state-exists "email.smtp.host"))
+            (str-concat "email.smtp.host reached a client: " (str (state-get "email.smtp.host"))))
     (assert (not (state-exists "email.smtp.password.set")) "a secret's .set flag reached a client")
-    (assert (= (length (state-children "email")) 0) "email settings reached a client"
-            (state-children "email"))
+    (assert (= (length (state-children "email")) 0)
+            (str-concat "email settings reached a client: " (str (state-children "email"))))
   email_validate_deliv_enabled_is_not_sent: |
-    (assert (= (state-get "email_validate_deliv_enabled") "")
-            "email_validate_deliv_enabled reached a client" (state-get "email_validate_deliv_enabled"))
+    (let ((v (state-get "email_validate_deliv_enabled")))
+      (assert (or (= v nil) (= v ""))
+              (str-concat "email_validate_deliv_enabled reached a client: " (str v))))
     (assert (= (length (state-children "email_validate_deliv_enabled")) 0)
-            "email_validate_deliv_enabled reached a client" (state-children "email_validate_deliv_enabled"))
+            (str-concat "email_validate_deliv_enabled reached a client: "
+                        (str (state-children "email_validate_deliv_enabled"))))
   no_guests_setting_is_sent: |
     (assert (not (state-exists "guests.salt.set")) "a secret's .set flag reached a client")
-    (assert (not (state-exists "guests.group_id")) "guests.group_id reached a client")
-    (assert (= (length (state-children "guests")) 0) "guests settings reached a client"
-            (state-children "guests"))
+    (assert (not (state-exists "guests.group_id"))
+            (str-concat "guests.group_id reached a client: " (str (state-get "guests.group_id"))))
+    (assert (= (length (state-children "guests")) 0)
+            (str-concat "guests settings reached a client: " (str (state-children "guests"))))
