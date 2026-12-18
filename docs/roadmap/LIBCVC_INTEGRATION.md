@@ -90,7 +90,7 @@ in cvcpkg. It is in sublevels' prefix already.
   2026-12-09) and was removed in #77.
 - `txwtf.cvc.run_dsl` runs a program through `pycvc.Exec`, off the event loop, under a resource
   policy (steps, time, memory) in a fresh, private app tree with no access to server state.
-  - libcvc (4.0.14 through 4.0.17; transfix/libcvc#1817) doesn't pass these limits on to processes
+  - libcvc (4.0.14 through 4.0.20; transfix/libcvc#1817) doesn't pass these limits on to processes
     a program spawns or forks, and an `Exec.run` can't be cancelled. So until libcvc does, TX.WTF
     refuses `spawn`, `spawn-isolated` and `fork`, checks a deadline in every native, and caps
     concurrent native calls per run.
