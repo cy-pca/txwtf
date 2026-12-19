@@ -112,6 +112,13 @@ def recipe_versions(dirs):
             base = rfile.parent.name[: -len(ABI) - 1]
             version = str(y["recipe"]["upstream_version"])
             src = y.get("source") or {}
+            if src.get("type") == "package" and src.get("package"):
+                # Built from a shared source package (cvcpkg#375): its recipe pins the tarball.
+                for sd in reversed(dirs):
+                    sfile = Path(sd) / src["package"] / "recipe.yaml"
+                    if sfile.is_file():
+                        src = yaml.safe_load(sfile.read_text()).get("source") or {}
+                        break
             urls = [src.get("url") or ""]
             for art in (src.get("artifacts") or {}).values():
                 urls.append(art.get("url", "") if isinstance(art, dict) else str(art))
