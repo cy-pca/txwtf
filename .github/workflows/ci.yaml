@@ -1129,3 +1129,17 @@ jobs:
           fi
 
           echo "::notice::All required jobs passed"
+
+  # The documents' coverage (libcvc's reusable workflow, transfix/libcvc ACV-9): the per-file text
+  # report (ari-coverage.txt, in the log), the lcov and genhtml's pages (artifact
+  # ari-coverage-html) and the job summary, over ci/ari_coverage/code_base.txt. No document test
+  # runs here yet, so the lane reads 0 %, every file listed at 0 % (allow-no-shards), until one
+  # does; adding them is a separate task. Report-only (no `min:`).
+  ari-coverage:
+    uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master
+    with:
+      code-base: ci/ari_coverage/code_base.txt
+      title: txwtf document coverage
+      allow-no-shards: true
+      runs-on: ${{ github.event.repository.private && '["self-hosted", "Linux", "X64", "txwtf-ci"]' || 'ubuntu-24.04' }}
+      libcvc-ref: master
