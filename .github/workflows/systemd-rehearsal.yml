@@ -29,9 +29,9 @@ permissions:
   contents: read
 
 env:
-  # cy-pca/cvcpkg master, 2026-10-12 (as in cvcpkg-publish.yml): the CLI on
+  # cy-pca/cvcpkg 2.5.19's release commit (as in cvcpkg-publish.yml): the CLI on
   # this throwaway runner. A host runs cvcpkg's release binary instead.
-  CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+  CVCPKG_SHA: 0b936b4b369a8f693fa79342ee1e4181569a433e
   VERSION: ${{ inputs.version || '0.7.0' }}
   TXWTF_STATE_DIR: /srv/txwtf
 
