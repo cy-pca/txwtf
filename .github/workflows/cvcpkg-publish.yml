@@ -37,8 +37,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # cy-pca/cvcpkg master, 2026-10-12 (keep in step with cvcpkg-validate.yml).
-  CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+  # cy-pca/cvcpkg 2.5.19 (its release commit, 2026-12-18), which installs a recipe's exact
+  # build pins (cvcpkg#666): 2.4.0 took the newest builds, so the recipe test paired
+  # mismatched libcvc and pycvc (v0.7.4's first run). Keep in step with cvcpkg-validate.yml
+  # and systemd-rehearsal.yml (docs/CVCPKG.md).
+  CVCPKG_SHA: 0b936b4b369a8f693fa79342ee1e4181569a433e
   CVCPKG_SERVER: https://cvcpkg.org
   CVCPKG_ORG: cy-pca
   CVC_JOBS: "4"

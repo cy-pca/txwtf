@@ -108,7 +108,7 @@ class TestRinging(CallCase):
         async with LifespanManager(self._app, startup_timeout=60) as manager:
             await self._calls_on()
             async with get_client(manager.app) as ac:
-                (a_id, _, _, a), (b_id, b_name, b_pw, b) = await self._users(ac, 2)
+                (a_id, a_name, _, a), (b_id, b_name, b_pw, b) = await self._users(ac, 2)
                 second = await self._login_again(ac, b_name, b_pw)
                 conv = await self._dm(ac, a, b_id)
 
@@ -121,6 +121,11 @@ class TestRinging(CallCase):
                 self.assertEqual(data["call"], call["id"])
                 self.assertEqual(data["conversation"], conv)
                 self.assertEqual(data["from"]["id"], a_id)
+                # the display name may be null; the username is always there
+                self.assertEqual(data["from"]["username"], a_name)
+                self.assertEqual(
+                    {m["id"]: m["username"] for m in data["members"]}[a_id], a_name
+                )
                 self.assertTrue(data["video"])
                 self.assertFalse(data["group"])
                 self.assertEqual(data["expires_in"], 45)
@@ -330,6 +335,66 @@ class TestGroupCalls(CallCase):
                 self.assertFalse(
                     self._sent("call.ringing", c_id)[0].data["blocked_present"]
                 )
+
+    async def test_blocked_present_when_a_member_joins_late(self):
+        # Each recipient's own: the newcomer is warned of whom it blocked, and
+        # whoever blocked the newcomer is warned of it. Neither is refused.
+        async with LifespanManager(self._app, startup_timeout=60) as manager:
+            await self._calls_on()
+            async with get_client(manager.app) as ac:
+                users = await self._users(ac, 4)
+                (a_id, _, _, a), (b_id, _, _, b), (c_id, _, _, c), (d_id, _, _, d) = (
+                    users
+                )
+                grp = await self._group(ac, a, [b_id, c_id, d_id])
+                # B (in the call) blocked C; D (joining late) blocked B
+                for blocker, blocked in ((b, c_id), (d, b_id)):
+                    r = await ac.post(
+                        f"/social/block/{blocked}", headers=_bearer(blocker)
+                    )
+                    self.assertEqual(r.status_code, 200, r.text)
+                call = await self._start(ac, a, grp)
+                await self._accept(ac, b, call["id"])
+                for token in (c, d):
+                    r = await ac.post(
+                        f"/calls/{call['id']}/decline", headers=_bearer(token)
+                    )
+                    self.assertEqual(r.status_code, 200, r.text)
+                # an update that adds nobody says nothing of blocks
+                self.assertTrue(self._sent("call.updated", a_id))
+                self.assertNotIn(
+                    "blocked_present", self._sent("call.updated", a_id)[-1].data
+                )
+
+                # C asks to join again (rung again): B, who blocked C, is told
+                self.events.clear()
+                again = await self._start(ac, c, grp)
+                self.assertEqual(again["id"], call["id"])
+                told = {
+                    u: self._sent("call.updated", u)[-1].data["blocked_present"]
+                    for u in (a_id, b_id, c_id)
+                }
+                self.assertEqual(told, {a_id: False, b_id: True, c_id: False})
+                await self._accept(ac, c, call["id"])
+
+                # D accepts straight away: D blocked B, who is in the call
+                self.events.clear()
+                await self._accept(ac, d, call["id"])
+                told = {
+                    u: self._sent("call.updated", u)[-1].data["blocked_present"]
+                    for u in (a_id, b_id, c_id, d_id)
+                }
+                # B blocked C (still in it), so B's stays true
+                self.assertEqual(
+                    told, {a_id: False, b_id: True, c_id: False, d_id: True}
+                )
+                # nobody was refused
+                states = {
+                    m["id"]: m["state"]
+                    for m in self._sent("call.updated", a_id)[-1].data["members"]
+                }
+                self.assertEqual(states[c_id], "accepted")
+                self.assertEqual(states[d_id], "accepted")
 
 
 class TestInCall(CallCase):

@@ -142,11 +142,14 @@ token as `guest_token` in the login body.
 
 **The events**, in a new `EventCategory.CALL`, are sent on `events.user.<id>` with
 `target_user_ids`, so they reach every device of each member:
-- `call.ringing`: `{call, conversation, from: {id, name, guest}, video, group, members,
+- `call.ringing`: `{call, conversation, from: {id, name, username, guest}, video, group, members,
   expires_in, blocked_present}`. `blocked_present` is true when the member being rung has blocked
   someone already in the call, or rung for it. It goes to that member only, and their client warns
-  them before they accept (Joe, 2026-12-09);
-- `call.updated`: `{call, state, members: [{id, name, guest, state}]}`;
+  them before they accept (Joe, 2026-12-09). `username` is there because `name`, the display name,
+  may be `null`;
+- `call.updated`: `{call, state, members: [{id, name, username, guest, state}]}`. One that adds a
+  member (a late join) carries each recipient's own `blocked_present` too, so the newcomer and
+  anyone who blocked them are warned, never refused (sublevels' C3/C4 note, decided 2026-12-18);
 - `call.answered_elsewhere`: to a member's other devices once one device has accepted or declined;
 - `call.ended`: `{call, reason}`, with reason `hangup`, `no_answer`, `declined` or `failed`.
 
