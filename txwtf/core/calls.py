@@ -28,7 +28,12 @@ the member gets it:
 
 - ``call.ringing`` to each member rung, with ``blocked_present`` when that
   member has blocked someone in the call or rung for it;
-- ``call.updated`` to the members who know of the call, on any change;
+- ``call.updated`` to the members who know of the call, on any change. One
+  that adds a member (a late join, rung again or accepting straight away)
+  carries each recipient's own ``blocked_present``: whether that recipient
+  has blocked someone in the call or rung for it, the newcomer included, so
+  the newcomer and whoever blocked them are both told (a warning, never a
+  refusal). Other updates leave it out;
 - ``call.answered_elsewhere`` to a member's devices once one of them has
   accepted or declined;
 - ``call.ended`` with its reason.
@@ -444,9 +449,17 @@ async def _users(session: AsyncSession, ids: Iterable[int]) -> Dict[int, User]:
 
 
 def _brief(user: Optional[User], user_id: int) -> Dict[str, Any]:
+    """A member as the events and the API name them: ``name`` is the display
+    name, which may be ``None``; ``username`` is always there for an account
+    that exists."""
     if user is None:
-        return {"id": user_id, "name": None, "guest": False}
-    return {"id": user.id, "name": user.name, "guest": bool(user.is_guest)}
+        return {"id": user_id, "name": None, "username": None, "guest": False}
+    return {
+        "id": user.id,
+        "name": user.name,
+        "username": user.username,
+        "guest": bool(user.is_guest),
+    }
 
 
 async def call_view(
@@ -528,16 +541,42 @@ async def _emit(event_type, user_ids: Iterable[int], data: Dict[str, Any]) -> No
             logger.exception("Could not send %s to user %s", event_type, user_id)
 
 
-async def _send_updated(session: AsyncSession, call: Call) -> None:
+def _present(members: Iterable[CallMember]) -> List[int]:
+    """Those in the call or rung for it: accepted or ringing."""
+    return [
+        m.user_id
+        for m in members
+        if m.state in (CallMemberState.ACCEPTED.value, CallMemberState.RINGING.value)
+    ]
+
+
+def _blocked_present(
+    user_id: int, present: Iterable[int], blocks: Set[Tuple[int, int]]
+) -> bool:
+    """Whether ``user_id`` has blocked someone in ``present``."""
+    return any((user_id, other) in blocks for other in present if other != user_id)
+
+
+async def _send_updated(session: AsyncSession, call: Call, added: bool = False) -> None:
+    """``call.updated`` to each member who knows of the call. ``added``: the
+    change added a member, so each recipient's ``blocked_present`` goes too."""
     from txwtf.core.events import EventType
 
     members = await members_of(session, call.id)
     view = await call_view(session, call, members)
-    await _emit(
-        EventType.CALL_UPDATED,
-        [m.user_id for m in members if m.state in _KNOWN],
-        {"call": call.id, "state": call.state, "members": view["members"]},
-    )
+    data = {"call": call.id, "state": call.state, "members": view["members"]}
+    recipients = [m.user_id for m in members if m.state in _KNOWN]
+    if not added:
+        await _emit(EventType.CALL_UPDATED, recipients, data)
+        return
+    present = _present(members)
+    blocks = await _blocks_among(session, [m.user_id for m in members])
+    for user_id in recipients:
+        await _emit(
+            EventType.CALL_UPDATED,
+            [user_id],
+            {**data, "blocked_present": _blocked_present(user_id, present, blocks)},
+        )
 
 
 async def _send_ended(session: AsyncSession, call: Call) -> None:
@@ -873,11 +912,7 @@ async def _ring(
 
     members = await members_of(session, call.id)
     users = await _users(session, [m.user_id for m in members])
-    in_call = [
-        m.user_id
-        for m in members
-        if m.state in (CallMemberState.ACCEPTED.value, CallMemberState.RINGING.value)
-    ]
+    in_call = _present(members)
     briefs = [_brief(users.get(u), u) for u in in_call]
     for user_id in rung:
         await _emit(
@@ -891,9 +926,7 @@ async def _ring(
                 "group": bool(conv.is_group),
                 "members": briefs,
                 "expires_in": settings["ring_seconds"],
-                "blocked_present": any(
-                    (user_id, other) in blocks for other in in_call if other != user_id
-                ),
+                "blocked_present": _blocked_present(user_id, in_call, blocks),
             },
         )
 
@@ -936,7 +969,7 @@ async def _existing_call(
     session.add(mine)
     await session.commit()
     await session.refresh(locked)
-    await _send_updated(session, locked)
+    await _send_updated(session, locked, added=True)
     return locked
 
 
@@ -990,7 +1023,9 @@ async def accept(
             token = mint(call) if mint is not None else None
             await session.commit()
             return call, token
-        if mine is not None and mine.state == CallMemberState.RINGING.value:
+        # a member not rung for it joins late: the update says who it blocked
+        joined_late = mine is None or mine.state != CallMemberState.RINGING.value
+        if not joined_late:
             pass
         elif not late_ok:
             raise CallError(ErrorCode.CallEnded, "This call is no longer ringing you")
@@ -1030,7 +1065,7 @@ async def accept(
             "session": session_uuid,
         },
     )
-    await _send_updated(session, call)
+    await _send_updated(session, call, added=joined_late)
     _presence_changed(session, user.id)
     return call, token
 

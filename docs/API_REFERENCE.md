@@ -1288,11 +1288,17 @@ refuse the member; a 1:1 call with a refused member is `403 CallUnavailable`.
 
 Events (`category: call`), each on the member's own `events.user.<id>`:
 
-- `call.ringing`: `{call, conversation, from: {id, name, guest}, video, group,
-  members, expires_in, blocked_present}`. `blocked_present` is true when the
-  member being rung has blocked someone in the call or rung for it; warn them
-  before they accept.
-- `call.updated`: `{call, state, members: [{id, name, guest, state}]}`.
+- `call.ringing`: `{call, conversation, from: {id, name, username, guest},
+  video, group, members, expires_in, blocked_present}`. `blocked_present` is
+  true when the member being rung has blocked someone in the call or rung for
+  it; warn them before they accept. A member is `{id, name, username, guest}`:
+  `name` is the display name and may be `null`, `username` is always set.
+- `call.updated`: `{call, state, members: [{id, name, username, guest, state}]}`.
+  One that adds a member (a late join: rung again, or accepting straight away)
+  also carries `blocked_present`, each recipient's own: whether they have
+  blocked someone in the call or rung for it, the newcomer included. So the
+  newcomer and anyone who blocked them are both warned; it never refuses.
+  Other updates leave it out.
 - `call.answered_elsewhere`: `{call, state, session}` to a member's devices
   once the device on session `session` accepted or declined.
 - `call.ended`: `{call, reason}`.
