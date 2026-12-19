@@ -14,8 +14,10 @@ inputs:
     default: .venv
   arisrvx:
     description: >-
-      "true" installs arisrvx too and makes tests/test_arisrvx.py run TX.WTF
-      under it (TXWTF_TEST_ARISRVX, TXWTF_REQUIRE_ARISRVX).
+      "true" installs arisrvx and ari too, and makes tests/test_arisrvx.py run
+      TX.WTF under arisrvx (TXWTF_TEST_ARISRVX, TXWTF_REQUIRE_ARISRVX) and
+      server.ari's tests on an ari client of it (TXWTF_TEST_ARI,
+      TXWTF_REQUIRE_ARI).
     default: "false"
   cvcpkg-sha:
     description: cy-pca/cvcpkg commit for the CLI, as the other cvcpkg steps pin it.
@@ -50,5 +52,7 @@ runs:
           if [ "$arisrvx" = 1 ]; then
             echo "TXWTF_TEST_ARISRVX=$CI_SCRATCH/cvc/bin/arisrvx"
             echo "TXWTF_REQUIRE_ARISRVX=1"
+            echo "TXWTF_TEST_ARI=$CI_SCRATCH/cvc/bin/ari"
+            echo "TXWTF_REQUIRE_ARI=1"
           fi
         } >> "$GITHUB_ENV"

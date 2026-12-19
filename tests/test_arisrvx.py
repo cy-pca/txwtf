@@ -2,10 +2,16 @@
 TX.WTF hosted (txwtf.arisrvx; docs/roadmap/LIBCVC_INTEGRATION.md, LC0): the backend
 on a pycvc.ariadne Host, tested in-process under pycvc.ariadne.testing.ServerHarness
 (arisrvx's side of a program, with no arisrvx), then end to end in a subprocess:
-the stub under plain python, and under arisrvx itself when one is at hand.
+the stub under plain python, and under arisrvx itself when one is at hand. Under
+arisrvx, an ``ari`` client also runs server.ari's tests (tests/ari/server_client.ari).
 
     TXWTF_TEST_ARISRVX=PATH     the arisrvx to run (default: arisrvx on PATH)
     TXWTF_REQUIRE_ARISRVX=1     fail instead of skipping when there is none
+    TXWTF_TEST_ARI=PATH         the ari client to run (default: ari on PATH)
+    TXWTF_REQUIRE_ARI=1         fail instead of skipping when there is none
+
+With CVC_ARI_COVERAGE set (libcvc 4.0.19 or newer), arisrvx and ari each write
+a coverage shard of the documents they ran there, server.ari among them.
 """
 
 import asyncio
@@ -30,6 +36,7 @@ from txwtf.version import version
 ROOT = Path(__file__).resolve().parents[1]
 STUB = ROOT / "share" / "txwtf" / "arisrvx_main.py"
 DOC = ROOT / "share" / "txwtf" / "server.ari"
+CLIENT = ROOT / "tests" / "ari" / "server_client.ari"
 
 
 @pytest.fixture(scope="session")
@@ -166,9 +173,9 @@ def _env(tmp_path, port: int) -> dict:
     return env
 
 
-def _serve_then_stop(cmd, env, port, log: Path) -> dict:
-    """Start ``cmd``, wait for /health, SIGTERM it; its /health answer. It must stop
-    with status 0 within 60 s."""
+def _serve_then_stop(cmd, env, port, log: Path, while_up=None) -> dict:
+    """Start ``cmd``, wait for /health, call ``while_up()`` if given, SIGTERM it; its
+    /health answer. It must stop with status 0 within 60 s."""
     with open(log, "wb") as out:
         proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=subprocess.STDOUT)
     try:
@@ -184,6 +191,8 @@ def _serve_then_stop(cmd, env, port, log: Path) -> dict:
                 pass
             time.sleep(0.5)
         assert body is not None, f"no /health from {cmd[0]}:\n{log.read_text()[-4000:]}"
+        if while_up is not None:
+            while_up()
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=60) == 0, log.read_text()[-4000:]
         assert "Traceback" not in log.read_text(), log.read_text()[-4000:]
@@ -213,15 +222,18 @@ def _arisrvx():
     return path
 
 
-@pytest.mark.timeout(240)
-def test_arisrvx_runs_txwtf(tmp_path):
-    """The deploy's command: arisrvx runs the stub beside the relay, which publishes
-    the txwtf namespace."""
-    arisrvx = _arisrvx()
-    port = _free_port()
-    relay = [_free_port() for _ in range(3)]
-    log = tmp_path / "log"
-    cmd = [
+def _ari():
+    path = os.environ.get("TXWTF_TEST_ARI") or shutil.which("ari")
+    if not path:
+        if os.environ.get("TXWTF_REQUIRE_ARI") == "1":
+            pytest.fail("no ari (TXWTF_TEST_ARI, or ari on PATH)")
+        pytest.skip("no ari (TXWTF_TEST_ARI, or ari on PATH)")
+    return path
+
+
+def _arisrvx_cmd(arisrvx, relay) -> list:
+    """The deploy's command, on the loopback ports ``relay`` (state, media, ws)."""
+    return [
         arisrvx,
         "--python",
         str(STUB),
@@ -236,6 +248,56 @@ def test_arisrvx_runs_txwtf(tmp_path):
         "--shutdown-timeout",
         "5",
     ]
+
+
+@pytest.mark.timeout(240)
+def test_arisrvx_runs_txwtf(tmp_path):
+    """The deploy's command: arisrvx runs the stub beside the relay, which publishes
+    the txwtf namespace."""
+    arisrvx = _arisrvx()
+    port = _free_port()
+    relay = [_free_port() for _ in range(3)]
+    log = tmp_path / "log"
+    cmd = _arisrvx_cmd(arisrvx, relay)
     body = _serve_then_stop(cmd, _env(tmp_path, port), port, log)
     assert body == {"status": "healthy", "mode": "hosted"}
     assert "publishes txwtf" in log.read_text()
+
+
+@pytest.mark.timeout(300)
+def test_server_documents_tests_pass_on_an_ari_client(tmp_path):
+    """server.ari's tests (tests/ari/server_client.ari) on ``ari test``, joined to the
+    relay that runs TX.WTF as the deploy does: a client is sent the txwtf namespace,
+    this version in it, and none of the settings the backend mirrors into the relay's
+    tree."""
+    arisrvx = _arisrvx()
+    ari = _ari()
+    port = _free_port()
+    relay = [_free_port() for _ in range(3)]
+    env = _env(tmp_path, port)
+    # Settings the backend writes at start (and so mirrors): one as text, and a
+    # secret, which the tree holds as email.smtp.password.set. Nothing is mailed.
+    env.update(SMTP_HOST="smtp.invalid", SMTP_PASSWORD="not-a-real-password")
+    client = {}
+
+    def run_client():
+        client["run"] = subprocess.run(
+            [ari, "test", "--relay", f"grpc://127.0.0.1:{relay[0]}", str(CLIENT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+
+    log = tmp_path / "log"
+    body = _serve_then_stop(
+        _arisrvx_cmd(arisrvx, relay), env, port, log, while_up=run_client
+    )
+    assert body == {"status": "healthy", "mode": "hosted"}
+    run = client["run"]
+    out = f"{run.stdout}\n{run.stderr}\n-- relay --\n{log.read_text()[-4000:]}"
+    assert run.returncode == 0, out
+    assert f'"txwtf.version={version}"\n' in run.stdout, out  # (print) quotes a string
+    assert "ok " in run.stdout and "(4 tests" in run.stdout, out

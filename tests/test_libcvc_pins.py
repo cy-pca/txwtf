@@ -1,6 +1,7 @@
 """libcvc, pycvc and arisrvx move together (docs/roadmap/LIBCVC_INTEGRATION.md,
-"Packaging"): deploy/libcvc.pins names one upstream version for all three, and
-recipes/txwtf-cp312 pins pycvc-cp312 and libcvc to the same builds."""
+"Packaging"), with ari, which runs server.ari's tests: deploy/libcvc.pins names
+one upstream version for all four, and recipes/txwtf-cp312 pins pycvc-cp312 and
+libcvc to the same builds."""
 
 import re
 from pathlib import Path
@@ -21,9 +22,9 @@ def _pins() -> dict:
     return pins
 
 
-def test_the_three_are_pinned_to_one_upstream_version():
+def test_the_four_are_pinned_to_one_upstream_version():
     pins = _pins()
-    assert set(pins) == {"libcvc", "pycvc-cp312", "arisrvx"}
+    assert set(pins) == {"libcvc", "pycvc-cp312", "arisrvx", "ari"}
     assert len({v.split("+")[0] for v in pins.values()}) == 1, pins
 
 
