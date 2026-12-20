@@ -38,6 +38,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from txwtf.api.blob_response import blob_response
 from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import PostVisibility
 from txwtf.core.model import PostGoneReason
@@ -5436,12 +5437,14 @@ def create_social_router(
                     ),
                 )
 
+    @router.head("/files/{file_id}/content", include_in_schema=False)
     @router.get(
         "/files/{file_id}/content",
         summary="Download a blob's raw bytes by id",
     )
     async def get_file_content(
         file_id: int,
+        request: Request,
         download: bool = False,
         exp: Optional[str] = None,
         sig: Optional[str] = None,
@@ -5467,6 +5470,12 @@ def create_social_router(
         URL when the storage backend's own URL would be public (an S3 or SFTP
         public prefix). Such responses get the ``/uploads`` mount's headers, so
         the bytes never render as a page on the app origin.
+
+        The bytes stream from the storage backend, never read whole. HEAD
+        answers the headers; one byte range gets 206 (an unsatisfiable one
+        416); ``If-None-Match`` on the ETag (the blob's sha256) gets 304, and
+        ``If-Range`` guards a range with it (txwtf.api.blob_response). The
+        authorization above is checked first, for every method.
 
         Args:
             file_id: The blob id.
@@ -5522,13 +5531,6 @@ def create_social_router(
                 except RuntimeError:
                     raise HTTPException(500, "Storage backend not initialized")
 
-                try:
-                    data = await storage.retrieve(user_file.storage_key)
-                except FileNotFoundError:
-                    raise HTTPException(404, "File content not found")
-                except Exception:
-                    raise HTTPException(502, "Failed to retrieve file content")
-
                 safe_name = (user_file.original_name or "download").replace('"', "")
                 disposition = "attachment" if download else "inline"
                 # Public global assets (backgrounds/branding) are re-fetched on
@@ -5542,8 +5544,6 @@ def create_social_router(
                     "Content-Disposition": f'{disposition}; filename="{safe_name}"',
                     "Cache-Control": cache_control,
                 }
-                if user_file.checksum_sha256:
-                    headers["ETag"] = f'"{user_file.checksum_sha256}"'
                 if signed:
                     # A signed URL works as a plain link, so treat it like the
                     # /uploads mount does (SecureUploadStaticFiles).
@@ -5552,10 +5552,13 @@ def create_social_router(
                     )
                     headers["X-Content-Type-Options"] = "nosniff"
                     headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-                return Response(
-                    content=data,
+                storage_key = user_file.storage_key
+                return await blob_response(
+                    request,
+                    lambda: storage.open_reader(storage_key),
                     media_type=user_file.mime_type or "application/octet-stream",
                     headers=headers,
+                    etag=user_file.checksum_sha256 or None,
                 )
 
     @router.put(

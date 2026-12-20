@@ -5,7 +5,8 @@ managing per-recipient key grants. The server stores only ciphertext and sealed
 CEK blobs; it never sees plaintext or keys.
 
 - ``POST   /media/encrypted``                     — upload ciphertext + owner grant.
-- ``GET    /media/encrypted/{id}``                — download ciphertext (access-gated).
+- ``GET    /media/encrypted/{id}``                — download ciphertext (access-gated;
+  streamed, with HEAD and single byte ranges).
 - ``GET    /media/encrypted/{id}/meta``           — non-secret metadata.
 - ``GET    /media/encrypted/{id}/grant``          — caller's own sealed CEK.
 - ``POST   /media/encrypted/{id}/grants``         — grant viewers (owner).
@@ -22,9 +23,19 @@ import json
 import logging
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from txwtf.api.blob_response import blob_response
 from txwtf.core import media_federation, media_store
 from txwtf.core.codes import ErrorCode, PermissionCode
 from txwtf.core.db import get_session, SYSTEM_USER_ID
@@ -291,12 +302,19 @@ def get_media_store_router(
                     "grantee_identity_key_id": grant.grantee_identity_key_id,
                 }
 
+    @router.head("/media/encrypted/{object_id}", include_in_schema=False)
     @router.get("/media/encrypted/{object_id}")
     async def download_encrypted(
         object_id: int,
+        request: Request,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
-        """Download the ciphertext (owner or a current-version grantee only)."""
+        """Download the ciphertext (owner or a current-version grantee only).
+
+        Streamed from storage. HEAD answers the size, and one byte range gets
+        206 (txwtf.api.blob_response). There is no ETag, so ``If-Range`` never
+        holds: a rotation stores a new blob, and ``X-Cek-Version`` names it.
+        """
         user_id = token_payload["user_id"]
         storage = _storage()
         async with map_txwtf_errors(code_map=_ERROR_STATUS):
@@ -308,15 +326,15 @@ def get_media_store_router(
                 if not await media_store.can_read(session, object_id, user_id):
                     raise HTTPException(403, "No access to this media object")
                 obj = await media_store.get_object(session, object_id)
-                data = await media_store.read_ciphertext(session, storage, obj)
                 headers = {
                     "X-Cek-Version": str(obj.cek_version),
                     "X-Encryption-Algorithm": obj.encryption_algorithm or "",
                     "X-Encryption-Nonce": obj.encryption_nonce or "",
                     "Content-Disposition": "attachment; filename=encrypted.bin",
                 }
-                return Response(
-                    content=data,
+                return await blob_response(
+                    request,
+                    lambda: media_store.open_ciphertext(storage, obj),
                     media_type="application/octet-stream",
                     headers=headers,
                 )

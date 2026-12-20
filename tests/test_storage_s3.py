@@ -306,6 +306,37 @@ class TestS3StorageBackend:
 
         assert retrieved == test_content
 
+    async def test_open_reader_ranges(self, s3_backend: S3StorageBackend):
+        """open_reader: the size from a HEAD, then ranged GetObjects."""
+        test_content = os.urandom(3 * 1024 * 1024 + 17)
+        stored = await s3_backend.store(
+            file_data=test_content,
+            filename="ranged.bin",
+            mime_type="application/octet-stream",
+            user_id=1,
+        )
+        reader = await s3_backend.open_reader(stored.storage_key)
+        assert reader.size == len(test_content)
+
+        chunks = [c async for c in reader.iter_range(1000, 1999)]
+        assert b"".join(chunks) == test_content[1000:2000]
+        tail = [c async for c in reader.iter_range(len(test_content) - 10)]
+        assert b"".join(tail) == test_content[-10:]
+        chunks = [c async for c in reader.iter_range(chunk_size=256 * 1024)]
+        assert b"".join(chunks) == test_content
+        assert len(chunks) > 1
+        assert max(map(len, chunks)) <= 256 * 1024
+
+        empty = await s3_backend.store(
+            file_data=b"",
+            filename="empty.bin",
+            mime_type="application/octet-stream",
+            user_id=1,
+        )
+        reader = await s3_backend.open_reader(empty.storage_key)
+        assert reader.size == 0
+        assert [c async for c in reader.iter_range()] == []
+
     async def test_file_exists(self, s3_backend: S3StorageBackend):
         """Test checking if file exists in S3."""
         test_content = b"Exists test content"
@@ -489,6 +520,11 @@ class TestS3ErrorHandling:
         """Test retrieving a file that doesn't exist."""
         with pytest.raises(Exception):  # Could be ClientError or similar
             await s3_backend.retrieve("nonexistent/path/file.txt")
+
+    async def test_open_reader_nonexistent_file(self, s3_backend: S3StorageBackend):
+        """A missing key is FileNotFoundError (the content endpoint's 404)."""
+        with pytest.raises(FileNotFoundError):
+            await s3_backend.open_reader("nonexistent/path/file.txt")
 
     async def test_delete_nonexistent_file(self, s3_backend: S3StorageBackend):
         """Test deleting a file that doesn't exist (should not raise)."""

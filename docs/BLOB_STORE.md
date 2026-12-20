@@ -87,6 +87,21 @@ owner always; a non-private blob if global or shared with the caller's group;
 private blobs are owner-only; an admin with `SocialFileRead` may read any. For
 encrypted blobs this returns the opaque ciphertext.
 
+The bytes stream from the storage backend (never read whole), and the endpoint
+speaks HTTP's range and conditional requests (RFC 9110), after the same access
+check:
+
+- `HEAD` answers the headers, with the whole size in `Content-Length`.
+- `Range: bytes=first-last`, `first-` or `-suffix` gets `206 Partial Content`
+  with `Content-Range`. A range starting at or past the end gets `416` with
+  `Content-Range: bytes */<size>`. Several ranges, or a malformed header, are
+  ignored: `200` and the whole blob. Every answer has `Accept-Ranges: bytes`.
+- The `ETag` is the blob's SHA-256. `If-None-Match` naming it gets `304`;
+  `If-Range` naming it lets a `Range` through, and anything else (another tag,
+  a date) gets the whole blob.
+- `Cache-Control` is `public, max-age=86400` for a public global blob and
+  `private, max-age=0, must-revalidate` otherwise.
+
 ### Replace bytes in place — `PUT /social/files/{id}/content`
 
 Multipart form (`file`, optional `mime_type`). Owner-only. Replaces the bytes

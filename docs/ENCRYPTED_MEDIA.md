@@ -115,7 +115,7 @@ grantee?) and never touch plaintext or unsealed CEKs.
 | `POST` | `/media/encrypted` | Upload ciphertext + owner self-grant; returns object metadata. |
 | `GET` | `/media/encrypted/{id}/meta` | Non-secret metadata (owner or any grantee). |
 | `GET` | `/media/encrypted/{id}/grant` | The caller's own sealed CEK for the current version. |
-| `GET` | `/media/encrypted/{id}` | Download the ciphertext (owner or current-version grantee). |
+| `GET` | `/media/encrypted/{id}` | Download the ciphertext (owner or current-version grantee). Streamed; `HEAD` and a single `Range` (206) work, with no ETag. |
 | `POST` | `/media/encrypted/{id}/grants` | Add sealed CEK(s) for one or more grantees. |
 | `GET` | `/media/encrypted/{id}/grants` | List grants at the current version (owner). |
 | `DELETE` | `/media/encrypted/{id}/grants/{grantee}` | Revoke a grantee (owner); follow with a rotate. |

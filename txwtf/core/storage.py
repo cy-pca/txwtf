@@ -26,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -38,9 +39,11 @@ from io import BytesIO
 from pathlib import Path
 from typing import (
     Any,
+    AsyncIterator,
     BinaryIO,
     Dict,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -335,6 +338,102 @@ class StoredFile:
 
 
 # =============================================================================
+# Streaming, ranged reads
+# =============================================================================
+
+# The piece a reader yields at a time.
+READ_CHUNK_SIZE = 256 * 1024
+
+
+class BlobReader(ABC):
+    """A stored object opened for reading: its size, and its bytes as a stream.
+
+    ``StorageBackend.open_reader`` returns one once it has found the object, so
+    a server can answer a HEAD, or check a Range against ``size``, before it
+    reads any bytes. ``iter_range`` yields the inclusive byte range
+    ``start``..``end`` in pieces of at most ``chunk_size``; only the fallback
+    (``BytesReader``) holds the whole object in memory.
+    """
+
+    def __init__(self, size: int):
+        self.size = size
+
+    def _bounds(self, start: int, end: Optional[int]) -> Tuple[int, int]:
+        """``start`` and the last byte to read: ``end``, or the object's last
+        byte when ``end`` is None or past it. ``start == size`` is empty."""
+        if start < 0 or start > self.size or (end is not None and end < start):
+            raise ValueError(f"bad range {start}-{end} of {self.size} bytes")
+        last = self.size - 1 if end is None else min(end, self.size - 1)
+        return start, last
+
+    @abstractmethod
+    def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        """Yield bytes ``start``..``end`` (inclusive; None is the last byte)."""
+
+    async def aclose(self) -> None:
+        """Release what the reader still holds (S3Reader's client). Safe to
+        call more than once; a later ``iter_range`` still works."""
+
+
+class BytesReader(BlobReader):
+    """A reader over bytes already in memory: the fallback for backends with
+    no ranged read of their own."""
+
+    def __init__(self, data: bytes):
+        super().__init__(len(data))
+        self._data = data
+
+    async def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        start, last = self._bounds(start, end)
+        view = memoryview(self._data)
+        for at in range(start, last + 1, chunk_size):
+            yield bytes(view[at : min(at + chunk_size, last + 1)])
+
+
+class FileReader(BlobReader):
+    """A file on the local filesystem, read a piece at a time from ``start``."""
+
+    def __init__(self, path: Path, size: int):
+        super().__init__(size)
+        self._path = path
+
+    async def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        start, last = self._bounds(start, end)
+        remaining = last - start + 1
+        if remaining <= 0:
+            return
+        f = await asyncio.to_thread(open, self._path, "rb")
+        try:
+            await asyncio.to_thread(f.seek, start)
+            while remaining > 0:
+                chunk = await asyncio.to_thread(f.read, min(chunk_size, remaining))
+                if not chunk:
+                    logger.warning(
+                        "storage: %s ended %d bytes early", self._path, remaining
+                    )
+                    return
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            f.close()
+
+
+# =============================================================================
 # Abstract Storage Backend
 # =============================================================================
 
@@ -391,6 +490,22 @@ class StorageBackend(ABC):
             File content as bytes
         """
         pass
+
+    async def open_reader(self, storage_key: str) -> BlobReader:
+        """
+        Open a stored object for streaming, ranged reads.
+
+        Raises FileNotFoundError when there is no such object. This default
+        reads the whole object (``retrieve``) into a ``BytesReader``; backends
+        that can read a range without that override it.
+
+        Args:
+            storage_key: The key returned from store()
+
+        Returns:
+            A BlobReader with the object's size
+        """
+        return BytesReader(await self.retrieve(storage_key))
 
     @abstractmethod
     async def delete(self, storage_key: str) -> bool:
@@ -792,6 +907,17 @@ class FilesystemStorageBackend(StorageBackend):
             raise FileNotFoundError(f"File not found: {storage_key}")
         return await asyncio.to_thread(full_path.read_bytes)
 
+    async def open_reader(self, storage_key: str) -> BlobReader:
+        """Open a file on the local filesystem for ranged reads."""
+        full_path = Path(self.config.fs_base_path) / storage_key
+        try:
+            st = await asyncio.to_thread(full_path.stat)
+        except (FileNotFoundError, NotADirectoryError):
+            raise FileNotFoundError(f"File not found: {storage_key}") from None
+        if not full_path.is_file():
+            raise FileNotFoundError(f"File not found: {storage_key}")
+        return FileReader(full_path, st.st_size)
+
     async def delete(self, storage_key: str) -> bool:
         """Delete file from local filesystem."""
         full_path = Path(self.config.fs_base_path) / storage_key
@@ -972,6 +1098,27 @@ class S3StorageBackend(StorageBackend):
             )
             return await response["Body"].read()
 
+    async def open_reader(self, storage_key: str) -> BlobReader:
+        """Open an S3 object for ranged reads: a HEAD for its size, then a
+        ranged GetObject per ``iter_range``.
+
+        The reader keeps the HEAD's client for its first GetObject: a new
+        client's first call costs about 40 ms of CPU (botocore's per-client
+        caches), so one client per response, not two."""
+        stack = contextlib.AsyncExitStack()
+        try:
+            s3 = await stack.enter_async_context(self._s3())
+            head = await s3.head_object(
+                Bucket=self.config.s3_bucket,
+                Key=storage_key,
+            )
+        except BaseException as e:
+            await stack.aclose()
+            if isinstance(e, Exception) and _s3_not_found(e):
+                raise FileNotFoundError(f"File not found: {storage_key}") from None
+            raise
+        return S3Reader(self, storage_key, int(head["ContentLength"]), stack, s3)
+
     async def delete(self, storage_key: str) -> bool:
         """Delete file from S3."""
         async with self._s3() as s3:
@@ -1055,6 +1202,69 @@ class S3StorageBackend(StorageBackend):
             checksum=self._compute_checksum(data),
             backend_type=self.backend_type,
         )
+
+
+def _s3_not_found(error: Exception) -> bool:
+    """Whether a botocore ClientError says there is no such key."""
+    response = getattr(error, "response", None)
+    if not isinstance(response, dict):
+        return False
+    code = str(response.get("Error", {}).get("Code", ""))
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return code in ("404", "NoSuchKey", "NotFound") or status == 404
+
+
+class S3Reader(BlobReader):
+    """An S3 object, streamed by a ranged GetObject (one per ``iter_range``).
+
+    The first ``iter_range`` uses the client ``open_reader`` opened, and
+    closes it when it ends; later ones open their own."""
+
+    def __init__(
+        self,
+        backend: "S3StorageBackend",
+        storage_key: str,
+        size: int,
+        client_stack: Optional[contextlib.AsyncExitStack] = None,
+        client: Any = None,
+    ):
+        super().__init__(size)
+        self._backend = backend
+        self._key = storage_key
+        self._stack = client_stack
+        self._client = client
+
+    async def aclose(self) -> None:
+        stack, self._stack, self._client = self._stack, None, None
+        if stack is not None:
+            await stack.aclose()
+
+    async def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        start, last = self._bounds(start, end)
+        try:
+            if last < start:
+                return
+            params = {"Bucket": self._backend.config.s3_bucket, "Key": self._key}
+            if start > 0 or last < self.size - 1:
+                params["Range"] = f"bytes={start}-{last}"
+            async with contextlib.AsyncExitStack() as stack:
+                s3 = self._client
+                if s3 is None:
+                    s3 = await stack.enter_async_context(self._backend._s3())
+                response = await s3.get_object(**params)
+                body = response["Body"]
+                try:
+                    async for chunk in body.iter_chunks(chunk_size):
+                        yield chunk
+                finally:
+                    body.close()
+        finally:
+            await self.aclose()
 
 
 # =============================================================================
