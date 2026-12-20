@@ -33,7 +33,9 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.background import BackgroundTask
 
 from txwtf.api.blob_response import blob_response
 from txwtf.core import media_federation, media_store
@@ -85,6 +87,41 @@ def _object_meta(obj: UserFile) -> dict:
 # Read the upload body in 1 MiB chunks so an oversized payload is rejected
 # mid-stream instead of being fully buffered into memory first.
 _UPLOAD_READ_CHUNK = 1024 * 1024
+
+
+def _relay_ciphertext(
+    request: Request, remote: media_federation.RemoteCiphertext, headers: dict
+) -> Response:
+    """Answer with the origin's ciphertext pull (an open RemoteCiphertext).
+
+    The origin's status (200, 206 or 416) and its Content-Length,
+    Content-Range, Accept-Ranges and ETag go out with ``headers``; a GET's
+    body streams through as it arrives, and the pull is released when it
+    ends. A 416 drops Content-Disposition, as ``blob_response`` does.
+    """
+    headers = {**headers, **remote.headers}
+    if remote.status_code == 416:
+        headers.pop("Content-Disposition", None)
+        headers.pop("content-length", None)
+        return Response(
+            status_code=416, headers=headers, background=BackgroundTask(remote.aclose)
+        )
+    if request.method == "HEAD":
+        return Response(
+            status_code=remote.status_code,
+            headers=headers,
+            media_type="application/octet-stream",
+            background=BackgroundTask(remote.aclose),
+        )
+    # The body releases the pull when it ends; the background task also
+    # covers a body that never started (the client went away first).
+    return StreamingResponse(
+        remote.aiter_bytes(),
+        status_code=remote.status_code,
+        headers=headers,
+        media_type="application/octet-stream",
+        background=BackgroundTask(remote.aclose),
+    )
 
 
 async def _read_upload_capped(file: UploadFile, max_bytes: int) -> bytes:
@@ -228,12 +265,21 @@ def get_media_store_router(
                 meta["wrapped_cek"] = row.wrapped_cek
                 return meta
 
+    @router.head("/media/encrypted/federated/{grant_id}/blob", include_in_schema=False)
     @router.get("/media/encrypted/federated/{grant_id}/blob")
     async def get_federated_blob(
         grant_id: int,
+        request: Request,
         token_payload: Annotated[dict, Depends(jwt)] = None,
     ):
-        """Pull the ciphertext for a federated grant from its origin domain."""
+        """Pull the ciphertext for a federated grant from its origin domain.
+
+        Streamed through as the origin sends it, never read whole. A HEAD is
+        a HEAD to the origin. ``Range`` and ``If-Range`` go on the origin's
+        signed request, and its 206 or 416 and ``Content-Range`` come back
+        as they are (an origin without ranges answers 200 with the whole
+        ciphertext).
+        """
         user_id = token_payload["user_id"]
         async with map_txwtf_errors(code_map=_FED_ERROR_STATUS):
             async with get_session(
@@ -244,11 +290,17 @@ def get_media_store_router(
                 row = await media_federation.get_remote_media_grant(
                     session, grant_id, user_id
                 )
-                data = await media_federation.fetch_remote_ciphertext(session, row)
-                return Response(
-                    content=data,
-                    media_type="application/octet-stream",
-                    headers={
+                remote = await media_federation.open_remote_ciphertext(
+                    session,
+                    row,
+                    method=request.method,
+                    range_header=request.headers.get("range"),
+                    if_range=request.headers.get("if-range"),
+                )
+                return _relay_ciphertext(
+                    request,
+                    remote,
+                    {
                         "X-Cek-Version": str(row.cek_version),
                         "X-Encryption-Algorithm": row.encryption_algorithm or "",
                         "X-Encryption-Nonce": row.encryption_nonce or "",

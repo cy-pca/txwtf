@@ -128,7 +128,7 @@ grantee?) and never touch plaintext or unsealed CEKs.
 |--------|------|-------------|
 | `GET` | `/media/encrypted/federated` | List objects a remote owner has shared with me. |
 | `GET` | `/media/encrypted/federated/{grant_id}` | An inbound grant's metadata + sealed CEK. |
-| `GET` | `/media/encrypted/federated/{grant_id}/blob` | Pull the ciphertext from the origin domain. |
+| `GET` | `/media/encrypted/federated/{grant_id}/blob` | Pull the ciphertext from the origin domain. Streamed through; `HEAD`, and `Range`/`If-Range` forwarded to the origin, whose 206 or 416 comes back. |
 
 ## Python client
 
@@ -195,8 +195,20 @@ A local owner can grant access to a remote `@user@domain`:
 - The recipient **lazily pulls** the ciphertext from the origin with an
   authenticated `GET /federation/media/blob/{object_id}` (identifying the
   grantee + CEK version). The origin authorizes strictly against the real
-  `MediaKeyGrant` for the requesting peer domain and version, then returns the
+  `MediaKeyGrant` for the requesting peer domain and version, then streams the
   ciphertext byte-for-byte.
+- **Streaming and ranges.** Neither hop holds the whole ciphertext. The
+  origin's endpoint answers `HEAD` (signed as `HEAD`) and one byte range like
+  `/media/encrypted/{id}`: `206` with `Content-Range`, `416` for a range past
+  the end, other `Range` headers ignored, no ETag (so `If-Range` never holds).
+  The recipient's `/media/encrypted/federated/{grant_id}/blob` forwards the
+  client's `Range` and `If-Range` on its signed request (with
+  `Accept-Encoding: identity`) and passes the origin's status,
+  `Content-Length`, `Content-Range`, `Accept-Ranges` (and an `ETag`, if it
+  sent one) back with the grant's `X-Cek-Version`, `X-Encryption-*` and
+  `Content-Disposition` headers. Every authorization check runs before a range
+  is looked at, on both hops; an origin refusal is still a `404` to the
+  recipient.
 - **Multi-hop:** a transit/relay domain only ever moves opaque ciphertext and
   opaque wraps — it never needs the CEK — consistent with the multi-hop DM and
   value transit design in [FEDERATION.md](FEDERATION.md).
