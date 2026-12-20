@@ -6469,19 +6469,6 @@ def create_social_router(
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{safe_author_name} on {safe_site_title}</title>
     
-    <!-- ES Module Shims for import maps in older browsers -->
-    <script async src="https://unpkg.com/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
-    
-    <!-- Three.js import map for WebGL backgrounds -->
-    <script type="importmap">
-    {{
-        "imports": {{
-            "three": "https://unpkg.com/three@0.151.3/build/three.module.js",
-            "three/addons/": "https://unpkg.com/three@0.151.3/examples/jsm/"
-        }}
-    }}
-    </script>
-    
     <!-- Basic Meta -->
     <meta name="description" content="{safe_description}">
     <meta name="author" content="{safe_author_name}">
@@ -6537,10 +6524,7 @@ def create_social_router(
             height: 100%;
             z-index: -1;
             overflow: hidden;
-        }}
-        #background-container canvas {{
-            width: 100%;
-            height: 100%;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
         }}
         .content-wrapper {{
             position: relative;
@@ -6832,34 +6816,10 @@ def create_social_router(
         </main>
     </div>
     
-    <script type="module">
-        // Initialize WebGL background if supported
-        async function initBackground() {{
-            const container = document.getElementById('background-container');
-            
-            try {{
-                // Check WebGL support
-                const canvas = document.createElement('canvas');
-                const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-                
-                if (gl) {{
-                    // WebGL supported, load earth background
-                    const {{ default: EarthBackground }} = await import('/static/js/backgrounds/earth.js');
-                    const earth = new EarthBackground(container);
-                    await earth.init();
-                }}
-            }} catch (e) {{
-                console.log('WebGL background not available:', e);
-                // Fall back to gradient background
-                container.style.background = 'linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%)';
-            }}
-        }}
-        
+    <script>
         // If JavaScript is enabled and user is logged in, redirect to app
         if (localStorage.getItem('token')) {{
             window.location.href = {app_url_js};
-        }} else {{
-            initBackground();
         }}
     </script>
 </body>

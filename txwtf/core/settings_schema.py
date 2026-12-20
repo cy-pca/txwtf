@@ -528,7 +528,6 @@ KNOWN: Dict[str, Spec] = {
     "user_away_timeout": INT,
     "activity_excluded_endpoints": CSV,
     "background.mode": STR,
-    "background.webgl.type": STR,
     "background.attachment.id": ID,
     "background.attachment.fit": STR,
     "background.videos.ids": CSV,

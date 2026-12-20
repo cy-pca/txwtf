@@ -39,8 +39,7 @@ import txwtf.api
 app = txwtf.api.create_app()
 assert type(app).__name__ == "FastAPI", type(app)
 pkg = files("txwtf")
-for asset in ("assets/js/embed.js", "assets/js/backgrounds/earth.js",
-              "assets/img/atxcf_logo_small.jpg"):
+for asset in ("assets/js/embed.js", "assets/img/atxcf_logo_small.jpg"):
     assert (pkg / asset).is_file(), asset
 # The web app is txwtf-spa's; this package must not carry a copy.
 assert not (pkg / "static").exists(), "txwtf/static is in the bundle"
