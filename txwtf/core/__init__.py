@@ -87,12 +87,10 @@ from txwtf.core.defaults import (
     DEFAULT_ADMIN_GROUP_DESCRIPTION,
     SYSTEM_TIMEZONE,
     BACKGROUND_MODE,
-    BACKGROUND_WEBGL_TYPE,
     BACKGROUND_ATTACHMENT_FIT,
     BACKGROUND_VIDEOS_FIT,
     BACKGROUND_VIDEOS_CYCLE,
     VALID_BACKGROUND_MODES,
-    VALID_BACKGROUND_WEBGL_TYPES,
     VALID_BACKGROUND_ATTACHMENT_FITS,
     USER_AWAY_TIMEOUT_MINUTES,
     USER_STATUS_CHECK_INTERVAL_SECONDS,
@@ -1275,16 +1273,21 @@ async def get_background_mode(
 ) -> str:
     """Get the background mode setting.
 
-    Returns one of: 'webgl', 'attachment', or 'theme'.
+    Returns one of: 'attachment', 'videos', or 'theme'. A stored mode that
+    isn't one of these (the retired 'webgl', or anything the generic setting
+    endpoint wrote) reads as the default, so clients never see it.
     """
-    return str(await get_setting(session, "background", "mode", default=default))
+    mode = await get_setting(session, "background", "mode", default=default)
+    if mode in VALID_BACKGROUND_MODES:
+        return mode
+    return default if default in VALID_BACKGROUND_MODES else BACKGROUND_MODE
 
 
 async def set_background_mode(session: AsyncSession, mode: str, do_commit: bool = True):
     """Set the background mode.
 
     Args:
-        mode: One of 'webgl', 'attachment', or 'theme'
+        mode: One of 'attachment', 'videos', or 'theme'
 
     Raises:
         ValueError: If mode is not valid
@@ -1296,37 +1299,6 @@ async def set_background_mode(session: AsyncSession, mode: str, do_commit: bool 
         )
     await authorize_database_session(session, PermissionCode.SiteSettingSet)
     return await set_setting(session, "background", "mode", mode, do_commit=do_commit)
-
-
-async def get_background_webgl_type(
-    session: AsyncSession, default: Optional[str] = BACKGROUND_WEBGL_TYPE
-) -> str:
-    """Get the WebGL background type (e.g., 'earth')."""
-    return str(
-        await get_setting(session, "background", "webgl", "type", default=default)
-    )
-
-
-async def set_background_webgl_type(
-    session: AsyncSession, webgl_type: str, do_commit: bool = True
-):
-    """Set the WebGL background type.
-
-    Args:
-        webgl_type: The WebGL background type (e.g., 'earth')
-
-    Raises:
-        ValueError: If type is not valid
-    """
-    if webgl_type not in VALID_BACKGROUND_WEBGL_TYPES:
-        raise ValueError(
-            f"Invalid WebGL background type: {webgl_type}. "
-            f"Must be one of: {', '.join(VALID_BACKGROUND_WEBGL_TYPES)}"
-        )
-    await authorize_database_session(session, PermissionCode.SiteSettingSet)
-    return await set_setting(
-        session, "background", "webgl", "type", webgl_type, do_commit=do_commit
-    )
 
 
 async def get_background_attachment_id(
@@ -1533,11 +1505,10 @@ async def get_background_settings(session: AsyncSession) -> Dict[str, Any]:
     """Get all background settings as a dictionary.
 
     Returns:
-        Dictionary with keys: mode, webgl_type, attachment_id, attachment_fit,
+        Dictionary with keys: mode, attachment_id, attachment_fit,
         video_ids, videos_fit, videos_cycle
     """
     mode = await get_background_mode(session)
-    webgl_type = await get_background_webgl_type(session)
     attachment_id = await get_background_attachment_id(session)
     attachment_fit = await get_background_attachment_fit(session)
     video_ids = await get_background_videos_ids(session)
@@ -1546,7 +1517,6 @@ async def get_background_settings(session: AsyncSession) -> Dict[str, Any]:
 
     return {
         "mode": mode,
-        "webgl_type": webgl_type,
         "attachment_id": attachment_id,
         "attachment_fit": attachment_fit,
         "video_ids": video_ids,

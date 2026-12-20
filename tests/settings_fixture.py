@@ -95,7 +95,6 @@ TREE = [
     ("user_away_timeout", "60"),
     ("activity_excluded_endpoints", "/api/health,/api/version,/ws/"),
     ("background.mode", "videos"),
-    ("background.webgl.type", "earth"),
     ("background.attachment.id", ""),
     ("background.attachment.fit", "cover"),
     ("background.videos.ids", "11,12,13"),

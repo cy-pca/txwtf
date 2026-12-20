@@ -101,8 +101,6 @@ from txwtf.core import (
     set_system_timezone,
     get_background_mode,
     set_background_mode,
-    get_background_webgl_type,
-    set_background_webgl_type,
     get_background_attachment_id,
     set_background_attachment_id,
     get_background_attachment_fit,
@@ -4603,8 +4601,8 @@ def get_site_router(
     async def get_all_background_settings() -> BackgroundSettingsResponse:
         """Get all background settings.
 
-        Returns the current background configuration including mode,
-        WebGL type, attachment ID, and attachment fit mode.
+        Returns the current background configuration: the mode, the
+        attachment's ID, URL and fit, and the videos' IDs, fit and cycling.
         This endpoint is public (no auth required) so the background
         can be applied before user login.
         """
@@ -4624,7 +4622,6 @@ def get_site_router(
 
                 return BackgroundSettingsResponse(
                     mode=settings["mode"],
-                    webgl_type=settings["webgl_type"],
                     attachment_id=settings["attachment_id"],
                     attachment_fit=settings["attachment_fit"],
                     attachment_url=attachment_url,
@@ -4658,32 +4655,6 @@ def get_site_router(
             async with get_session(engine, user_id=token_payload["user_id"]) as session:
                 await set_background_mode(session, mode)
         return UrlResponseSchema(url=mode)
-
-    @router.get(
-        "/background/webgl/type",
-        response_model=str,
-    )
-    @copy_doc(get_background_webgl_type)
-    async def get_bg_webgl_type() -> str:
-        async with map_txwtf_errors():
-            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
-                return await get_background_webgl_type(session)
-
-    @router.put(
-        "/background/webgl/type",
-        response_model=UrlResponseSchema,
-    )
-    @copy_doc(set_background_webgl_type)
-    async def update_bg_webgl_type(
-        type: str = Body(..., embed=True, alias="type"),
-        token_payload: Annotated[
-            JWTBearer, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
-        ] = None,
-    ) -> UrlResponseSchema:
-        async with map_txwtf_errors():
-            async with get_session(engine, user_id=token_payload["user_id"]) as session:
-                await set_background_webgl_type(session, type)
-        return UrlResponseSchema(url=type)
 
     @router.get(
         "/background/attachment/id",

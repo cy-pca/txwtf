@@ -1837,8 +1837,8 @@ class SiteAPI:
         Gets all background settings.
 
         Returns:
-            Dictionary with keys: mode, webgl_type, attachment_id,
-            attachment_fit, attachment_url
+            Dictionary with keys: mode, attachment_id, attachment_fit,
+            attachment_url, video_ids, videos_fit, videos_cycle
         """
         return await self.client.request("GET", "/site/background")
 
@@ -1847,7 +1847,7 @@ class SiteAPI:
         Gets the background mode.
 
         Returns:
-            One of 'webgl', 'attachment', or 'theme'
+            One of 'theme', 'attachment', or 'videos'
         """
         return await self.client.request("GET", "/site/background/mode")
 
@@ -1856,36 +1856,13 @@ class SiteAPI:
         Sets the background mode.
 
         Args:
-            mode: One of 'webgl', 'attachment', or 'theme'
+            mode: One of 'theme', 'attachment', or 'videos'
 
         Returns:
             Response with url field containing the mode
         """
         return await self.client.request(
             "PUT", "/site/background/mode", json={"mode": mode}
-        )
-
-    async def get_background_webgl_type(self) -> str:
-        """
-        Gets the WebGL background type.
-
-        Returns:
-            WebGL type string (e.g., 'earth')
-        """
-        return await self.client.request("GET", "/site/background/webgl/type")
-
-    async def set_background_webgl_type(self, webgl_type: str) -> Dict[str, Any]:
-        """
-        Sets the WebGL background type.
-
-        Args:
-            webgl_type: WebGL type string (e.g., 'earth')
-
-        Returns:
-            Response with url field containing the type
-        """
-        return await self.client.request(
-            "PUT", "/site/background/webgl/type", json={"type": webgl_type}
         )
 
     async def get_background_attachment_id(self) -> Optional[int]:

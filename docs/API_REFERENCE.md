@@ -864,9 +864,12 @@ Response:
 ```json
 {
     "mode": "theme",
-    "webgl_type": "earth",
     "attachment_id": null,
-    "attachment_fit": "cover"
+    "attachment_fit": "cover",
+    "attachment_url": null,
+    "video_ids": [],
+    "videos_fit": "cover",
+    "videos_cycle": false
 }
 ```
 
@@ -874,7 +877,10 @@ Response:
 
 Controls how the background is rendered.
 
-**Valid modes:** `theme`, `webgl`, `attachment`
+**Valid modes:** `theme` (the default: the web app's gradient), `attachment`, `videos`
+
+A stored mode that isn't one of these (such as the retired `webgl`) reads as
+`theme`. Setting one answers 400.
 
 ```http
 GET /site/background/mode
@@ -888,31 +894,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
-    "mode": "webgl"
-}
-```
-
-**Permission**: `SiteSettingSet`
-
-### WebGL Type
-
-Controls which WebGL animation is displayed (when mode is `webgl`).
-
-**Valid types:** `earth`
-
-```http
-GET /site/background/webgl/type
-```
-
-Response: `"earth"` (raw string)
-
-```http
-PUT /site/background/webgl/type
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-    "type": "earth"
+    "mode": "attachment"
 }
 ```
 

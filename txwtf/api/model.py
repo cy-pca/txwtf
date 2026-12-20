@@ -1371,9 +1371,9 @@ class NotificationCountResponse(SQLModel):
 class BackgroundSettingsResponse(SQLModel):
     """Response schema for all background settings."""
 
-    mode: str = Field(description="Background mode: 'webgl', 'attachment', or 'theme'")
-    webgl_type: Optional[str] = Field(
-        default=None, description="WebGL background type (e.g., 'earth')"
+    mode: str = Field(
+        description="Background mode: 'theme' (the default gradient), "
+        "'attachment', or 'videos'"
     )
     attachment_id: Optional[int] = Field(
         default=None, description="UserFile ID for attachment background"

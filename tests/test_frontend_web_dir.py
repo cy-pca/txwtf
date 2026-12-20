@@ -176,8 +176,6 @@ class TestWithoutSpa(_AppCase):
                 self.assertEqual((await ac.get("/")).status_code, 200)
                 for path in (
                     "/static/js/embed.js",
-                    "/static/js/backgrounds/earth.js",
-                    "/static/textures/earthmap1k.jpg",
                     "/static/img/atxcf_logo_small.jpg",
                     "/static/img/cropped-atxcf_logo_small-32x32.jpg",
                     "/static/img/20200126_atxcf_bg_sq-1.png",

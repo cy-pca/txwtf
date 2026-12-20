@@ -20,15 +20,13 @@ DEFAULT_ADMIN_GROUP_DESCRIPTION = "default admin group"
 SYSTEM_TIMEZONE = "UTC"
 
 # Background settings
-BACKGROUND_MODE = "theme"  # 'webgl', 'attachment', 'videos', or 'theme'
-BACKGROUND_WEBGL_TYPE = "earth"  # WebGL background type
+BACKGROUND_MODE = "theme"  # 'attachment', 'videos', or 'theme' (the SPA's gradient)
 BACKGROUND_ATTACHMENT_FIT = "cover"  # 'fill', 'cover', 'contain', 'tile'
 BACKGROUND_VIDEOS_FIT = "cover"  # 'fill', 'cover', 'contain', 'tile'
 BACKGROUND_VIDEOS_CYCLE = 0  # 0/1: cycle through videos in-session (off by default)
 
 # Valid values for background settings
-VALID_BACKGROUND_MODES = ("webgl", "attachment", "videos", "theme")
-VALID_BACKGROUND_WEBGL_TYPES = ("earth",)  # Add more as they're implemented
+VALID_BACKGROUND_MODES = ("attachment", "videos", "theme")
 VALID_BACKGROUND_ATTACHMENT_FITS = ("fill", "cover", "contain", "tile")
 
 # User status settings
