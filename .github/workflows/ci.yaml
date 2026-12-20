@@ -195,11 +195,17 @@ jobs:
           # module at 107-112s. No --timeout change touches them, so the floor
           # itself has to rise for a lane that now runs under a coverage tracer.
           TXWTF_LIFESPAN_STARTUP_TIMEOUT: "180"
+          # The documents' coverage: the arisrvx and ari 4.0.21 that tests/test_arisrvx.py runs
+          # (server.ari's tests) each write a shard of the documents they ran here, for the
+          # ari-coverage job below.
+          CVC_ARI_COVERAGE: ${{ runner.temp }}/aricov
         run: |
           source .venv/bin/activate
           # Run pytest with only unit tests (excluding integration markers)
           # Remove any leftover database from previous runs
           rm -f test_unit.db test_unit.db-shm test_unit.db-wal
+          # and any coverage shards an earlier run left on a self-hosted runner
+          rm -rf "$CVC_ARI_COVERAGE" && mkdir -p "$CVC_ARI_COVERAGE"
           # Run across worker processes. tests/conftest.py gives each worker
           # its own SQLite file and upload directory, so they do not truncate
           # each other's rows when reset_test_database() runs between tests.
@@ -272,6 +278,18 @@ jobs:
           path: coverage.xml
           if-no-files-found: ignore
           retention-days: 14
+
+      # The Ariadne hosts' coverage shards (document paths and counts only), for ari-coverage.
+      # continue-on-error for the same reason as the upload above.
+      - name: Upload the Ariadne coverage shards
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ari-coverage-shards
+          path: ${{ runner.temp }}/aricov
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Cleanup
         if: always()
@@ -1130,16 +1148,17 @@ jobs:
 
           echo "::notice::All required jobs passed"
 
-  # The documents' coverage (libcvc's reusable workflow, transfix/libcvc ACV-9): the per-file text
-  # report (ari-coverage.txt, in the log), the lcov and genhtml's pages (artifact
-  # ari-coverage-html) and the job summary, over ci/ari_coverage/code_base.txt. No document test
-  # runs here yet, so the lane reads 0 %, every file listed at 0 % (allow-no-shards), until one
-  # does; adding them is a separate task. Report-only (no `min:`).
+  # The documents' coverage (libcvc's reusable workflow, transfix/libcvc ACV-9) from the shards
+  # Unit Tests' hosts write (server.ari's tests, tests/test_arisrvx.py): the per-file text report
+  # (ari-coverage.txt, in the log), the lcov and genhtml's pages (artifact ari-coverage-html) and
+  # the job summary, over ci/ari_coverage/code_base.txt. A run with no shard fails here, since Unit
+  # Tests requires ari (TXWTF_REQUIRE_ARI). Report-only (no `min:`), and not in ci-summary's needs.
   ari-coverage:
+    needs: unit-tests
+    if: ${{ !cancelled() }}
     uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master
     with:
       code-base: ci/ari_coverage/code_base.txt
       title: txwtf document coverage
-      allow-no-shards: true
       runs-on: ${{ github.event.repository.private && '["self-hosted", "Linux", "X64", "txwtf-ci"]' || 'ubuntu-24.04' }}
       libcvc-ref: master
