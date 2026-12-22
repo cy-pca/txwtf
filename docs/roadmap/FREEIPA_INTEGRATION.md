@@ -77,10 +77,73 @@ The earlier FreeIPA server (`freeipa-3.star.vpn.tx.wtf`) is gone and that rollou
   - a host group and a marker user group.
 
   It reconciles only those. Everything else in FreeIPA belongs to its operators.
+- **FreeIPA stays a standard directory** that other applications can bind to over LDAP directly,
+  NetBox first ([Two paths, one directory](#two-paths-one-directory)). txwtf adds nothing a
+  generic LDAP client can't read, and never removes a group, user or membership it didn't create.
 - **Off by default.** `freeipa.enabled` is `0` on every instance. Then:
   - no job runs;
   - no FreeIPA call is made;
   - the new endpoints answer 503.
+
+## Two paths, one directory
+
+The owner, 2026-12-22: continue txwtf's FreeIPA work, and also let applications use FreeIPA
+directly, "a direct freeIPA -> kti-noc/netbox path". NetBox is first, via django-auth-ldap with
+group mirroring, with no txwtf in the path. So an application can reach people in two ways:
+
+| | Path A: OIDC via txwtf | Path B: LDAP to FreeIPA |
+|---|---|---|
+| The app talks to | tx.wtf (`/oauth/*`) | FreeIPA (LDAPS, `cn=accounts`) |
+| Signs in | txwtf accounts, and peers' through federated auth | anyone with a FreeIPA password |
+| Groups from | the `groups` claim (txwtf names) | `memberOf` (FreeIPA names: `txwtf-<name>` for txwtf's) |
+| Good for | apps that speak OIDC (the WordPress sites, NetBox's SSO) | apps that only speak LDAP, or that must work while tx.wtf is down |
+
+**One directory either way.** For the people and groups txwtf manages, path B sees what path A
+does, because txwtf pushes them:
+- a txwtf group `ops` that an admin maps is `cn=txwtf-ops,cn=groups,cn=accounts,...` in
+  FreeIPA;
+- its members carry `memberOf` that group;
+- people FreeIPA's operators create directly (staff, contractors) exist only on path B, unless D9's
+  IdP binding or Entra brings them in.
+
+**What txwtf guarantees an LDAP consumer:**
+- **Only standard FreeIPA objects, made through FreeIPA's own API.**
+  - Users go under `cn=users,cn=accounts`, groups under `cn=groups,cn=accounts` (POSIX
+    `groupOfNames` with `member`), host groups, HBAC and sudo rules.
+  - FreeIPA's memberOf plugin keeps `memberOf` on users, nested groups included.
+- **No custom schema and no txwtf-only attributes.** The one marker is the value `txwtf-managed`
+  of FreeIPA's own `userClass` attribute (the one automember rules use); generic clients ignore
+  it.
+  - Checked on 4.13.4: a txwtf-made user's entry has only FreeIPA's standard object classes,
+    `memberOf`, and `userClass: txwtf-managed`.
+- **Predictable names:**
+  - every group txwtf creates is `<prefix><name>` (default prefix `txwtf-`), plus the marker
+    group `<prefix>users`;
+  - the host group is `<prefix>machines`, and the rules are `<prefix>m<id>`;
+  - an LDAP consumer can filter `(cn=txwtf-*)` or name exact DNs.
+- **txwtf never deletes, renames or edits what it didn't create** (D5, D7):
+  - **groups:** in a group txwtf manages, it adds and removes only txwtf-managed users; members
+    anyone else added stay. It deletes a group on unmapping only if it created it;
+  - **rules:** in a per-machine rule, it removes only txwtf-managed users, txwtf-mapped groups and
+    its own hosts; anything an operator added stays. Services are only ever added;
+  - **users:** it disables only users it manages, and never deletes any.
+
+**Passwords decide who can use path B.** txwtf-managed users get no FreeIPA password (D2), so
+they cannot bind over LDAP. For them, an app has two options:
+- use path A;
+- or, if the owner wants it, txwtf gives them a FreeIPA password (Q5).
+
+Checked on 4.13.4: `txwtf-sync` can set a user's password, and after a change through
+`/ipa/session/change_password` it is the user's own, not expired. A simple bind with it over
+LDAPS then works.
+
+For NetBox, as a sketch for that work to settle:
+- django-auth-ldap binds with the read-only account the FreeIPA deployment provides;
+- it finds users under `cn=users,cn=accounts,<base>` by `uid`;
+- it finds groups under `cn=groups,cn=accounts,<base>` (`GroupOfNamesType`), and mirrors only the
+  groups it maps to roles, e.g. `txwtf-netbox-admins`.
+
+Whether one NetBox can offer both OIDC and LDAP sign-in at once is for the NetBox work to confirm.
 
 ## Decisions for the owner
 
@@ -109,7 +172,9 @@ How "owned" is decided:
   creating it and recording it; the group lets IPA operators see txwtf's users and write their own
   rules against them.
 - Edits made in FreeIPA to a txwtf-managed user (name, mail, keys) are overwritten by the next
-  reconcile. Edits to anything else in FreeIPA are left alone.
+  reconcile. Edits to anything else in FreeIPA are left alone, and so are additions to what txwtf
+  owns: a member an operator puts in a txwtf group or rule stays (see
+  [Two paths, one directory](#two-paths-one-directory)).
 
 **One txwtf instance pushes to one FreeIPA domain.** Two instances pushing users into the same
 domain would collide on uids (both have a `joe`). An operator who wants dev.tx.wtf and tx.wtf in
@@ -232,7 +297,11 @@ on a machine needs them.
   `txwtf-`, `ops` becomes `txwtf-ops`.
   - The prefix keeps txwtf's groups clear of FreeIPA's built-ins.
   - An admin may give an explicit IPA name instead.
-- Membership is pushed in full: members who leave the txwtf group are removed from the IPA group.
+- Membership is pushed for txwtf-managed users: those who leave the txwtf group are removed from
+  the IPA group. Members txwtf doesn't manage, added by an operator, are never removed.
+- Unmapping a group deletes the IPA group only if txwtf created it. A pre-existing group an admin
+  mapped (it must carry the prefix) is left in place, minus the txwtf-managed members txwtf put
+  there.
 - Groups are POSIX, so they appear in `id` on machines and can own files.
 - A machine grant to a txwtf group maps it implicitly (D7).
 - **txwtf's admin group (`root`) is never mapped to IPA's `admins`, and txwtf creates no IPA admins
@@ -336,7 +405,8 @@ Handling:
    one path.
 
 **Access** is per machine, with two IPA objects named by the machine's id, so a rename never
-breaks them:
+breaks them. txwtf keeps the members it manages exactly as computed; members an operator adds
+stay (they hold FreeIPA admin and own that choice):
 - an **HBAC rule** `txwtf-m<id>`:
   - members: the owner, granted users and granted groups;
   - host: the machine;
@@ -591,7 +661,7 @@ New tables, created by `init_db` and by a guarded alembic migration after head `
 | Table | Columns (main) |
 |---|---|
 | `freeipa_account` | `user_id` (unique), `uid` (unique), `uid_override`, `state` (`pending`, `active`, `disabled`, `conflict`, `error`), `reason`, `linked` (adopted, not created), `created_in_ipa`, `synced_at`, `ssh_keys_hash` |
-| `freeipa_group_map` | `group_id` (unique), `ipa_name` (unique, starts with the prefix), `implicit` (made by a machine grant, removed with the last one), `created_by`, `created_at` |
+| `freeipa_group_map` | `group_id` (unique), `ipa_name` (unique, starts with the prefix), `implicit` (made by a machine grant, removed with the last one), `created_in_ipa` (txwtf made the IPA group, so it may delete it), `created_by`, `created_at` |
 | `user_ssh_key` | `user_id`, `key_type`, `key_data`, `comment`, `fingerprint_sha256` (unique per user), `created_at` |
 | `machine` | `name`, `fqdn` (unique), `owner_user_id`, `description`, `state` (`registered`, `enrolled`, `error`), `ipa_created_at`, `enrolled_at`, `created_at` |
 | `machine_grant` | `machine_id`, `user_id` or `group_id` (exactly one), `sudo`, `granted_by`, `created_at`; unique per `(machine, principal)` |
@@ -611,14 +681,19 @@ One idempotent function, run for a set of users and groups (targeted) or for eve
    - record the state.
 
    A user who is no longer eligible, or is disabled in txwtf, is disabled in FreeIPA.
-3. **Each mapped group, and each group with a machine grant:** ensure the IPA group exists, then
-   add and remove members until the membership matches.
+3. **Each mapped group, and each group with a machine grant:**
+   - ensure the IPA group exists, recording whether txwtf created it;
+   - add the txwtf-managed users who should be in it, and remove the txwtf-managed users who
+     shouldn't;
+   - leave any other member alone.
 4. **Each machine:**
    - ensure the host is in `txwtf-machines`;
-   - ensure the HBAC rule and the sudo rule exist with exactly the computed members;
+   - ensure the HBAC rule and the sudo rule exist, adding the computed members and removing only
+     txwtf-managed principals that shouldn't be there;
    - record `enrolled` once FreeIPA reports a keytab.
 5. **Objects txwtf created that it no longer has records for:**
-   - rules named `<prefix>m<id>` for a deleted machine are deleted;
+   - rules named `<prefix>m<id>` for a deleted machine are deleted, if their description still
+     marks them as txwtf's;
    - users are only ever disabled.
 
 Each user is handled on its own: one user's error is recorded on that user's row and the rest
@@ -761,3 +836,9 @@ On txwtf, as an admin (`PUT /admin/freeipa/settings`):
   grants it. The alternative is the default `user` group, with registrations capped per user.
 - **Q4. Which instance pushes.** tx.wtf alone, with dev.tx.wtf on its own FreeIPA domain for
   testing? Recommended: yes, one FreeIPA domain per instance.
+- **Q5. FreeIPA passwords for txwtf users.** Should txwtf let its users set a FreeIPA password, so
+  they can sign in to direct-LDAP apps such as NetBox?
+  - txwtf would set a random one with the service account, then change it at once, as the user,
+    to the one they chose. The password is theirs, not expired, and never stored by txwtf.
+  - Recommended: not until an app needs it. Apps that speak OIDC use path A for txwtf users;
+    LDAP is for FreeIPA's own accounts.
