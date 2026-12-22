@@ -439,6 +439,55 @@ export TXWTF_STORAGE_S3_SECRET_KEY=txwtftestsecretkey0123456789abcdefghijkl
 pytest tests/test_storage_s3.py -v
 ```
 
+## FreeIPA Testing
+
+`txwtf.core.freeipa` (and the sync built on it) is tested two ways
+([FREEIPA_INTEGRATION.md](roadmap/FREEIPA_INTEGRATION.md)):
+
+- **Unit, no server:** `tests/test_freeipa_client.py` runs against
+  `tests/freeipa_fake.py`, an in-memory FreeIPA served through
+  `httpx.MockTransport`, in the ordinary Unit Tests lane.
+- **A real FreeIPA:** `tests/test_freeipa_integration.py`, marked `integration`
+  and `freeipa`, skipped unless `TXWTF_TEST_FREEIPA_SERVER` is set. CI's
+  *Integration Tests (FreeIPA)* lane runs it on master pushes and on PRs
+  labelled `run-integration` or `freeipa`.
+
+`scripts/freeipa-test-server.sh` runs the official
+`quay.io/freeipa/freeipa-server:almalinux-9-4.13.4` image and prints the
+variables the tests read. The install takes 5-25 minutes, depending on the
+host:
+
+```bash
+scripts/freeipa-test-server.sh start > .freeipa-test.env   # Docker or DOCKER=podman
+set -a; . ./.freeipa-test.env; set +a
+TXWTF_TEST_MODE=1 pytest tests/test_freeipa_integration.py -v
+scripts/freeipa-test-server.sh stop
+```
+
+| Variable | Value |
+|----------|-------|
+| `TXWTF_TEST_FREEIPA_SERVER` | `ipa.txwtf.test`, the server's name (TLS and `Referer` use it) |
+| `TXWTF_TEST_FREEIPA_ADDRESS` | `127.0.0.1:<port>`, what the client dials instead of the name |
+| `TXWTF_TEST_FREEIPA_CA_FILE` | the IPA CA, copied out of the container |
+| `TXWTF_TEST_FREEIPA_ADMIN_PASSWORD` | random per start |
+
+The tests set up the `txwtf-sync` service account the way the runbook does (a
+role with six privileges, a password the account sets itself, a non-expiring
+password policy) and then run as it, so a privilege the role lacks fails the
+lane. Names carry a per-run suffix, so a server can be reused across runs.
+
+Notes:
+
+- The `almalinux-10` image needs an x86-64-v3 CPU (`Fatal glibc error: CPU does
+  not support x86-64-v3` on, for example, an Ivy Bridge Xeon); `almalinux-9`
+  ships the same FreeIPA and runs anywhere.
+- The container runs systemd. On Docker with cgroups v2 and no userns
+  remapping it needs `--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw`,
+  which the script passes; it also passes `--skip-mem-check`, since the
+  install cannot read the container's memory limit.
+- The admin password goes in through the image's `PASSWORD` variable, never on
+  the install's command line, where `ps` would show it.
+
 ## Running Specific Tests
 
 ```bash

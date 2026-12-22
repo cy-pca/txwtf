@@ -224,6 +224,7 @@ markers = [
     "integration: marks tests as integration tests (require external services)",
     "slow: marks tests as slow running",
     "redis: marks tests as requiring Redis",
+    "freeipa: marks tests as requiring a FreeIPA server (scripts/freeipa-test-server.sh)",
 ]
 # Warning filters for intentional deprecation warnings
 filterwarnings = [
