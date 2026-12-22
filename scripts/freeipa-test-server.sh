@@ -51,8 +51,10 @@ launch() {
 	"$DOCKER" rm -f "$NAME" >/dev/null 2>&1 || true
 	"$DOCKER" volume rm "$NAME-data" >/dev/null 2>&1 || true
 	"$DOCKER" volume create "$NAME-data" >/dev/null
-	# PASSWORD sets both the Directory Manager and admin passwords, and keeps
-	# them off the install's command line (ps shows that).
+	# PASSWORD sets both the Directory Manager and admin passwords. The image
+	# hands it to ipa-server-install as arguments, so `ps` on the host shows
+	# it while the install runs: it is random per start, for a throwaway
+	# server, and never a real one.
 	"$DOCKER" run -d --name "$NAME" -h "$SERVER_NAME" --read-only \
 		--sysctl net.ipv6.conf.all.disable_ipv6=0 \
 		--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \

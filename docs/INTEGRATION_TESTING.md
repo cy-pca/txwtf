@@ -485,8 +485,10 @@ Notes:
   remapping it needs `--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw`,
   which the script passes; it also passes `--skip-mem-check`, since the
   install cannot read the container's memory limit.
-- The admin password goes in through the image's `PASSWORD` variable, never on
-  the install's command line, where `ps` would show it.
+- The admin password is random per start and goes in through the image's
+  `PASSWORD` variable. The image passes it to `ipa-server-install` as
+  arguments, so `ps` on the host shows it during the install: never point this
+  at anything but a throwaway server.
 
 ## Running Specific Tests
 
