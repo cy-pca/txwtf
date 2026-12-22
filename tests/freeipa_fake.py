@@ -487,6 +487,13 @@ class FakeFreeIPA:
         if cn not in self.groups:
             raise _nf("group", cn)
         del self.groups[cn]
+        # FreeIPA's referential integrity drops the group from everything
+        # that named it.
+        for coll in (self.groups, self.hbacrules, self.sudorules):
+            for entry in coll.values():
+                for field in ("member_group", "memberuser_group"):
+                    if cn in entry.get(field, []):
+                        entry[field].remove(cn)
         return {
             "result": {"failed": []},
             "value": [cn],

@@ -1637,6 +1637,57 @@ class EmojiImageCopyJobManager(BaseJobManager):
         }
 
 
+class FreeIPASyncJobManager(BaseJobManager):
+    """
+    Makes FreeIPA match txwtf: the users, mapped groups, SSH keys and machine
+    rules txwtf owns there (txwtf/core/freeipa_sync.py,
+    docs/roadmap/FREEIPA_INTEGRATION.md).
+
+    Commits are reconciled a moment after they land (the change hooks); this
+    full run is the backstop for anything they missed, a change another
+    worker made, or an edit by hand in FreeIPA to an object txwtf owns. It
+    does nothing while ``freeipa.enabled`` is off. FreeIPA being unreachable
+    is reported in the run's data, not raised, so the job keeps its schedule.
+
+    The app's lifespan creates and stops it (``app._freeipa_sync_job``); there
+    is no module-level instance.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 900,
+        initial_delay_seconds: int = 60,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="freeipa_sync",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core.freeipa_sync import reconcile
+
+        report = await reconcile(self._engine)
+        if report.ran and (report.errors or report.conflicts):
+            logger.warning(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"{len(report.errors)} error(s), {report.conflicts} conflict(s)"
+            )
+        elif not report.ran and report.reason not in (
+            "freeipa_disabled",
+            "freeipa_not_configured",
+        ):
+            logger.warning(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"FreeIPA sync did not run: {report.reason}"
+            )
+        return report.as_dict()
+
+
 class TrafficRollupJobManager(BaseJobManager):
     """
     Rolls the traffic series up (TA2 of docs/roadmap/TRAFFIC_ANALYTICS.md).

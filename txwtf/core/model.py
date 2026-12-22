@@ -4745,3 +4745,148 @@ class Memory(SystemObject, table=True):
             DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# FreeIPA (docs/roadmap/FREEIPA_INTEGRATION.md): what txwtf pushed into a
+# FreeIPA domain, SSH keys, and the machines registered through txwtf.
+# ---------------------------------------------------------------------------
+
+
+class FreeIPAAccountState(str, PyEnum):
+    PENDING = "pending"  # eligible, not pushed yet
+    ACTIVE = "active"  # pushed and enabled
+    DISABLED = "disabled"  # pushed and locked (disabled here, or no longer eligible)
+    CONFLICT = "conflict"  # its uid is taken by an account txwtf did not create
+    ERROR = "error"  # the last push failed; reason says why
+
+
+class FreeIPAAccount(SQLModel, table=True):
+    """A txwtf user's account in FreeIPA (D1, D4).
+
+    A row exists once a user has been eligible. It is the record of ownership:
+    txwtf modifies, disables and enables only the IPA users it has a row for,
+    and a row is ``linked`` when an admin adopted an IPA account that txwtf did
+    not create. ``uid`` is unique, so two txwtf users can never map to one IPA
+    account; a user whose computed uid is held by another row is a conflict.
+    """
+
+    __tablename__ = "freeipa_account"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", unique=True)
+    uid: str = Field(sa_type=String(64), max_length=64, unique=True)
+    # An admin's choice of uid, used instead of the computed one.
+    uid_override: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    state: str = Field(
+        default=FreeIPAAccountState.PENDING.value, sa_type=String(16), max_length=16
+    )
+    reason: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    linked: bool = Field(default=False)
+    # Whether the account exists in FreeIPA (made by txwtf, or linked).
+    created_in_ipa: bool = Field(default=False)
+    ssh_keys_hash: Optional[str] = Field(
+        default=None, sa_type=String(64), max_length=64
+    )
+    synced_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class FreeIPAGroupMap(SQLModel, table=True):
+    """A txwtf group whose membership is pushed to a FreeIPA group (D5)."""
+
+    __tablename__ = "freeipa_group_map"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    group_id: int = Field(foreign_key="group.id", unique=True)
+    ipa_name: str = Field(sa_type=String(255), max_length=255, unique=True)
+    # True when a machine grant made it, not an admin's mapping: it goes when
+    # the last grant does.
+    implicit: bool = Field(default=False)
+    created_by: Optional[int] = Field(default=None, foreign_key="user.id")
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class UserSSHKey(SQLModel, table=True):
+    """One SSH public key on a user's profile (D7), as parsed by
+    txwtf.core.ssh_keys and pushed to FreeIPA as ``ipasshpubkey``."""
+
+    __tablename__ = "user_ssh_key"
+    __table_args__ = (
+        UniqueConstraint("user_id", "fingerprint", name="uix_user_ssh_key_fp"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    key_type: str = Field(sa_type=String(64), max_length=64)
+    key_data: str = Field(sa_type=Text())
+    comment: str = Field(default="", sa_type=String(255), max_length=255)
+    fingerprint: str = Field(sa_type=String(64), max_length=64)
+    bits: Optional[int] = Field(default=None)
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class MachineState(str, PyEnum):
+    REGISTERED = "registered"  # a host in FreeIPA, not enrolled yet
+    ENROLLED = "enrolled"  # FreeIPA holds a keytab for it
+    ERROR = "error"  # the last change could not be pushed; reason says why
+
+
+class Machine(SQLModel, table=True):
+    """A machine registered through txwtf: one FreeIPA host, with one HBAC rule
+    and one sudo rule named ``<prefix>m<id>`` (D7)."""
+
+    __tablename__ = "machine"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(sa_type=String(63), max_length=63)
+    fqdn: str = Field(sa_type=String(253), max_length=253, unique=True)
+    owner_user_id: int = Field(foreign_key="user.id", index=True)
+    description: str = Field(default="", sa_type=String(255), max_length=255)
+    state: str = Field(
+        default=MachineState.REGISTERED.value, sa_type=String(16), max_length=16
+    )
+    reason: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    enrolled_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    synced_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class MachineGrant(SQLModel, table=True):
+    """Access to a machine for one user or one group; ``sudo`` adds root (D7).
+    The owner's access is implicit and has no row."""
+
+    __tablename__ = "machine_grant"
+    __table_args__ = (
+        UniqueConstraint("machine_id", "user_id", name="uix_machine_grant_user"),
+        UniqueConstraint("machine_id", "group_id", name="uix_machine_grant_group"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    machine_id: int = Field(foreign_key="machine.id", index=True)
+    user_id: Optional[int] = Field(default=None, foreign_key="user.id", index=True)
+    group_id: Optional[int] = Field(default=None, foreign_key="group.id", index=True)
+    sudo: bool = Field(default=False)
+    granted_by: Optional[int] = Field(default=None, foreign_key="user.id")
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )

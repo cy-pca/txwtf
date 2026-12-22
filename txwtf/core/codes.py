@@ -361,6 +361,18 @@ ErrorCode = IntEnum(
         "E2EEConversationBridged",
         "E2EEConversationEncrypted",
         "E2EEConversationHasGuest",
+        # FreeIPA and machines (docs/roadmap/FREEIPA_INTEGRATION.md, appended
+        # to preserve values). FreeIPADisabled: the integration is off or not
+        # configured (503). FreeIPARequestInvalid: a bad machine name, uid,
+        # group name or grant. FreeIPAConflict: the name is taken, here or in
+        # FreeIPA. FreeIPAObjectNotFound: no such machine, grant, user or
+        # mapped group. MachineEnrolled: resetting the enrollment password of
+        # an enrolled machine without MachineAdmin.
+        "FreeIPADisabled",
+        "FreeIPARequestInvalid",
+        "FreeIPAConflict",
+        "FreeIPAObjectNotFound",
+        "MachineEnrolled",
     ],
 )
 
@@ -788,6 +800,17 @@ PermissionCodeInfo = {
     # guests.* under /admin/calls/settings.
     "CallSettingsGet": "ADMIN: View the calls and guest settings",
     "CallSettingsSet": "ADMIN: Change the calls and guest settings",
+    # FreeIPA (FREEIPA_INTEGRATION.md, D5): the integration's settings, sync
+    # state, group mapping and account links under /admin/freeipa.
+    "FreeIPAAdmin": "ADMIN: Configure the FreeIPA integration, view and run its sync, map groups and link accounts",
+    # Machines (D7): register a machine as a FreeIPA host, get its enrollment
+    # password, and grant or revoke access to machines you own. No group holds
+    # it by default; an admin grants it to the groups that may have machines.
+    "MachineOwn": "Register machines and manage access to the machines you own",
+    "MachineAdmin": "ADMIN: List and manage every machine and its access grants",
+    # SSH public keys on a user's profile (D7), pushed to FreeIPA.
+    "SSHKeyManageSelf": "Add, list and remove your own SSH public keys",
+    "SSHKeyAdmin": "ADMIN: List and remove any user's SSH public keys",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 
@@ -1091,6 +1114,8 @@ class PermissionGroups:
         PermissionCode.MailboxBidCreate,
         PermissionCode.MailboxBidCancel,
         PermissionCode.MailboxBidList,
+        # SSH public keys (FREEIPA_INTEGRATION.md, D7)
+        PermissionCode.SSHKeyManageSelf,
     )
     # A guest account (docs/roadmap/CALLS_AND_GUESTS.md, C1a): a device key
     # signed in, with no password. It reads and writes the DMs it is in,

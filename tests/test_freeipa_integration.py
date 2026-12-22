@@ -323,3 +323,138 @@ async def test_hosts_rules_and_batch(ipa, admin):
         await ipa.delete_host(fqdn)
         await admin.delete_user(uid, preserve=False)
     assert await ipa.get_host(fqdn) is None
+
+
+# ---------------------------------------------------------------------------
+# The sync (txwtf.core.freeipa_sync), end to end, as txwtf-sync
+# ---------------------------------------------------------------------------
+
+
+async def test_sync_end_to_end(sync_config, admin):
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from sqlmodel import select
+
+    from txwtf.core import freeipa_sync as sync
+    from txwtf.core.db import (
+        SYSTEM_USER_ID,
+        ensure_system_user,
+        get_engine,
+        get_session,
+        init_db,
+    )
+    from txwtf.core.model import Group, GroupAssociation, User, UserSSHKey
+
+    prefix = f"it{RUN}-"
+    domain = SERVER.split(".", 1)[1]
+    ada, bob = f"ada{RUN}", f"bob{RUN}"
+    pub = ed25519.Ed25519PrivateKey.generate().public_key()
+    key = pub.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+
+    engine = get_engine("sqlite+aiosqlite:///:memory:")
+    await init_db(engine)
+    await ensure_system_user(engine)
+    sync.set_transport(None)
+    machine_id = None
+    try:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+            await sync.set_sync_settings(
+                s,
+                {
+                    "enabled": True,
+                    "server": sync_config.server,
+                    "address": sync_config.address,
+                    "username": sync_config.username,
+                    "password": sync_config.password,
+                    "ca_file": sync_config.ca_file,
+                    "host_domain": f"hosts.{domain}",
+                    "name_prefix": prefix,
+                },
+            )
+            ids = {}
+            for name in (ada, bob):
+                user = User(
+                    username=name,
+                    email=f"{name}@example.test",
+                    password="x",
+                    name=f"{name.title()} Tester",
+                    email_verified=True,
+                )
+                s.add(user)
+                await s.commit()
+                await s.refresh(user)
+                ids[name] = user.id
+            s.add(
+                UserSSHKey(
+                    user_id=ids[ada],
+                    key_type=key.split()[0],
+                    key_data=key.split()[1],
+                    fingerprint="fp",
+                )
+            )
+            group = Group(name=f"ops{RUN}", desc="ops")
+            s.add(group)
+            await s.commit()
+            await s.refresh(group)
+            s.add(GroupAssociation(group_id=group.id, user_id=ids[ada]))
+            await s.commit()
+            gid = group.id
+
+        _, report = await sync.map_group(engine, gid, by_user_id=ids[ada])
+        assert report.ran and report.errors == [] and report.users_created == 1
+        user = await admin.get_user(ada, all=True)
+        assert user.userclass == [f"{prefix}managed"] and user.ssh_public_keys == [key]
+        assert {f"{prefix}users", f"{prefix}ops{RUN}"} <= set(user.groups)
+
+        result = await sync.register_machine(engine, ids[ada], f"m{RUN}")
+        machine_id = result["machine"].id
+        fqdn = result["machine"].fqdn
+        assert result["otp"] and result["sync"]["errors"] == []
+        host = await admin.get_host(fqdn)
+        assert host.has_password and f"{prefix}machines" in host.hostgroups
+        rule = f"{prefix}m{machine_id}"
+        hbac, sudo = await admin.get_hbacrule(rule), await admin.get_sudorule(rule)
+        assert hbac.users == [ada] and hbac.hosts == [fqdn]
+        assert set(hbac.services) == {"sshd", "login", "sudo", "sudo-i"}
+        assert sudo.users == [ada] and sudo.options == ["!authenticate"]
+
+        _, report = await sync.add_grant(
+            engine, machine_id, user_id=ids[bob], sudo=True, by_user_id=ids[ada]
+        )
+        assert report.errors == []
+        assert set((await admin.get_sudorule(rule)).users) == {ada, bob}
+
+        # Idempotent against the real server too.
+        report = await sync.reconcile(engine)
+        assert report.ran and report.errors == [] and report.conflicts == 0
+        assert (report.users_created, report.users_updated) == (0, 0)
+        assert report.machines_changed == 0 and report.groups_changed == 0
+
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+            row = await s.get(User, ids[bob])
+            row.enabled = False
+            s.add(row)
+            await s.commit()
+        await sync.reconcile(engine, user_ids=[ids[bob]])
+        assert (await admin.get_user(bob)).disabled
+        assert (await admin.get_sudorule(rule)).users == [ada]
+
+        await sync.delete_machine(engine, machine_id)
+        machine_id = None
+        assert await admin.get_host(fqdn) is None
+        assert await admin.get_hbacrule(rule) is None
+        assert await admin.get_sudorule(rule) is None
+        # No machine left, but still in a mapped group: still enabled.
+        assert not (await admin.get_user(ada)).disabled
+    finally:
+        if machine_id is not None:
+            await sync.delete_machine(engine, machine_id)
+        for uid in (ada, bob):
+            await admin.delete_user(uid, preserve=False)
+        for group_name in (f"{prefix}ops{RUN}", f"{prefix}users"):
+            await admin.delete_group(group_name)
+        try:
+            await admin.call("hostgroup_del", f"{prefix}machines")
+        except FreeIPANotFound:
+            pass
+        await engine.dispose()
