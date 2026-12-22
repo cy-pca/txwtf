@@ -78,6 +78,8 @@ DEFAULT_MAX_UID_LENGTH = 32
 #: a grant without sudo still matches no sudo rule.
 MACHINE_HBAC_SERVICES = ("sshd", "login", "sudo", "sudo-i")
 SUDO_OPTION_NO_PASSWORD = "!authenticate"
+#: How txwtf's per-machine rules are described; the sweep deletes only these.
+RULE_DESCRIPTION = "txwtf machine "
 
 #: uids never pushed: system accounts every Linux machine has, and FreeIPA's
 #: own. A txwtf user with one of these names is a conflict an admin resolves
@@ -536,6 +538,23 @@ class _Run:
         self.report = Report()
         self.ipa_users: Dict[str, IPAUser] = {}
 
+    # What txwtf manages, and so may remove from its own groups and rules.
+    # Anything else there was put by someone else and stays (FreeIPA remains a
+    # directory other applications read and administer).
+
+    def _managed_uids(self) -> Set[str]:
+        return {
+            a.uid_override or a.uid
+            for a in self.plan.accounts.values()
+            if a.created_in_ipa or a.linked
+        }
+
+    def _managed_groups(self) -> Set[str]:
+        return {m.ipa_name for m in self.plan.group_maps.values()}
+
+    def _managed_hosts(self) -> Set[str]:
+        return {m.fqdn for m in self.plan.machines.values()}
+
     # ---- users ----------------------------------------------------------
 
     async def execute(self, *, full, user_ids, group_ids, machine_ids) -> None:
@@ -803,8 +822,12 @@ class _Run:
             group, created = await self.client.ensure_group(
                 mapping.ipa_name, description=f"txwtf group {group_id}"
             )
+            if created:
+                mapping.created_in_ipa = True
+                self.session.add(mapping)
             have = set(group.users)
-            add, remove = sorted(desired - have), sorted(have - desired)
+            add = sorted(desired - have)
+            remove = sorted((have - desired) & self._managed_uids())
             if add:
                 await self.client.add_group_members(
                     mapping.ipa_name, users=add, strict=False
@@ -871,7 +894,7 @@ class _Run:
             hbac = await self.client.get_hbacrule(name)
             if hbac is None:
                 hbac = await self.client.add_hbacrule(
-                    name, description=f"txwtf machine {machine.id} ({machine.fqdn})"
+                    name, description=f"{RULE_DESCRIPTION}{machine.id} ({machine.fqdn})"
                 )
                 changed = True
             changed |= await self._sync_rule(
@@ -881,7 +904,6 @@ class _Run:
                     "users": (set(hbac.users), users),
                     "groups": (set(hbac.groups), groups),
                     "hosts": (set(hbac.hosts), {machine.fqdn}),
-                    "hostgroups": (set(hbac.hostgroups), set()),
                     "services": (set(hbac.services), set(MACHINE_HBAC_SERVICES)),
                 },
             )
@@ -892,7 +914,7 @@ class _Run:
             if sudo is None:
                 sudo = await self.client.add_sudorule(
                     name,
-                    description=f"txwtf machine {machine.id} ({machine.fqdn})",
+                    description=f"{RULE_DESCRIPTION}{machine.id} ({machine.fqdn})",
                     cmdcategory="all",
                     runasusercategory="all",
                     runasgroupcategory="all",
@@ -905,7 +927,6 @@ class _Run:
                     "users": (set(sudo.users), sudo_users),
                     "groups": (set(sudo.groups), sudo_groups),
                     "hosts": (set(sudo.hosts), {machine.fqdn}),
-                    "hostgroups": (set(sudo.hostgroups), set()),
                 },
             )
             if SUDO_OPTION_NO_PASSWORD not in sudo.options:
@@ -931,8 +952,17 @@ class _Run:
     async def _sync_rule(
         self, prefix: str, name: str, parts: Dict[str, Tuple[Set[str], Set[str]]]
     ) -> bool:
+        # Only txwtf-managed principals are removed; services only ever added.
+        managed = {
+            "users": self._managed_uids(),
+            "groups": self._managed_groups(),
+            "hosts": self._managed_hosts(),
+            "services": set(),
+        }
         add = {k: sorted(want - have) for k, (have, want) in parts.items()}
-        remove = {k: sorted(have - want) for k, (have, want) in parts.items()}
+        remove = {
+            k: sorted((have - want) & managed[k]) for k, (have, want) in parts.items()
+        }
         changed = False
         if any(add.values()):
             await getattr(self.client, f"add_{prefix}_members")(
@@ -955,9 +985,20 @@ class _Run:
         ):
             for rule in await finder(f"{self.settings.name_prefix}m"):
                 match = pattern.match(rule.cn)
-                if match and int(match.group(1)) not in self.plan.machines:
-                    if await deleter(rule.cn):
-                        self.report.rules_removed += 1
+                if not match or int(match.group(1)) in self.plan.machines:
+                    continue
+                # Only a rule still marked as txwtf's (find leaves the
+                # description out, so read it).
+                getter = (
+                    self.client.get_hbacrule
+                    if finder == self.client.find_hbacrules
+                    else self.client.get_sudorule
+                )
+                full = await getter(rule.cn)
+                if full is None or not full.description.startswith(RULE_DESCRIPTION):
+                    continue
+                if await deleter(rule.cn):
+                    self.report.rules_removed += 1
 
 
 ALLOW_ALL_WARNING = (
@@ -1290,12 +1331,32 @@ async def unmap_group(engine, group_id: int) -> "Report":
             session.add(mapping)
             await session.commit()
             return Report(reason="still named by a machine grant")
-        ipa_name = mapping.ipa_name
+        ipa_name, created = mapping.ipa_name, mapping.created_in_ipa
+        managed = await _managed_uids(session)
         await session.delete(mapping)
         await session.commit()
     async with make_client(settings.config) as client:
-        await client.delete_group(ipa_name)
+        await _release_group(client, ipa_name, created, managed)
     return await reconcile(engine, user_ids=members)
+
+
+async def _managed_uids(session) -> Set[str]:
+    rows = (await session.exec(select(FreeIPAAccount))).all()
+    return {a.uid_override or a.uid for a in rows if a.created_in_ipa or a.linked}
+
+
+async def _release_group(client, ipa_name: str, created: bool, managed: Set[str]):
+    """Stop managing an IPA group: delete it if txwtf made it; otherwise take
+    out only the txwtf-managed members txwtf put there, and leave the rest."""
+    if created:
+        await client.delete_group(ipa_name)
+        return
+    group = await client.get_group(ipa_name)
+    if group is None:
+        return
+    ours = sorted(set(group.users) & managed)
+    if ours:
+        await client.remove_group_members(ipa_name, users=ours, strict=False)
 
 
 async def _members_of(session, group_id: int) -> Set[int]:
@@ -1322,14 +1383,15 @@ async def _drop_implicit_map(session, settings: SyncSettings, group_id: int) -> 
     ).first()
     if still is not None:
         return
-    ipa_name = mapping.ipa_name
+    ipa_name, created = mapping.ipa_name, mapping.created_in_ipa
+    managed = await _managed_uids(session)
     await session.delete(mapping)
     await session.commit()
     try:
         async with make_client(settings.config) as client:
-            await client.delete_group(ipa_name)
+            await _release_group(client, ipa_name, created, managed)
     except FreeIPAError as exc:
-        logger.warning("Could not delete IPA group %s: %s", ipa_name, exc)
+        logger.warning("Could not release IPA group %s: %s", ipa_name, exc)
 
 
 async def add_grant(

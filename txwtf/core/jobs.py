@@ -1645,7 +1645,7 @@ class FreeIPASyncJobManager(BaseJobManager):
 
     Commits are reconciled a moment after they land (the change hooks); this
     full run is the backstop for anything they missed, a change another
-    worker made, or an edit by hand in FreeIPA to an object txwtf owns. It
+    worker made, or a hand edit in FreeIPA to what txwtf manages. It
     does nothing while ``freeipa.enabled`` is off. FreeIPA being unreachable
     is reported in the run's data, not raised, so the job keeps its schedule.
 

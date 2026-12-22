@@ -347,7 +347,7 @@ async def test_sync_end_to_end(sync_config, admin):
 
     prefix = f"it{RUN}-"
     domain = SERVER.split(".", 1)[1]
-    ada, bob = f"ada{RUN}", f"bob{RUN}"
+    ada, bob, staff = f"ada{RUN}", f"bob{RUN}", f"staff{RUN}"
     pub = ed25519.Ed25519PrivateKey.generate().public_key()
     key = pub.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
 
@@ -430,6 +430,16 @@ async def test_sync_end_to_end(sync_config, admin):
         assert (report.users_created, report.users_updated) == (0, 0)
         assert report.machines_changed == 0 and report.groups_changed == 0
 
+        # An IPA admin's own user, added to txwtf's group and rule, stays:
+        # txwtf removes only what it manages.
+        await admin.add_user(staff, first="Staff", last="One")
+        await admin.add_group_members(f"{prefix}ops{RUN}", users=[staff])
+        await admin.add_hbacrule_members(rule, users=[staff])
+        await sync.reconcile(engine)
+        assert staff in (await admin.get_group(f"{prefix}ops{RUN}")).users
+        assert staff in (await admin.get_hbacrule(rule)).users
+        await admin.remove_hbacrule_members(rule, users=[staff])
+
         async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
             row = await s.get(User, ids[bob])
             row.enabled = False
@@ -449,7 +459,7 @@ async def test_sync_end_to_end(sync_config, admin):
     finally:
         if machine_id is not None:
             await sync.delete_machine(engine, machine_id)
-        for uid in (ada, bob):
+        for uid in (ada, bob, staff):
             await admin.delete_user(uid, preserve=False)
         for group_name in (f"{prefix}ops{RUN}", f"{prefix}users"):
             await admin.delete_group(group_name)

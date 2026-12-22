@@ -42,6 +42,8 @@ The default prefix is `txwtf-`.
 - **Disable, never delete:** a user disabled in txwtf, or no longer eligible, is
   disabled in FreeIPA (`nsaccountlock`). The uid, `uidNumber` and their files
   on machines stay.
+- **Group membership:** pushed for txwtf-managed users in mapped groups;
+  other members stay.
 - **Fields:**
   - `givenname`/`sn`/`cn` come from the display name;
   - `mail` is set only from a verified email, and otherwise left to FreeIPA's
@@ -54,9 +56,32 @@ The default prefix is `txwtf-`.
     the grantees. Its sudo rule gives all commands as any user to the owner and
     the grants marked `sudo`, with `!authenticate`, since pushed users have no
     password.
+- **It removes only what it manages.**
+  - In its groups and rules it adds the members it computes, and removes only
+    txwtf-managed users, txwtf-mapped groups and its own hosts. A member an IPA
+    admin adds (their own user, group or HBAC service) stays.
+  - It deletes a group on unmapping only if it created it. A pre-existing group
+    keeps everything but the members txwtf put there.
+  - It deletes a rule of a removed machine only while the rule's description
+    still marks it as txwtf's.
 - **FreeIPA's `allow_all` HBAC rule** lets every user log in everywhere until an
   IPA admin disables it. The status route, every machine registration and every
   full sync warn while it is enabled.
+
+## LDAP consumers
+
+Applications can bind to FreeIPA over LDAP directly, beside or instead of
+signing in through txwtf with OIDC (NetBox first, via django-auth-ldap). The
+directory they see is standard:
+- **Users:** under `cn=users,cn=accounts,<base>`, with FreeIPA's standard object
+  classes and `memberOf`. txwtf adds no schema. Its one marker is the value
+  `txwtf-managed` of FreeIPA's own `userClass` attribute.
+- **Groups:** under `cn=groups,cn=accounts,<base>`, as POSIX `groupOfNames`. The
+  ones txwtf pushes are `<prefix><name>`: `cn=txwtf-ops,...` for the txwtf group
+  `ops`, with `<prefix>users` holding every txwtf-managed user.
+- **Passwords:** txwtf-managed users have no FreeIPA password, so they cannot
+  bind. They sign in to such apps through txwtf (OIDC) instead; see Q5 in the
+  design for giving them one. Accounts made in FreeIPA directly bind as usual.
 
 ## Turning it on
 
@@ -139,8 +164,10 @@ Then:
   that touches nothing FreeIPA holds makes no call.
 - **The job:** `FreeIPASyncJobManager` runs a full reconcile a minute after
   start and every 15 minutes (`TXWTF_FREEIPA_SYNC_JOB_INTERVAL`), on the
-  cluster leader. It puts back edits made by hand in FreeIPA to what txwtf owns,
-  and deletes the rules of machines txwtf no longer has.
+  cluster leader. It puts back what txwtf manages if it was changed by hand in
+  FreeIPA (a txwtf user's fields, keys and memberships, its own rules' members
+  and options), leaves what others added, and deletes the rules of machines
+  txwtf no longer has.
 - **The routes** that change grants, mappings and machines reconcile at once
   and return the run's report under `sync`.
 - **Failures:**

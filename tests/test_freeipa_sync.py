@@ -529,28 +529,92 @@ async def test_the_full_run_sweeps_rules_of_machines_gone(engine, fake):
     ada = await _user(engine, "ada")
     gid = await _group(engine, "ops", ada)
     await sync.map_group(engine, gid, by_user_id=ada)
-    fake.hbacrules["txwtf-m999"] = {"cn": ["txwtf-m999"], "ipaenabledflag": [True]}
-    fake.sudorules["txwtf-m999"] = {"cn": ["txwtf-m999"], "ipaenabledflag": [True]}
+    mine = {
+        "cn": ["txwtf-m999"],
+        "ipaenabledflag": [True],
+        "description": ["txwtf machine 999 (gone.example)"],
+    }
+    fake.hbacrules["txwtf-m999"] = dict(mine)
+    fake.sudorules["txwtf-m999"] = dict(mine)
+    # Named like txwtf's, but not described as txwtf's: not ours to delete.
+    fake.hbacrules["txwtf-m998"] = {
+        "cn": ["txwtf-m998"],
+        "ipaenabledflag": [True],
+        "description": ["ops' own"],
+    }
     fake.hbacrules["txwtf-mine"] = {"cn": ["txwtf-mine"], "ipaenabledflag": [True]}
     report = await sync.reconcile(engine)
     assert report.rules_removed == 2
-    assert "txwtf-m999" not in fake.hbacrules and "txwtf-mine" in fake.hbacrules
+    assert "txwtf-m999" not in fake.hbacrules and "txwtf-m999" not in fake.sudorules
+    assert "txwtf-m998" in fake.hbacrules and "txwtf-mine" in fake.hbacrules
     assert any("allow_all" in w for w in report.warnings)
     fake.hbacrules["allow_all"]["ipaenabledflag"] = [False]
     assert (await sync.reconcile(engine)).warnings == []
 
 
-async def test_an_edit_by_hand_is_put_back(engine, fake):
+async def test_what_others_add_stays_and_what_txwtf_manages_is_put_back(engine, fake):
     await _configure(engine)
     ada = await _user(engine, "ada")
+    bob = await _user(engine, "bob")
+    gid = await _group(engine, "ops", ada)
+    other = await _group(engine, "others", bob)
+    await sync.map_group(engine, gid, by_user_id=ada)
+    await sync.map_group(engine, other, by_user_id=ada)
     machine = (await sync.register_machine(engine, ada, "m1"))["machine"]
     rule = f"txwtf-m{machine.id}"
-    fake.hbacrules[rule]["memberuser_user"].append("admin")
-    fake.users["admin"] = {"uid": ["admin"], "givenname": ["A"], "sn": ["A"]}
+    # An IPA admin's own user and group, added by hand to txwtf's objects.
+    fake.users["staff1"] = {"uid": ["staff1"], "givenname": ["S"], "sn": ["One"]}
+    fake.groups["noc"] = {"cn": ["noc"], "gidnumber": ["1000020"]}
+    fake.groups["txwtf-ops"]["member_user"].append("staff1")
+    fake.hbacrules[rule]["memberuser_user"] += ["staff1", "bob"]
+    fake.hbacrules[rule].setdefault("memberuser_group", []).append("noc")
+    fake.hbacrules[rule]["memberservice_hbacsvc"].append("crond")
+    fake.sudorules[rule]["memberuser_user"].remove("ada")
     fake.sudorules[rule]["ipasudoopt"] = []
+    fake.groups["txwtf-ops"]["member_user"].append("bob")  # a txwtf user, wrongly
+
     await sync.reconcile(engine)
-    assert fake.hbacrules[rule]["memberuser_user"] == ["ada"]
-    assert fake.sudorules[rule]["ipasudoopt"] == ["!authenticate"]
+    hbac, sudo = fake.hbacrules[rule], fake.sudorules[rule]
+    assert set(hbac["memberuser_user"]) == {"ada", "staff1"}  # bob out, staff1 stays
+    assert hbac["memberuser_group"] == ["noc"]
+    assert "crond" in hbac["memberservice_hbacsvc"]
+    assert sudo["memberuser_user"] == ["ada"]
+    assert sudo["ipasudoopt"] == ["!authenticate"]
+    assert set(fake.groups["txwtf-ops"]["member_user"]) == {"ada", "staff1"}
+
+
+async def test_an_existing_group_is_adopted_and_left_on_unmap(engine, fake):
+    await _configure(engine)
+    ada = await _user(engine, "ada")
+    gid = await _group(engine, "legacy", ada)
+    fake.users["staff1"] = {"uid": ["staff1"], "givenname": ["S"], "sn": ["One"]}
+    fake.groups["txwtf-legacy"] = {
+        "cn": ["txwtf-legacy"],
+        "gidnumber": ["1000030"],
+        "member_user": ["staff1"],
+    }
+    mapping, _ = await sync.map_group(
+        engine, gid, ipa_name="txwtf-legacy", by_user_id=ada
+    )
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+        row = (await session.exec(select(FreeIPAGroupMap))).first()
+    assert row.created_in_ipa is False
+    assert set(fake.groups["txwtf-legacy"]["member_user"]) == {"staff1", "ada"}
+    await sync.unmap_group(engine, gid)
+    assert fake.groups["txwtf-legacy"]["member_user"] == ["staff1"]
+
+    # One txwtf made is deleted on unmap.
+    fresh = await _group(engine, "fresh", ada)
+    made, _ = await sync.map_group(engine, fresh, by_user_id=ada)
+    async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+        row = (
+            await session.exec(
+                select(FreeIPAGroupMap).where(FreeIPAGroupMap.group_id == fresh)
+            )
+        ).first()
+    assert row.created_in_ipa is True and made.ipa_name in fake.groups
+    await sync.unmap_group(engine, fresh)
+    assert made.ipa_name not in fake.groups
 
 
 async def test_status(engine, fake):

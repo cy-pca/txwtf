@@ -4808,6 +4808,9 @@ class FreeIPAGroupMap(SQLModel, table=True):
     # True when a machine grant made it, not an admin's mapping: it goes when
     # the last grant does.
     implicit: bool = Field(default=False)
+    # Whether txwtf created the IPA group. Only then does unmapping delete it;
+    # a group that already existed keeps everything but txwtf's members.
+    created_in_ipa: bool = Field(default=False)
     created_by: Optional[int] = Field(default=None, foreign_key="user.id")
     created_at: Optional[datetime] = Field(
         default=None,

@@ -70,6 +70,7 @@ def _tables():
             ),
             sa.Column("ipa_name", sa.String(255), nullable=False, unique=True),
             sa.Column("implicit", sa.Boolean(), nullable=False),
+            sa.Column("created_in_ipa", sa.Boolean(), nullable=False),
             sa.Column(
                 "created_by", sa.Integer(), sa.ForeignKey("user.id"), nullable=True
             ),

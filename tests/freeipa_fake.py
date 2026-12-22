@@ -716,9 +716,14 @@ class FakeFreeIPA:
         return coll[name]
 
     def _rule_find(self, prefix, args, opts):
+        # Like FreeIPA: find returns only the name and the flag, no members
+        # and no description.
         criteria = (args[0] if args else "") or ""
         out = [
-            copy.deepcopy(e)
+            {
+                "cn": list(e["cn"]),
+                "ipaenabledflag": list(e.get("ipaenabledflag", [True])),
+            }
             for n, e in sorted(self._rule_coll(prefix).items())
             if not criteria or criteria in n
         ]
