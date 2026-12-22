@@ -812,7 +812,18 @@ class FreeIPAClient:
 
         generation = await self._ensure_session()
         started = time.monotonic()
-        resp = await self._post_json(payload)
+        try:
+            resp = await self._post_json(payload)
+        except FreeIPAUnavailable as exc:
+            # A server that can't read a session cookie (its session key
+            # changed, say) may close the connection rather than answer 401,
+            # and would go on doing so for every call that carries it. If
+            # that is what the retries met, sign in again once and repeat;
+            # a server that is really down fails the sign-in too.
+            if not isinstance(exc.__cause__, httpx.RemoteProtocolError):
+                raise
+            await self._ensure_session(seen_generation=generation)
+            resp = await self._post_json(payload)
         if resp.status_code == 401:
             # The session expired: sign in once more and repeat the call.
             await self._ensure_session(seen_generation=generation)

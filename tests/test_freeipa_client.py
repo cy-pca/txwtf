@@ -284,6 +284,47 @@ async def test_session_refused_twice_raises():
 
 
 @pytest.mark.asyncio
+async def test_a_session_the_server_hangs_up_on_signs_in_again():
+    """Some servers close the connection on a cookie they can't read instead
+    of answering 401; the client then signs in again once."""
+    fake = FakeFreeIPA()
+    dead = set()
+
+    def handler(request):
+        if request.url.path == "/ipa/session/json":
+            if fake._session_of(request) in dead:
+                raise httpx.RemoteProtocolError("Server disconnected")
+        return fake.handle(request)
+
+    c = FreeIPAClient(
+        _config(max_retries=1), transport=httpx.MockTransport(handler), sleep=_Sleeps()
+    )
+    async with c:
+        await c.ping()
+        dead |= set(fake.sessions)
+        assert await c.ping()
+    assert fake.logins == 2
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_is_down_is_not_signed_in_to_again():
+    fake = FakeFreeIPA()
+    async with _client(fake, max_retries=0) as c:
+        await c.ping()
+        fake.fail_next = [httpx.ConnectError("refused")]
+        with pytest.raises(FreeIPAUnavailable):
+            await c.ping()
+        # A hang-up on the call and on the new sign-in: still unavailable.
+        fake.fail_next = [
+            httpx.RemoteProtocolError("hung up"),
+            httpx.RemoteProtocolError("hung up"),
+        ]
+        with pytest.raises(FreeIPAUnavailable):
+            await c.ping()
+    assert fake.logins == 1
+
+
+@pytest.mark.asyncio
 async def test_bad_password_is_an_auth_error_with_the_reason():
     fake = FakeFreeIPA()
     fake.reject_reason = "password-expired"
