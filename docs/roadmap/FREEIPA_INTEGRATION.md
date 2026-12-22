@@ -5,7 +5,9 @@
 > **Status: PROPOSED.** Decisions D1–D10 below need the owner's OK; each one has a
 > recommendation. The FreeIPA behaviour this relies on (commands, errors, privileges, the
 > service-account setup, `idp-add`) was checked against FreeIPA 4.13.4 in the official
-> `almalinux-9` container on 2026-12-22. This document replaces the FreeIPA parts of
+> `almalinux-9` container on 2026-12-22. The client and sync integration tests also pass against
+> the freeipa-vm deployment's AlmaLinux 10.3 server (FreeIPA 4.13.4), where an LDAPS read showed
+> the synced entries as above. This document replaces the FreeIPA parts of
 > [CLOUD_INFRASTRUCTURE_PLAN.md](CLOUD_INFRASTRUCTURE_PLAN.md) (v2.5): Part I (Phases 1–11), the
 > identity half of Phase 12, and the enrollment service of Phase 18.
 > **Related:** [OIDC.md](../OIDC.md), [FEDERATED_AUTH.md](FEDERATED_AUTH.md),
@@ -778,9 +780,13 @@ Errors follow the house rules:
   - the image is AlmaLinux 9, which runs on any x86-64-v2 CPU; it ships the same FreeIPA as the
     AlmaLinux 10 image;
   - `docs/INTEGRATION_TESTING.md` gets the local recipe.
-  - **The `almalinux-10` image needs an x86-64-v3 CPU** (`Fatal glibc error: CPU does not support
-    x86-64-v3` on an Ivy Bridge Xeon). The same holds for EL10 FreeIPA *servers*: Rocky 10 and the
-    default AlmaLinux 10 build need v3 hardware. AlmaLinux also ships an x86_64_v2 build of 10.
+  - **The `almalinux-10` container image needs an x86-64-v3 CPU** (`Fatal glibc error: CPU does not
+    support x86-64-v3` on an Ivy Bridge Xeon).
+  - For EL10 FreeIPA *servers*, Rocky 10 and RHEL 10 need v3 hardware. AlmaLinux ships an
+    x86_64_v2 build of 10: its GenericCloud x86_64_v2 image runs FreeIPA 4.13.4 on that Ivy Bridge
+    (checked by the freeipa-vm deployment work).
+  - The `almalinux/10` VM image on images.linuxcontainers.org does not boot there: its EFI grub is
+    a v3 build.
 
 ## Operator runbook (completed in F3)
 
