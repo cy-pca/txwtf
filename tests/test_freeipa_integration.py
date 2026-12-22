@@ -468,3 +468,80 @@ async def test_sync_end_to_end(sync_config, admin):
         except FreeIPANotFound:
             pass
         await engine.dispose()
+
+
+async def test_sync_sees_an_existing_account_as_a_conflict(sync_config, admin):
+    """D4 on a real server: txwtf-sync can see an account an IPA admin made,
+    leaves it alone as a conflict, and manages it only once linked."""
+    from txwtf.core import freeipa_sync as sync
+    from txwtf.core.db import (
+        SYSTEM_USER_ID,
+        ensure_system_user,
+        get_engine,
+        get_session,
+        init_db,
+    )
+    from txwtf.core.model import FreeIPAAccount, Group, GroupAssociation, User
+    from sqlmodel import select
+
+    prefix = f"ic{RUN}-"
+    name = f"carl{RUN}"
+    await admin.add_user(name, first="Carl", last="Native")
+    engine = get_engine("sqlite+aiosqlite:///:memory:")
+    await init_db(engine)
+    await ensure_system_user(engine)
+    sync.set_transport(None)
+    try:
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+            await sync.set_sync_settings(
+                s,
+                {
+                    "enabled": True,
+                    "server": sync_config.server,
+                    "address": sync_config.address,
+                    "username": sync_config.username,
+                    "password": sync_config.password,
+                    "ca_file": sync_config.ca_file,
+                    "name_prefix": prefix,
+                },
+            )
+            user = User(
+                username=name,
+                email=f"{name}@example.test",
+                password="x",
+                name="Carl Txwtf",
+                email_verified=True,
+            )
+            group = Group(name=f"ops{RUN}", desc="ops")
+            s.add(user)
+            s.add(group)
+            await s.commit()
+            await s.refresh(user)
+            await s.refresh(group)
+            s.add(GroupAssociation(group_id=group.id, user_id=user.id))
+            await s.commit()
+            user_id, gid = user.id, group.id
+
+        _, report = await sync.map_group(engine, gid, by_user_id=user_id)
+        assert report.conflicts == 1
+        async with get_session(engine, user_id=SYSTEM_USER_ID) as s:
+            account = (
+                await s.exec(
+                    select(FreeIPAAccount).where(FreeIPAAccount.user_id == user_id)
+                )
+            ).first()
+        assert account.state == "conflict" and "did not create" in account.reason
+        native = await admin.get_user(name, all=True)
+        assert native.sn == "Native" and native.userclass == []
+        assert name not in (await admin.get_group(f"{prefix}ops{RUN}")).users
+
+        account, _ = await sync.link_account(engine, user_id, name)
+        assert account.state == "active"
+        linked = await admin.get_user(name, all=True)
+        assert linked.sn == "Txwtf"
+        assert name in (await admin.get_group(f"{prefix}ops{RUN}")).users
+    finally:
+        await admin.delete_user(name, preserve=False)
+        for group_name in (f"{prefix}ops{RUN}", f"{prefix}users"):
+            await admin.delete_group(group_name)
+        await engine.dispose()
