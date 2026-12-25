@@ -1,8 +1,10 @@
 # TX.WTF Cloud Infrastructure Platform Plan
 
-> **Document Version:** 2.5  
+> **Document Version:** 2.6  
 > **Created:** February 4, 2026  
-> **Status:** Planning  
+> **Status:** Planning. **The FreeIPA track (Part I, the identity half of Phase 12, and Phase 18's
+> enrollment service) is replaced by [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md)** (December
+> 2026). The text of those phases below is kept for history; where they disagree, that document wins.  
 > **Estimated Effort:** 165-230 days (Part VII Email Services shipped)
 
 ## Executive Summary
@@ -10,6 +12,11 @@
 This plan outlines the development of a comprehensive cloud infrastructure platform for TX.WTF, integrating identity management (FreeIPA), virtualization (LXD/Incus), DNS, colocation services, and billing into a unified self-service hosting solution. Users and groups can provision virtual machines, manage physical colocation hardware, configure DNS, and pay for all resources using the integrated banking ledger.
 
 ### Identity & Access Management (FreeIPA)
+
+> **Replaced by [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md).** txwtf is the identity provider and
+> pushes users, mapped groups and SSH keys into FreeIPA one way; FreeIPA enforces access to machines.
+> Items 1-6 below (LDAP/Kerberos/SPNEGO login into txwtf, two-way group sync, registration into
+> FreeIPA, the custom schema, the 30-day auth cache) are dropped or deferred there.
 
 1. **Authentication** - FreeIPA users can log in using their LDAP/Kerberos credentials, including SSO via SPNEGO
 2. **Authorization** - FreeIPA groups bidirectionally sync with TX.WTF permission groups
@@ -142,6 +149,10 @@ storage billing are all in production. See
 ---
 
 ## Phase 1: Core FreeIPA Client Module
+
+> **Phases 1-11 are replaced by [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md)**: an httpx JSON-RPC
+> client (not python-freeipa), one-way sync from txwtf, no LDAP/Kerberos/SPNEGO login into txwtf, no
+> auth cache, no custom schema. Kept below for history.
 
 ### 1.1 Create `txwtf/core/freeipa.py`
 
@@ -1157,6 +1168,11 @@ Contents:
 ---
 
 ## Phase 12: Host & Network Resource Management
+
+> **The identity half of this phase is replaced by [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md)**
+> (D5, D7): txwtf manages only the hosts, HBAC rules and sudo rules of machines registered through it,
+> with five permission codes instead of the list in 12.4; FreeIPA's own UI and CLI administer the rest.
+> DNS (Phase 13) is not part of that track.
 
 This phase extends TX.WTF to serve as a web-based administration interface for FreeIPA's identity management features, allowing admins to manage host access, HBAC rules, sudo rules, SSH keys, and services.
 
@@ -4900,6 +4916,12 @@ VPS_PROFILE_CREATE = 1023        # Create custom billing profiles
 ---
 
 ## Phase 18: FreeIPA VM Enrollment
+
+> **The enrollment service is replaced by machine registration in
+> [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md) (D7).** A VPS is registered like any machine:
+> `POST /machines` adds the IPA host and returns a one-time password, which cloud-init passes to
+> `ipa-client-install`; access is the per-machine HBAC and sudo rules, granted to the owner and the
+> users and groups they choose.
 
 This phase automatically enrolls Linux VMs in FreeIPA for centralized authentication.
 
@@ -12224,7 +12246,7 @@ docs/
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| **Identity & Access** | | |
+| **Identity & Access** | | *Replaced by [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md) (D1-D10); the rows below are the February plan* |
 | Cache TTL | 30 days (configurable) | Matches Windows AD offline cache, good for intermittent connectivity |
 | Registration | Flag-based (`auth_provider`) | Explicit choice, no magic detection |
 | Group Sync | Bidirectional | Keep both systems in sync per user request |
