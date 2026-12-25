@@ -188,6 +188,8 @@ an unenforced S3 config stops the deploy instead of failing uploads later.
 | `TXWTF_STORAGE_S3_BUCKET` | `txwtf-uploads` | S3 bucket name for uploads |
 | `TXWTF_STORAGE_S3_REGION` | `us-east-1` | SigV4 region (SeaweedFS accepts any) |
 | `TXWTF_STORAGE_S3_PUBLIC_URL` | (empty) | Public URL for S3 if behind reverse proxy |
+| `TXWTF_STORAGE_S3_MAX_POOL_CONNECTIONS` | `32` | Connections per backend process for short S3 operations (HEAD, PUT, DELETE, small GETs) |
+| `TXWTF_STORAGE_S3_MAX_STREAM_CONNECTIONS` | `100` | Connections per backend process for streamed downloads; each one in progress holds a connection, and one past the limit waits for a free one |
 | `SEAWEEDFS_S3_CONFIG` | `./seaweedfs/s3.production.json` | S3 identities JSON mounted into SeaweedFS |
 | `SEAWEEDFS_S3_HOST_PORT` | `127.0.0.1:8333` | Host-side S3 bind address |
 
