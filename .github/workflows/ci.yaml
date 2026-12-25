@@ -1050,6 +1050,78 @@ jobs:
           rm -rf .venv
 
   # =============================================================================
+  # FreeIPA (docs/roadmap/FREEIPA_INTEGRATION.md) against a real server
+  # =============================================================================
+  # The official freeipa-container image (AlmaLinux 9, FreeIPA 4.13.4), run by
+  # scripts/freeipa-test-server.sh. Its unattended install takes 5-25 minutes,
+  # so it starts first and the venv is built while it runs. Only the FreeIPA
+  # tests run here, so like the traffic lane it does not wait on unit-tests.
+  # Master pushes, and PRs labelled run-integration or freeipa.
+  integration-freeipa:
+    name: Integration Tests (FreeIPA)
+    timeout-minutes: 75
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "Linux", "X64", "txwtf-ci"]') || 'ubuntu-24.04' }}
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || contains(github.event.pull_request.labels.*.name, 'run-integration') || contains(github.event.pull_request.labels.*.name, 'freeipa')
+    env:
+      FREEIPA_NAME: txwtf-freeipa-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Reset workspace (remove root-owned artifacts from prior runs)
+        run: |
+          if [ -n "${GITHUB_WORKSPACE}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.20 \
+              sh -c "rm -rf /work/test-results /work/.pytest_cache /work/.freeipa-test" \
+              || true
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Scratch on the ramdisk
+        uses: ./.github/actions/ramdisk-scratch
+
+      - name: Start the FreeIPA install
+        run: |
+          echo "FREEIPA_STATE_DIR=$CI_SCRATCH/freeipa" >> "$GITHUB_ENV"
+          FREEIPA_STATE_DIR="$CI_SCRATCH/freeipa" \
+            .github/scripts/retry.sh scripts/freeipa-test-server.sh launch "$FREEIPA_NAME"
+
+      - name: pycvc from cvcpkg, and the venv on cvcpkg's CPython
+        uses: ./.github/actions/cvcpkg-pycvc
+
+      - name: Create virtual environment
+        run: |
+          source .venv/bin/activate
+          .github/scripts/retry.sh pip install --upgrade pip
+          .github/scripts/retry.sh pip install poetry
+          .github/scripts/retry.sh poetry install --with dev --extras "$TEST_EXTRAS"
+
+      - name: Wait for FreeIPA
+        timeout-minutes: 50
+        run: |
+          scripts/freeipa-test-server.sh wait "$FREEIPA_NAME" > "$CI_SCRATCH/freeipa.env"
+          pw="$(sed -n 's/^TXWTF_TEST_FREEIPA_ADMIN_PASSWORD=//p' "$CI_SCRATCH/freeipa.env")"
+          [ -n "$pw" ] && echo "::add-mask::$pw"
+          cat "$CI_SCRATCH/freeipa.env" >> "$GITHUB_ENV"
+
+      - name: Run the FreeIPA tests
+        run: |
+          source .venv/bin/activate
+          export TXWTF_TEST_MODE=1
+          pytest tests/test_freeipa_integration.py -m freeipa \
+            -v --color=yes --tb=short -p no:cacheprovider
+
+      - name: FreeIPA logs on failure
+        if: failure()
+        run: scripts/freeipa-test-server.sh logs "$FREEIPA_NAME" || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          scripts/freeipa-test-server.sh stop "$FREEIPA_NAME" || true
+          [ -n "${CI_SCRATCH:-}" ] && rm -rf "$CI_SCRATCH" || true
+          rm -rf .venv
+
+  # =============================================================================
   # Summary Job - Reports overall status
   # =============================================================================
   ci-summary:
@@ -1067,6 +1139,7 @@ jobs:
       - integration-mysql
       - integration-seaweedfs-s3
       - integration-traffic-cvcpkg
+      - integration-freeipa
     if: always()
     steps:
       - name: Check job results
@@ -1081,6 +1154,7 @@ jobs:
           MYSQL: ${{ needs.integration-mysql.result }}
           SEAWEEDFS: ${{ needs.integration-seaweedfs-s3.result }}
           TRAFFIC_PG18: ${{ needs.integration-traffic-cvcpkg.result }}
+          FREEIPA: ${{ needs.integration-freeipa.result }}
           IS_MASTER_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: |
           echo "=== CI Pipeline Summary ==="
@@ -1095,6 +1169,7 @@ jobs:
           echo "Integration (MySQL):      $MYSQL"
           echo "Integration (SeaweedFS):  $SEAWEEDFS"
           echo "Traffic (cvcpkg PG 18.4): $TRAFFIC_PG18"
+          echo "FreeIPA:                  $FREEIPA"
           echo ""
 
           failed=0
@@ -1132,6 +1207,7 @@ jobs:
 
           require_pass_or_skip "Integration (PostgreSQL)" "$PG"
           require_pass_or_skip "Traffic (cvcpkg PostgreSQL 18.4)" "$TRAFFIC_PG18"
+          require_pass_or_skip "FreeIPA" "$FREEIPA"
 
           # Extended lanes run only on master, where a failure matters.
           if [ "$IS_MASTER_PUSH" == "true" ]; then

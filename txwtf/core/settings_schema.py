@@ -624,6 +624,16 @@ KNOWN: Dict[str, Spec] = {
     "guests.idle_days": INT,
     "guests.salt": SECRET,
     "guests.group_id": INT,
+    # FreeIPA (txwtf.core.freeipa; docs/roadmap/FREEIPA_INTEGRATION.md)
+    "freeipa.enabled": BOOL_EQ1,
+    "freeipa.server": STR,
+    "freeipa.address": STR,
+    "freeipa.username": STR,
+    "freeipa.password": SECRET,
+    "freeipa.ca_file": STR,
+    "freeipa.timeout_seconds": INT,
+    "freeipa.max_concurrency": INT,
+    "freeipa.max_retries": INT,
     # Media (txwtf.core.media_store)
     "media_store.max_encrypted_bytes": INT,
     "media_store.max_grants_per_object": INT,
