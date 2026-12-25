@@ -487,6 +487,13 @@ class FakeFreeIPA:
         if cn not in self.groups:
             raise _nf("group", cn)
         del self.groups[cn]
+        # FreeIPA's referential integrity drops the group from everything
+        # that named it.
+        for coll in (self.groups, self.hbacrules, self.sudorules):
+            for entry in coll.values():
+                for field in ("member_group", "memberuser_group"):
+                    if cn in entry.get(field, []):
+                        entry[field].remove(cn)
         return {
             "result": {"failed": []},
             "value": [cn],
@@ -709,9 +716,14 @@ class FakeFreeIPA:
         return coll[name]
 
     def _rule_find(self, prefix, args, opts):
+        # Like FreeIPA: find returns only the name and the flag, no members
+        # and no description.
         criteria = (args[0] if args else "") or ""
         out = [
-            copy.deepcopy(e)
+            {
+                "cn": list(e["cn"]),
+                "ipaenabledflag": list(e.get("ipaenabledflag", [True])),
+            }
             for n, e in sorted(self._rule_coll(prefix).items())
             if not criteria or criteria in n
         ]

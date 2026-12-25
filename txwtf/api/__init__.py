@@ -7919,6 +7919,25 @@ def create_app(
             )
             await app._traffic_rollup_job.start()
 
+        # FreeIPA (docs/roadmap/FREEIPA_INTEGRATION.md): reconcile what each
+        # commit changes a moment after it lands, and everything every 15
+        # minutes on the leader. Both do nothing while freeipa.enabled is off.
+        app._freeipa_sync_job = None
+        if not disable_background_jobs:
+            from txwtf.core import freeipa_sync
+            from txwtf.core.jobs import FreeIPASyncJobManager
+
+            freeipa_sync.install_change_hooks(engine)
+            app._freeipa_sync_job = _gate(
+                FreeIPASyncJobManager(
+                    engine,
+                    interval_seconds=int(
+                        config("TXWTF_FREEIPA_SYNC_JOB_INTERVAL", default="900")
+                    ),
+                )
+            )
+            await app._freeipa_sync_job.start()
+
         app._engine = engine
         app._jwt_secret = jwt_secret
         app._jwt_algorithm = jwt_algorithm
@@ -7987,6 +8006,11 @@ def create_app(
                 await app._emoji_copy_job.stop()
             if getattr(app, "_traffic_rollup_job", None) is not None:
                 await app._traffic_rollup_job.stop()
+            if getattr(app, "_freeipa_sync_job", None) is not None:
+                await app._freeipa_sync_job.stop()
+                from txwtf.core import freeipa_sync
+
+                await freeipa_sync.remove_change_hooks()
 
         # Write the request log's last rows before the engine goes away.
         await request_log_writer.stop()
@@ -8531,6 +8555,11 @@ def create_app(
     from txwtf.api.admin_calls import get_admin_calls_router
 
     app.include_router(get_admin_calls_router(engine, jwt_secret, jwt_algorithm))
+
+    # FreeIPA, machines and SSH keys (docs/roadmap/FREEIPA_INTEGRATION.md).
+    from txwtf.api.freeipa import get_freeipa_router
+
+    app.include_router(get_freeipa_router(engine, jwt_secret, jwt_algorithm))
 
     # The settings tree (LC2), for admins: GET /settings/tree?prefix=
     from txwtf.api.settings_tree import get_settings_tree_router

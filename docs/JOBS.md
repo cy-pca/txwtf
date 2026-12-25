@@ -173,6 +173,32 @@ instance's storage, so `GET /social/emojis/{id}/image` serves them itself (see
 module global) when background jobs are enabled.
 `TXWTF_EMOJI_COPY_JOB_INTERVAL` sets the interval in seconds (default 3600).
 
+### FreeIPASyncJobManager
+
+Makes FreeIPA match txwtf: the users, mapped groups, SSH keys, hosts and
+per-machine HBAC and sudo rules txwtf owns there ([FREEIPA.md](FREEIPA.md)).
+
+**Location:** `txwtf/core/jobs.py`; the reconcile is `txwtf/core/freeipa_sync.py`
+
+**What it does:**
+- Runs a full reconcile a minute after start, then every 15 minutes. A run that
+  finds nothing to change makes a few reads and no writes
+- Does nothing while `freeipa.enabled` is off or the connection is not
+  configured (`{"ran": false, "reason": "freeipa_disabled"}`)
+- FreeIPA being unreachable, or refusing the service account, ends the run and
+  is reported in its data (`ran: false`, `reason`), not raised, so the job keeps
+  its schedule
+- Commits are reconciled a moment after they land, outside the job: the
+  lifespan installs SQLAlchemy session hooks that collect the users and groups
+  a commit touched (memberships, a user's name, email or `enabled`, SSH keys)
+  and reconcile just those two seconds later. The job is the backstop for
+  anything they miss
+- Runs only on the cluster leader
+
+**Configuration:** the app's lifespan creates it (as `app._freeipa_sync_job`)
+when background jobs are enabled. `TXWTF_FREEIPA_SYNC_JOB_INTERVAL` sets the
+interval in seconds (default 900). `POST /admin/freeipa/sync` runs one now.
+
 ## Event Logging
 
 Jobs emit events for observability:

@@ -328,6 +328,16 @@ clients in as guests (`POST /guest/login/hub`). `CallSettingsGet` and
 `CallSettingsSet` (admin) read and change the calls and guest settings
 (`/admin/calls/settings`).
 
+FreeIPA and machines ([FREEIPA.md](FREEIPA.md)):
+
+| Code | Who has it by default | What it allows |
+|---|---|---|
+| `FreeIPAAdmin` | admin | `/admin/freeipa/*`: settings, status, a sync now, group mapping, linking and overriding accounts |
+| `MachineOwn` | nobody: an admin grants it to the groups that may have machines | `POST /machines`, and managing your own machines' grants and enrollment passwords |
+| `MachineAdmin` | admin | Every machine and grant; resetting an enrolled machine |
+| `SSHKeyManageSelf` | `user` | `/user/ssh-keys`: your own SSH public keys |
+| `SSHKeyAdmin` | admin | `/admin/users/{id}/ssh-keys`: any user's keys |
+
 ## Group Admin Functionality
 
 Users can be designated as **group admins** within a group. Group admins can use `*AsGroup` permissions to manage users and resources within their groups.
