@@ -85,7 +85,37 @@ directory they see is standard:
 
 ## Turning it on
 
-### In FreeIPA, as an IPA admin
+### With `txwtf freeipa bootstrap`
+
+On the txwtf host, with an IPA admin's password once:
+
+```bash
+# A deployment made with freeipa-vm (cy-pca/cvcpkg recipes/freeipa-server-vm):
+freeipa-vm connection lab --out ~/handoff/lab        # freeipa.env + ca.crt, 0600
+txwtf freeipa bootstrap --connection ~/handoff/lab --admin-password-file ~/.ipa-admin --enable
+# Any other FreeIPA:
+txwtf freeipa bootstrap --server ipa1.ipa.example.org --ca-file /etc/txwtf/ipa-ca.crt \
+    --host-domain ipa.example.org --enable              # prompts for the admin password
+txwtf freeipa status
+```
+
+It does the FreeIPA half below, then writes `freeipa.*` into this txwtf's
+database (as `--db-url`/`--db-file` name it), and converges when run again.
+- **The admin password** is used for this and never stored.
+- **The service account's password** is new on every run, goes only into
+  txwtf's settings, and is never printed.
+- **From a `--connection`:** txwtf dials the first server by its address, since
+  its name may not resolve on the txwtf host. It checks TLS against the
+  connection's CA and the server's name, and puts machines in the IPA domain
+  itself.
+- **Not done for you:** disabling `allow_all` stays an IPA admin's step (below),
+  once admins have a rule of their own.
+
+**`host_domain` should be the IPA domain** (or a domain added to the realm with
+`ipa realmdomains-mod --add-domain`). An enrolled machine's Kerberos realm comes
+from its name, so a machine outside the realm's domains needs that mapping.
+
+### In FreeIPA, as an IPA admin (what bootstrap does)
 
 ```
 ipa user-add txwtf-sync --first=txwtf --last=sync

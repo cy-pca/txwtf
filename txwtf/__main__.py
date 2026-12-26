@@ -1249,6 +1249,238 @@ def call_keys(obj, db_url, db_file, output):
         run_db_command(do_keys, db_url)
 
 
+# ── FreeIPA ─────────────────────────────────────────────────────
+#
+# docs/FREEIPA.md: turning the integration on is two halves, an IPA admin's
+# runbook in FreeIPA and txwtf's settings. `bootstrap` does both from one IPA
+# admin password, which it uses and forgets; `status` and `sync` are the
+# admin routes' checks, for an operator on the host.
+
+
+@root.group("freeipa")
+def freeipa_cli():
+    """Set up, check and run the FreeIPA integration."""
+
+
+@freeipa_cli.command("bootstrap")
+@click.option(
+    "--connection",
+    "connection_dir",
+    type=click.Path(exists=True, file_okay=False),
+    default=None,
+    help="A `freeipa-vm connection` directory (freeipa.env, ca.crt)",
+)
+@click.option("--server", default=None, help="The FreeIPA server's name")
+@click.option("--address", default=None, help="host[:port] to dial instead of the name")
+@click.option(
+    "--ca-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="The IPA CA certificate (PEM)",
+)
+@click.option("--admin-user", default="admin", show_default=True)
+@click.option(
+    "--admin-password-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="A file holding the IPA admin's password (prompted for when absent)",
+)
+@click.option(
+    "--username",
+    default="txwtf-sync",
+    show_default=True,
+    help="The service account to make",
+)
+@click.option(
+    "--host-domain",
+    default=None,
+    help="Machines' DNS domain [the IPA domain, from --connection]",
+)
+@click.option(
+    "--name-prefix", default=None, help="Prefix of everything txwtf creates [txwtf-]"
+)
+@click.option(
+    "--enable/--no-enable",
+    default=False,
+    show_default=True,
+    help="Turn the integration on once the account works",
+)
+@_group_db_opts
+@click.pass_obj
+def freeipa_bootstrap(
+    obj,
+    connection_dir,
+    server,
+    address,
+    ca_file,
+    admin_user,
+    admin_password_file,
+    username,
+    host_domain,
+    name_prefix,
+    enable,
+    db_url,
+    db_file,
+):
+    """Make txwtf's service account in FreeIPA and store its settings.
+
+    Applies docs/FREEIPA.md's runbook with an IPA admin's password: the
+    service account, its role and privileges, a non-expiring password policy,
+    and a password the account sets itself. Then it writes freeipa.* into
+    this txwtf's database. The admin password is used for this only; the
+    service account's goes into txwtf's settings and is never printed. Safe to
+    run again: it converges, and gives the account a new password.
+
+    \b
+    EXAMPLES:
+    freeipa-vm connection lab --out ~/handoff/lab
+    txwtf freeipa bootstrap --connection ~/handoff/lab --enable
+    txwtf freeipa bootstrap --server ipa1.ipa.example.org \
+        --ca-file /etc/ipa/ca.crt --admin-password-file ~/.ipa-admin
+    """
+    import os
+
+    import txwtf.core
+    from txwtf.core import freeipa_bootstrap as boot
+    from txwtf.core import freeipa_sync
+    from txwtf.core.db import SYSTEM_USER_ID, get_engine, get_session
+    from txwtf.core.freeipa import FreeIPAConfig, FreeIPAError
+
+    settings = {}
+    if connection_dir:
+        settings.update(boot.connection_settings(boot.read_connection(connection_dir)))
+    for key, value in (
+        ("server", server),
+        ("address", address),
+        ("ca_file", os.path.abspath(ca_file) if ca_file else None),
+        ("host_domain", host_domain),
+        ("name_prefix", name_prefix),
+    ):
+        if value is not None:
+            settings[key] = value
+    if not settings.get("server"):
+        raise click.UsageError("give --connection or --server")
+    if admin_password_file:
+        with open(admin_password_file, encoding="utf-8") as fh:
+            admin_password = fh.read().strip()
+    else:
+        admin_password = click.prompt(f"IPA password for {admin_user}", hide_input=True)
+    admin = FreeIPAConfig(
+        enabled=True,
+        server=settings["server"],
+        address=settings.get("address", ""),
+        username=admin_user,
+        password=admin_password,
+        ca_file=settings.get("ca_file", ""),
+    )
+    db_url = _resolve_db_url(db_url, db_file)
+
+    async def body():
+        try:
+            result = await boot.bootstrap_service_account(admin, username=username)
+        except FreeIPAError as exc:
+            raise click.ClickException(f"FreeIPA: {exc}") from None
+        for step in result.steps:
+            click.echo(f"  {step}")
+        engine = get_engine(db_url)
+        try:
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                try:
+                    stored = await freeipa_sync.set_sync_settings(
+                        session,
+                        {
+                            **settings,
+                            "username": username,
+                            "password": result.password,
+                            **({"enabled": True} if enable else {}),
+                        },
+                    )
+                except ValueError as exc:
+                    raise click.ClickException(str(exc)) from None
+        finally:
+            await engine.dispose()
+        public = stored.public()
+        click.echo(
+            "freeipa settings: "
+            + ", ".join(
+                f"{k}={public[k]}"
+                for k in (
+                    "enabled",
+                    "server",
+                    "address",
+                    "username",
+                    "password_configured",
+                    "ca_file",
+                    "host_domain",
+                    "name_prefix",
+                )
+            )
+        )
+        if not public["enabled"]:
+            click.echo(
+                "not enabled yet: run again with --enable, or set freeipa.enabled"
+            )
+
+    with txwtf.core.cli_context(obj):
+        run_db_command(body, db_url)
+
+
+@freeipa_cli.command("status")
+@_group_db_opts
+@click.pass_obj
+def freeipa_status(obj, db_url, db_file):
+    """The integration's settings, the server's answer, allow_all, and counts."""
+    import json
+
+    import txwtf.core
+    from txwtf.core import freeipa_sync
+    from txwtf.core.db import get_engine
+
+    db_url = _resolve_db_url(db_url, db_file)
+
+    async def body():
+        engine = get_engine(db_url)
+        try:
+            click.echo(
+                json.dumps(await freeipa_sync.status(engine), indent=2, default=str)
+            )
+        finally:
+            await engine.dispose()
+
+    with txwtf.core.cli_context(obj):
+        run_db_command(body, db_url)
+
+
+@freeipa_cli.command("sync")
+@_group_db_opts
+@click.pass_obj
+def freeipa_sync_cmd(obj, db_url, db_file):
+    """Run a full reconcile now and print its report."""
+    import json
+
+    import txwtf.core
+    from txwtf.core import freeipa_sync
+    from txwtf.core.db import get_engine
+
+    db_url = _resolve_db_url(db_url, db_file)
+
+    async def body():
+        engine = get_engine(db_url)
+        try:
+            report = await freeipa_sync.reconcile(engine)
+            click.echo(json.dumps(report.as_dict(), indent=2))
+            if not report.ran and report.reason not in (
+                "freeipa_disabled",
+                "freeipa_not_configured",
+            ):
+                raise click.ClickException(f"the sync did not run: {report.reason}")
+        finally:
+            await engine.dispose()
+
+    with txwtf.core.cli_context(obj):
+        run_db_command(body, db_url)
+
+
 @root.command("copy-emoji-images")
 @_group_db_opts
 @click.option(

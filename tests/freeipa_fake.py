@@ -70,7 +70,14 @@ class FakeFreeIPA:
         self.username = username
         self.password = password
         self.reject_reason = "invalid-password"
-        self.sessions: set = set()
+        #: session token -> the user it belongs to
+        self.sessions: Dict[str, str] = {}
+        #: other accounts' passwords: uid -> [password, expired]; an
+        #: admin-set one (passwd) is expired until the user changes it
+        self.passwords: Dict[str, List[Any]] = {}
+        self.roles: Dict[str, Dict[str, set]] = {}
+        self.pwpolicies: Dict[str, Dict[str, Any]] = {}
+        self._current_user: Optional[str] = None
         self.calls: List[Tuple[str, list, dict]] = []
         self.requests: List[httpx.Request] = []
         self.logins = 0
@@ -138,9 +145,12 @@ class FakeFreeIPA:
         path = request.url.path
         if path == "/ipa/session/login_password":
             return self._login(request)
+        if path == "/ipa/session/change_password":
+            return self._change_password(request)
         if path == "/ipa/session/json":
             if self._session_of(request) not in self.sessions:
                 return httpx.Response(401, text="Unauthorized")
+            self._current_user = self.sessions[self._session_of(request)]
             body = json.loads(request.content)
             method = body["method"].split("/", 1)[0]
             args, opts = body["params"]
@@ -149,14 +159,23 @@ class FakeFreeIPA:
 
     def _login(self, request: httpx.Request) -> httpx.Response:
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
-        if form.get("user") != self.username or form.get("password") != self.password:
+        user, password = form.get("user"), form.get("password")
+        other = self.passwords.get(user)
+        if other is not None and other[0] == password:
+            if other[1]:
+                return httpx.Response(
+                    401,
+                    text="Unauthorized",
+                    headers={"X-IPA-Rejection-Reason": "password-expired"},
+                )
+        elif user != self.username or password != self.password:
             return httpx.Response(
                 401,
                 text="Unauthorized",
                 headers={"X-IPA-Rejection-Reason": self.reject_reason},
             )
         token = secrets.token_hex(16)
-        self.sessions.add(token)
+        self.sessions[token] = user
         self.logins += 1
         return httpx.Response(
             200,
@@ -166,6 +185,26 @@ class FakeFreeIPA:
                 " path=/ipa; httponly; secure; SameSite=strict"
             },
         )
+
+    def _change_password(self, request: httpx.Request) -> httpx.Response:
+        form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+        user = form.get("user")
+        current = self.passwords.get(user)
+        if current is None or current[0] != form.get("old_password"):
+            return httpx.Response(
+                200, text="", headers={"X-IPA-Pwchange-Result": "invalid-password"}
+            )
+        if len(form.get("new_password") or "") < 8:
+            return httpx.Response(
+                200,
+                text="",
+                headers={
+                    "X-IPA-Pwchange-Result": "policy-error",
+                    "X-IPA-Pwchange-Policy-Error": "Constraint violation: Password is too short",
+                },
+            )
+        self.passwords[user] = [form["new_password"], False]
+        return httpx.Response(200, text="", headers={"X-IPA-Pwchange-Result": "ok"})
 
     def _session_of(self, request: httpx.Request) -> Optional[str]:
         raw = request.headers.get("cookie") or ""
@@ -247,8 +286,94 @@ class FakeFreeIPA:
         return {
             "object": "user",
             "command": "user_show/1",
-            "arguments": [self.username],
+            "arguments": [self._current_user or self.username],
         }
+
+    # accounts, roles and password policies (the bootstrap's commands)
+
+    def _passwd(self, args, opts):
+        uid = args[0].split("@", 1)[0].lower()
+        if uid not in self.users:
+            raise _nf("user", uid)
+        self.passwords[uid] = [args[1], True]
+        return {"result": True, "value": f"{uid}@EXAMPLE.TEST", "summary": None}
+
+    PRIVILEGES = (
+        "User Administrators",
+        "Group Administrators",
+        "Host Administrators",
+        "Host Group Administrators",
+        "HBAC Administrator",
+        "Sudo Administrator",
+        "Stage User Administrators",
+    )
+
+    def _role_add(self, args, opts):
+        name = args[0]
+        if name.lower() in {r.lower() for r in self.roles}:
+            raise _dup("role", name)
+        self.roles[name] = {"privileges": set(), "members": set()}
+        return {"result": {"cn": [name]}, "value": name, "summary": None}
+
+    def _role_member(self, name, kind, names, known, field):
+        if name not in self.roles:
+            raise _nf("role", name)
+        failed, done = [], 0
+        for n in names:
+            if n not in known:
+                failed.append([n, "no such entry"])
+            elif n in self.roles[name][field]:
+                failed.append([n, "This entry is already a member"])
+            else:
+                self.roles[name][field].add(n)
+                done += 1
+        return {
+            "result": {"cn": [name]},
+            "failed": {"member": {kind: failed}},
+            "completed": done,
+        }
+
+    def _role_add_privilege(self, args, opts):
+        return self._role_member(
+            args[0],
+            "privilege",
+            _listify(opts.get("privilege")),
+            self.PRIVILEGES,
+            "privileges",
+        )
+
+    def _role_add_member(self, args, opts):
+        return self._role_member(
+            args[0], "user", _listify(opts.get("user")), set(self.users), "members"
+        )
+
+    def _pwpolicy_show(self, args, opts):
+        if args[0] not in self.pwpolicies:
+            raise _nf("password policy", args[0])
+        return {
+            "result": dict(self.pwpolicies[args[0]]),
+            "value": args[0],
+            "summary": None,
+        }
+
+    def _pwpolicy_add(self, args, opts):
+        name = args[0]
+        if name not in self.groups:
+            raise _nf("group", name)
+        priority = int(opts.get("cospriority"))
+        for other, policy in self.pwpolicies.items():
+            if policy["cospriority"] == [str(priority)]:
+                raise _Err(
+                    3009,
+                    "ValidationError",
+                    f"invalid 'priority': priority must be a unique value ({priority} already used by {other})",
+                )
+        self.pwpolicies[name] = {
+            "cn": [name],
+            "krbmaxpwdlife": [str(opts.get("krbmaxpwdlife"))],
+            "cospriority": [str(priority)],
+        }
+        return {"result": dict(self.pwpolicies[name]), "value": name, "summary": None}
 
     def _config_show(self, args, opts):
         return {"result": copy.deepcopy(self.config), "value": None, "summary": None}

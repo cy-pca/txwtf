@@ -9,10 +9,11 @@ server.sh start`` runs one in a container and prints the variables:
     TXWTF_TEST_FREEIPA_CA_FILE         the IPA CA certificate
     TXWTF_TEST_FREEIPA_ADMIN_PASSWORD  the admin password
 
-The first fixture sets up the ``txwtf-sync`` service account the way the
-runbook in docs/roadmap/FREEIPA_INTEGRATION.md does (role, password the
-account sets itself, a non-expiring password policy), and every test then
-runs as that account, so a privilege the role lacks fails here. Names carry a
+The first fixture sets up the ``txwtf-sync`` service account with
+txwtf.core.freeipa_bootstrap, the runbook as ``txwtf freeipa bootstrap`` runs
+it (role, password the account sets itself, a non-expiring password policy),
+and every test then runs as that account, so a privilege the role lacks fails
+here. Names carry a
 per-run suffix, so the tests can rerun against the same server.
 """
 
@@ -20,9 +21,7 @@ from __future__ import annotations
 
 import os
 import secrets
-import ssl
 
-import httpx
 import pytest
 
 from txwtf.core.freeipa import (
@@ -48,16 +47,6 @@ pytestmark = [
 ]
 
 SYNC_USER = "txwtf-sync"
-SYNC_ROLE = "txwtf sync"
-SYNC_PRIVILEGES = (
-    "User Administrators",
-    "Group Administrators",
-    "Host Administrators",
-    "Host Group Administrators",
-    "HBAC Administrator",
-    "Sudo Administrator",
-)
-SERVICE_GROUP = "txwtf-service-accounts"
 RUN = secrets.token_hex(3)
 KEY = (
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
@@ -80,70 +69,12 @@ def admin_config() -> FreeIPAConfig:
     return _config("admin", os.environ["TXWTF_TEST_FREEIPA_ADMIN_PASSWORD"])
 
 
-async def _ignore(coro, *errors):
-    try:
-        return await coro
-    except errors or (FreeIPADuplicate,):
-        return None
-
-
-async def _change_own_password(config: FreeIPAConfig, old: str, new: str) -> None:
-    """What the runbook has the account do once: replace the expired,
-    admin-set password with its own (FreeIPA's /ipa/session/change_password)."""
-    ctx = ssl.create_default_context(cafile=config.ca_file or None)
-    headers = {"Referer": config.referer, "Accept": "text/plain"}
-    if config.address:
-        headers["Host"] = config.server
-    async with httpx.AsyncClient(base_url=config.base_url, verify=ctx) as http:
-        resp = await http.post(
-            "/ipa/session/change_password",
-            data={"user": config.username, "old_password": old, "new_password": new},
-            headers=headers,
-            extensions={"sni_hostname": config.server} if config.address else {},
-        )
-    assert resp.status_code == 200
-    assert resp.headers.get("X-IPA-Pwchange-Result") == "ok", resp.headers
-
-
 async def _provision_sync_account() -> FreeIPAConfig:
-    password = secrets.token_urlsafe(24)
-    temporary = secrets.token_urlsafe(18)
-    async with FreeIPAClient(admin_config()) as admin:
-        await _ignore(admin.add_user(SYNC_USER, first="txwtf", last="sync"))
-        await _ignore(
-            admin.call(
-                "role_add",
-                SYNC_ROLE,
-                description="txwtf pushes users, groups, hosts, HBAC and sudo rules",
-            )
-        )
-        await admin.call(
-            "role_add_privilege", SYNC_ROLE, privilege=list(SYNC_PRIVILEGES)
-        )
-        await admin.call("role_add_member", SYNC_ROLE, user=[SYNC_USER])
-        await admin.ensure_group(
-            SERVICE_GROUP, description="Service accounts", posix=False
-        )
-        await admin.add_group_members(SERVICE_GROUP, users=[SYNC_USER], strict=False)
-        try:
-            await admin.call("pwpolicy_show", SERVICE_GROUP)
-        except FreeIPANotFound:
-            # A rerun finds it: pwpolicy_add then answers a priority clash.
-            await admin.call(
-                "pwpolicy_add", SERVICE_GROUP, krbmaxpwdlife=0, cospriority=10
-            )
-        await admin.call("passwd", SYNC_USER, temporary)
+    """The runbook, as txwtf freeipa bootstrap runs it (freeipa_bootstrap)."""
+    from txwtf.core.freeipa_bootstrap import bootstrap_service_account
 
-    config = _config(SYNC_USER, temporary)
-    async with FreeIPAClient(config) as first:
-        with pytest.raises(FreeIPAAuthError) as info:
-            await first.ping()
-    assert info.value.reason == "password-expired"
-    await _change_own_password(config, temporary, password)
-
-    async with FreeIPAClient(admin_config()) as admin:
-        await admin.modify_user(SYNC_USER, krbpasswordexpiration="20991231000000Z")
-    return _config(SYNC_USER, password)
+    result = await bootstrap_service_account(admin_config(), username=SYNC_USER)
+    return _config(SYNC_USER, result.password)
 
 
 @pytest.fixture(scope="session")
@@ -333,7 +264,6 @@ async def test_hosts_rules_and_batch(ipa, admin):
 async def test_sync_end_to_end(sync_config, admin):
     from cryptography.hazmat.primitives.asymmetric import ed25519
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-    from sqlmodel import select
 
     from txwtf.core import freeipa_sync as sync
     from txwtf.core.db import (
@@ -545,3 +475,29 @@ async def test_sync_sees_an_existing_account_as_a_conflict(sync_config, admin):
         for group_name in (f"{prefix}ops{RUN}", f"{prefix}users"):
             await admin.delete_group(group_name)
         await engine.dispose()
+
+
+# Last: it gives the account a new password, so the fixture's stops working.
+async def test_bootstrap_converges_and_the_account_is_least_privilege(
+    sync_config, admin
+):
+    from txwtf.core.freeipa_bootstrap import (
+        SERVICE_GROUP,
+        SYNC_PRIVILEGES,
+        SYNC_ROLE,
+        bootstrap_service_account,
+    )
+
+    again = await bootstrap_service_account(admin_config(), username=SYNC_USER)
+    assert f"user {SYNC_USER}: kept" in again.steps
+    role = (await admin.call("role_show", SYNC_ROLE))["result"]
+    assert set(role["memberof_privilege"]) == set(SYNC_PRIVILEGES)
+    assert role["member_user"] == [SYNC_USER]
+    policy = (await admin.call("pwpolicy_show", SERVICE_GROUP))["result"]
+    assert policy["krbmaxpwdlife"] == ["0"]
+    # The new password works; the one before it no longer does.
+    async with FreeIPAClient(_config(SYNC_USER, again.password)) as fresh:
+        assert (await fresh.whoami())["arguments"] == [SYNC_USER]
+    async with FreeIPAClient(sync_config) as stale:
+        with pytest.raises(FreeIPAAuthError):
+            await stale.ping()
