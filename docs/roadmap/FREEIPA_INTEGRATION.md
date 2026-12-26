@@ -564,7 +564,7 @@ The SSH key endpoints are an exception if the owner wants keys collected before 
 | **F0** | This design | docs |
 | **F1** | Async FreeIPA JSON-RPC client, settings, mocked-transport tests | code |
 | **F2** | Reconcile (users, mapped groups, SSH keys), machine registration and grants, permission codes, migrations, the FreeIPA integration test lane | code, stacked on F1 |
-| **F3** | Operator runbook applied to the new FreeIPA servers; turn it on for one instance | ops |
+| **F3** | Operator runbook applied to the new FreeIPA servers; turn it on for one instance. `txwtf freeipa bootstrap` is the runbook as code. The whole path was rehearsed on a local freeipa-vm deployment on 2026-12-25 (docs/FREEIPA.md); the first real deployment awaits its host and domain | ops |
 | **F4** | txwtf as FreeIPA's external IdP (D9) | code + ops |
 | **F5** | VPS provisioning calls machine registration with the password in cloud-init (cloud plan Phases 14–18) | code |
 

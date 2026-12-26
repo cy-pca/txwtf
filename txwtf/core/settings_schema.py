@@ -634,6 +634,11 @@ KNOWN: Dict[str, Spec] = {
     "freeipa.timeout_seconds": INT,
     "freeipa.max_concurrency": INT,
     "freeipa.max_retries": INT,
+    # (txwtf.core.freeipa_sync)
+    "freeipa.host_domain": STR,
+    "freeipa.name_prefix": STR,
+    "freeipa.sync_federated": BOOL_EQ1,
+    "freeipa.max_uid_length": INT,
     # Media (txwtf.core.media_store)
     "media_store.max_encrypted_bytes": INT,
     "media_store.max_grants_per_object": INT,

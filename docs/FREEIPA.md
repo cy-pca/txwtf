@@ -240,16 +240,65 @@ Errors:
 `POST /machines` returns the line to run on it, as root, once:
 
 ```
-ipa-client-install --unattended --mkhomedir --hostname=build1.hosts.example.org \
+ipa-client-install --unattended --mkhomedir --hostname=build1.ipa.example.org \
   --server=ipa1.ipa.example.org --domain=ipa.example.org --password='<otp>'
 ```
+
+On a machine made with freeipa-vm's helpers, its guest script does the same and
+takes the OTP from a 0600 file rather than a command line
+(`OTP=... FQDN=... DOMAIN=... REALM=... bash client-install.sh`).
+
+Before you run it, the machine needs:
+- **an SSH server.** `ipa-client-install` points sshd at FreeIPA's keys
+  (`AuthorizedKeysCommand /usr/bin/sss_ssh_authorizedkeys`) only if sshd is
+  installed, and some cloud images ship without it;
+- **its own name resolving to itself.** txwtf adds the host without a DNS
+  record, so give it an `/etc/hosts` line (`<ip> <fqdn> <name>`) or a DNS
+  record. `ipa-client-install --uninstall`, and anything else that looks up
+  the machine's own name, fails without it.
 
 Notes:
 - The password is in that response only. txwtf does not store it, and FreeIPA
   keeps only a hash. Lost before enrolling: `POST /machines/{id}/otp`.
+  - Once a machine is enrolled, only `MachineAdmin` can reset it (409 for its
+    owner). That removes the keytab, so un-enroll it
+    (`ipa-client-install --uninstall`) and enroll it again with the new password.
 - Once enrolled, SSSD serves the owner's and grantees' SSH keys and applies the
-  HBAC and sudo rules.
-- A revoked grant takes effect at the next login. Sessions already open stay.
+  HBAC and sudo rules:
+  - **logins** follow grants, revocations and a disabled account within
+    seconds;
+  - **sessions** already open stay;
+  - **a sudo grant** reaches a machine at SSSD's next smart refresh (up to 15
+    minutes; a sudo rule newly applying to a user is not fetched by a lookup).
+    To apply one at once, reset the machine's SSSD cache:
+    `systemctl stop sssd; rm -f /var/lib/sss/db/cache_* /var/lib/sss/mc/*; systemctl start sssd`.
+
+### Rehearsal, 2026-12-25
+
+This was the whole path on prettyhatemachine. FreeIPA 4.13.4 ran on freeipa-vm's
+AlmaLinux 10.3 x86_64_v2 server (Incus; `up` took about 22 minutes). A txwtf from
+master ran on the same host:
+
+1. **Turning it on:**
+   - `txwtf freeipa bootstrap --connection <freeipa-vm connection> --enable`
+     took 15 s: user, role, policy, password, sign-in.
+   - The running instance read the settings from the database.
+2. **Before FreeIPA was on:** three users added SSH keys.
+3. **Registration:** the owner registered `web1`, and txwtf pushed the owner, the
+   host in `txwtf-machines`, and `txwtf-m1` (HBAC and sudo).
+4. **Enrollment:** `web1` (Ubuntu 24.04) enrolled with txwtf's OTP, by the guest
+   script.
+5. **Logins and grants:**
+   - The owner logged in with the key from their txwtf profile and had sudo.
+   - Users without a grant were refused.
+   - A grant let a user log in within seconds, without sudo.
+   - A sudo grant applied after an SSSD cache reset.
+   - A revocation refused the user at once, and txwtf disabled their FreeIPA
+     account, since they were no longer eligible.
+6. **Disabling:** disabling the owner in txwtf refused their login within 4 s;
+   re-enabling allowed it again within about 20 s.
+7. **Re-enrollment:** the owner's reset of the enrolled machine got 409, an
+   admin's reset worked, and the machine re-enrolled in 38 s.
 
 ## Not yet
 

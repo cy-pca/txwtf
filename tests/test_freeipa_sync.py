@@ -160,6 +160,17 @@ def test_name_parts():
     assert sync.name_parts(User(username="ada", name=" ")) == ("ada", "ada", "ada")
 
 
+def test_every_freeipa_setting_is_known():
+    """A setting another process wrote (``txwtf freeipa bootstrap``, say) is
+    read through from the table only when the schema knows it; an unknown one
+    stays invisible to a running instance until its tree reconciles."""
+    from txwtf.core import settings_schema
+    from txwtf.core.freeipa import _ADMIN_FIELDS
+
+    for key in list(_ADMIN_FIELDS) + list(sync._SYNC_FIELDS):
+        assert settings_schema.is_known(f"freeipa.{key}"), key
+
+
 async def test_settings(engine):
     async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
         settings = await sync.get_sync_settings(session)
