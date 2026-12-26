@@ -785,6 +785,34 @@ class FreeIPAClient:
         self._cookie = cookie
         self._generation += 1
 
+    async def change_password(self, user: str, old: str, new: str) -> None:
+        """Change ``user``'s password as that user (FreeIPA's
+        ``/ipa/session/change_password``), which needs no session.
+
+        This is how an account replaces a password an admin set, which
+        FreeIPA marks expired at first use. Raises :class:`FreeIPAAuthError`
+        with FreeIPA's ``X-IPA-Pwchange-Result`` as ``reason``
+        (``invalid-password``, ``policy-error``) when it is refused.
+        """
+        resp = await self._send(
+            "POST",
+            "/ipa/session/change_password",
+            data={"user": user, "old_password": old, "new_password": new},
+            headers=self._headers("text/plain"),
+        )
+        result = resp.headers.get("X-IPA-Pwchange-Result", "")
+        if resp.status_code == 200 and result == "ok":
+            return
+        policy = resp.headers.get("X-IPA-Pwchange-Policy-Error", "")
+        raise FreeIPAAuthError(
+            f"FreeIPA refused the password change for {user}"
+            + (f" ({result})" if result else f" (HTTP {resp.status_code})")
+            + (f": {policy}" if policy else ""),
+            code=1000,
+            name="PasswordChangeError",
+            reason=result or f"HTTP{resp.status_code}",
+        )
+
     async def _ensure_session(self, seen_generation: Optional[int] = None) -> int:
         async with self._login_lock:
             # Another task may have signed in again while this one waited.
