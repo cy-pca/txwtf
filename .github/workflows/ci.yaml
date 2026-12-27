@@ -425,15 +425,18 @@ jobs:
           docker image prune -af --filter "until=24h" 2>/dev/null || true
           # NOTE: `docker volume prune -f` and `docker buildx prune` are
           # deliberately NOT run here. On this shared self-hosted runner the
-          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # integration lanes (postgres/mysql/sqlite/seaweedfs) fan out
           # in parallel against ONE Docker daemon. An unfiltered volume prune
           # deletes volumes another lane is mid-setup on (seen as S3
           # "No such key" and Postgres "unexpected EOF"), and buildx prune
           # resets an in-flight build in another lane (Playwright "connection
           # reset by peer"). Each lane already reclaims its own resources via
-          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
-          # left to the scheduled Runner Cleanup workflow, which is guarded so
-          # it does not prune while a run is active.
+          # `compose down -v` in Cleanup. This repository has no scheduled
+          # cleanup workflow: the txwtf-ci runners' host bounds its own build
+          # cache (a builder GC cap in its daemon config) and removes
+          # txwtf-test-suite:<run_id> tags that no container uses once they
+          # are two days old, on a daily timer. Nothing prunes volumes
+          # daemon-wide there, because the host runs long-lived containers.
 
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -562,15 +565,18 @@ jobs:
           docker image prune -af --filter "until=24h" 2>/dev/null || true
           # NOTE: `docker volume prune -f` and `docker buildx prune` are
           # deliberately NOT run here. On this shared self-hosted runner the
-          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # integration lanes (postgres/mysql/sqlite/seaweedfs) fan out
           # in parallel against ONE Docker daemon. An unfiltered volume prune
           # deletes volumes another lane is mid-setup on (seen as S3
           # "No such key" and Postgres "unexpected EOF"), and buildx prune
           # resets an in-flight build in another lane (Playwright "connection
           # reset by peer"). Each lane already reclaims its own resources via
-          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
-          # left to the scheduled Runner Cleanup workflow, which is guarded so
-          # it does not prune while a run is active.
+          # `compose down -v` in Cleanup. This repository has no scheduled
+          # cleanup workflow: the txwtf-ci runners' host bounds its own build
+          # cache (a builder GC cap in its daemon config) and removes
+          # txwtf-test-suite:<run_id> tags that no container uses once they
+          # are two days old, on a daily timer. Nothing prunes volumes
+          # daemon-wide there, because the host runs long-lived containers.
 
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -662,15 +668,18 @@ jobs:
           docker image prune -af --filter "until=24h" 2>/dev/null || true
           # NOTE: `docker volume prune -f` and `docker buildx prune` are
           # deliberately NOT run here. On this shared self-hosted runner the
-          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # integration lanes (postgres/mysql/sqlite/seaweedfs) fan out
           # in parallel against ONE Docker daemon. An unfiltered volume prune
           # deletes volumes another lane is mid-setup on (seen as S3
           # "No such key" and Postgres "unexpected EOF"), and buildx prune
           # resets an in-flight build in another lane (Playwright "connection
           # reset by peer"). Each lane already reclaims its own resources via
-          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
-          # left to the scheduled Runner Cleanup workflow, which is guarded so
-          # it does not prune while a run is active.
+          # `compose down -v` in Cleanup. This repository has no scheduled
+          # cleanup workflow: the txwtf-ci runners' host bounds its own build
+          # cache (a builder GC cap in its daemon config) and removes
+          # txwtf-test-suite:<run_id> tags that no container uses once they
+          # are two days old, on a daily timer. Nothing prunes volumes
+          # daemon-wide there, because the host runs long-lived containers.
 
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
@@ -807,15 +816,18 @@ jobs:
           docker image prune -af --filter "until=24h" 2>/dev/null || true
           # NOTE: `docker volume prune -f` and `docker buildx prune` are
           # deliberately NOT run here. On this shared self-hosted runner the
-          # integration lanes (postgres/mysql/sqlite/seaweedfs/frontend) fan out
+          # integration lanes (postgres/mysql/sqlite/seaweedfs) fan out
           # in parallel against ONE Docker daemon. An unfiltered volume prune
           # deletes volumes another lane is mid-setup on (seen as S3
           # "No such key" and Postgres "unexpected EOF"), and buildx prune
           # resets an in-flight build in another lane (Playwright "connection
           # reset by peer"). Each lane already reclaims its own resources via
-          # `compose down -v` in Cleanup; daemon-wide buildx/volume hygiene is
-          # left to the scheduled Runner Cleanup workflow, which is guarded so
-          # it does not prune while a run is active.
+          # `compose down -v` in Cleanup. This repository has no scheduled
+          # cleanup workflow: the txwtf-ci runners' host bounds its own build
+          # cache (a builder GC cap in its daemon config) and removes
+          # txwtf-test-suite:<run_id> tags that no container uses once they
+          # are two days old, on a daily timer. Nothing prunes volumes
+          # daemon-wide there, because the host runs long-lived containers.
 
       - name: Reset workspace (remove root-owned artifacts from prior runs)
         run: |
