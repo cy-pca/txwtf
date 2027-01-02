@@ -32,7 +32,7 @@ from txwtf.api.blob_response import (
 )
 from txwtf.core import gen_user, register_user, upload_access
 from txwtf.core.db import get_session
-from txwtf.core.model import UserFile
+from txwtf.core.model import StorageBackendType, UserFile
 from txwtf.core.storage import (
     READ_CHUNK_SIZE,
     BytesReader,
@@ -41,6 +41,8 @@ from txwtf.core.storage import (
     S3StorageBackend,
     StorageConfig,
     get_storage_backend,
+    init_storage_backend,
+    shutdown_storage_backend,
 )
 
 
@@ -159,15 +161,20 @@ class _FakeBody:
         for at in range(0, len(self._data), chunk_size):
             yield self._data[at : at + chunk_size]
 
+    async def read(self):
+        return self._data
+
     def close(self):
         self.closed = True
 
 
 class _FakeS3:
-    """The calls S3StorageBackend makes, on a dict of objects."""
+    """The calls S3StorageBackend makes, on a dict of objects: one client,
+    opened with ``max_pool_connections``."""
 
-    def __init__(self, objects):
+    def __init__(self, objects, max_pool_connections=None):
         self.objects = objects
+        self.max_pool_connections = max_pool_connections
         self.calls = []
         self.bodies = []
         self.opened = 0
@@ -205,55 +212,262 @@ class _FakeS3:
         self.bodies.append(body)
         return {"Body": body}
 
+    async def put_object(self, Bucket, Key, Body, ContentType, Metadata):
+        self.calls.append(("put", Key))
+        self.objects[Key] = Body
+
+    async def delete_object(self, Bucket, Key):
+        self.calls.append(("delete", Key))
+        self.objects.pop(Key, None)
+
+    async def generate_presigned_url(self, method, Params, ExpiresIn):
+        return f"https://s3.test/{Params['Key']}"
+
+
+class _FakeS3Backend:
+    """An S3StorageBackend whose clients are ``_FakeS3``s: ``clients`` lists
+    every one it opened, ``ops`` and ``streams`` by their pool size."""
+
+    def __init__(self, objects):
+        self.objects = objects
+        self.clients = []
+        self.backend = S3StorageBackend(
+            StorageConfig(
+                s3_bucket="b", s3_max_pool_connections=7, s3_max_stream_connections=11
+            )
+        )
+        self.backend._open_client = self._open_client
+
+    def _open_client(self, max_pool_connections):
+        client = _FakeS3(self.objects, max_pool_connections)
+        self.clients.append(client)
+        return client
+
+    def by_pool(self, size):
+        return [c for c in self.clients if c.max_pool_connections == size]
+
 
 class TestS3Reader(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.data = os.urandom(10_000)
-        self.fake = _FakeS3({"k": self.data, "empty": b""})
-        self.backend = S3StorageBackend(StorageConfig(s3_bucket="b"))
-        self.backend._s3 = lambda: self.fake
+        self.s3 = _FakeS3Backend({"k": self.data, "empty": b""})
+        self.backend = self.s3.backend
+
+    async def asyncTearDown(self):
+        await self.backend.close()
+
+    def _clients(self):
+        """(the operations client, the streaming client), each opened once."""
+        (ops,) = self.s3.by_pool(7)
+        (streams,) = self.s3.by_pool(11)
+        return ops, streams
 
     async def test_ranged_get(self):
         reader = await self.backend.open_reader("k")
         self.assertEqual(reader.size, len(self.data))
-        self.assertEqual(self.fake.calls, [("head", "k")])
         chunks = await _collect(reader.iter_range(10, 4_009, chunk_size=1000))
         self.assertEqual(b"".join(chunks), self.data[10:4_010])
         self.assertEqual(len(chunks), 4)
-        self.assertEqual(self.fake.calls[-1], ("get", "k", "bytes=10-4009"))
-        self.assertTrue(self.fake.bodies[-1].closed)
-        # One client did the HEAD and the GET, and it's closed.
-        self.assertEqual((self.fake.opened, self.fake.closed), (1, 1))
-        # The whole object: no Range header, on a client of its own.
+        ops, streams = self._clients()
+        # The HEAD went to the operations client, the GET to the streaming one.
+        self.assertEqual(ops.calls, [("head", "k")])
+        self.assertEqual(streams.calls, [("get", "k", "bytes=10-4009")])
+        self.assertTrue(streams.bodies[-1].closed)
+        # The whole object: no Range header, on the same streaming client.
         self.assertEqual(b"".join(await _collect(reader.iter_range())), self.data)
-        self.assertEqual(self.fake.calls[-1], ("get", "k", None))
-        self.assertEqual((self.fake.opened, self.fake.closed), (2, 2))
+        self.assertEqual(streams.calls[-1], ("get", "k", None))
+        # A second response reuses both clients.
+        reader = await self.backend.open_reader("k")
+        await _collect(reader.iter_range(0, 9))
+        self.assertEqual(self._clients(), (ops, streams))
+        self.assertEqual((ops.opened, streams.opened), (1, 1))
+        self.assertEqual((ops.closed, streams.closed), (0, 0))
 
-    async def test_early_close_releases_the_body_and_client(self):
+    async def test_early_close_releases_the_body(self):
         reader = await self.backend.open_reader("k")
         agen = reader.iter_range(chunk_size=100)
         await agen.__anext__()
         await agen.aclose()
-        self.assertTrue(self.fake.bodies[-1].closed)
-        self.assertEqual((self.fake.opened, self.fake.closed), (1, 1))
+        _, streams = self._clients()
+        self.assertTrue(streams.bodies[-1].closed)
 
     async def test_aclose_without_reading(self):
         reader = await self.backend.open_reader("k")
         await reader.aclose()
         await reader.aclose()
-        self.assertEqual((self.fake.opened, self.fake.closed), (1, 1))
+        (ops,) = self.s3.by_pool(7)
+        self.assertEqual(self.s3.by_pool(11), [])  # no GET, no streaming client
+        self.assertEqual(ops.closed, 0)  # the backend's, not the reader's
 
     async def test_empty_and_missing(self):
         reader = await self.backend.open_reader("empty")
         self.assertEqual(await _collect(reader.iter_range()), [])
-        self.assertNotIn("get", [c[0] for c in self.fake.calls])
         with self.assertRaises(FileNotFoundError):
             await self.backend.open_reader("nope")
         with self.assertRaises(ClientError):  # not a missing key: passed on
             await self.backend.open_reader("forbidden")
-        # Every client opened was closed, the failed HEADs' included.
-        self.assertEqual(self.fake.opened, 3)
-        self.assertEqual(self.fake.closed, 3)
+        # No GET for an empty object; one client for all three HEADs.
+        self.assertEqual(self.s3.by_pool(11), [])
+        (ops,) = self.s3.by_pool(7)
+        self.assertEqual([c[0] for c in ops.calls], ["head"] * 3)
+
+
+class TestS3SharedClients(unittest.IsolatedAsyncioTestCase):
+    """S3StorageBackend keeps its clients open across operations, opens each
+    once on its event loop, and closes them at shutdown."""
+
+    async def test_every_operation_shares_one_client(self):
+        s3 = _FakeS3Backend({})
+        backend = s3.backend
+        stored = await backend.store(b"hello", "a.txt", "text/plain", 1)
+        self.assertEqual(await backend.retrieve(stored.storage_key), b"hello")
+        self.assertTrue(await backend.exists(stored.storage_key))
+        await backend.update(stored.storage_key, b"bye", "a.txt", "text/plain", 1)
+        self.assertTrue(await backend.get_url(stored.storage_key))
+        self.assertTrue(await backend.delete(stored.storage_key))
+        self.assertFalse(await backend.exists(stored.storage_key))
+        (ops,) = s3.clients
+        self.assertEqual(ops.max_pool_connections, 7)
+        self.assertEqual(
+            [c[0] for c in ops.calls],
+            ["put", "get", "head", "put", "delete", "head"],
+        )
+        self.assertEqual((ops.opened, ops.closed), (1, 0))
+        await backend.close()
+        self.assertEqual(ops.closed, 1)
+        await backend.close()  # twice is fine
+        self.assertEqual(ops.closed, 1)
+        # Still usable after a close: a new client.
+        self.assertFalse(await backend.exists("nope"))
+        self.assertEqual(len(s3.clients), 2)
+        await backend.close()
+
+    async def test_concurrent_first_use_opens_one_client(self):
+        s3 = _FakeS3Backend({"k": b"x"})
+        opening = asyncio.Event()
+        release = asyncio.Event()
+        real_open = s3._open_client
+
+        def slow_open(max_pool_connections):
+            client = real_open(max_pool_connections)
+            enter = client.__aenter__
+
+            async def slow_enter():
+                opening.set()
+                await release.wait()
+                return await enter()
+
+            client.__aenter__ = slow_enter
+            return client
+
+        s3.backend._open_client = slow_open
+        calls = [asyncio.ensure_future(s3.backend.exists("k")) for _ in range(10)]
+        await opening.wait()
+        release.set()
+        self.assertEqual(await asyncio.gather(*calls), [True] * 10)
+        self.assertEqual(len(s3.clients), 1)
+        await s3.backend.close()
+
+    async def test_shutdown_closes_the_clients(self):
+        s3 = _FakeS3Backend({"k": b"0123456789"})
+        with mock.patch("txwtf.core.storage.S3StorageBackend", return_value=s3.backend):
+            backend = await init_storage_backend(
+                StorageConfig(backend_type=StorageBackendType.S3, s3_bucket="b")
+            )
+        self.assertIs(backend, s3.backend)
+        reader = await backend.open_reader("k")
+        self.assertEqual(b"".join(await _collect(reader.iter_range())), b"0123456789")
+        await shutdown_storage_backend()
+        self.assertEqual(len(s3.clients), 2)
+        self.assertEqual([(c.opened, c.closed) for c in s3.clients], [(1, 1)] * 2)
+
+    async def test_init_again_closes_the_old_backend(self):
+        s3 = _FakeS3Backend({"k": b"x"})
+        with mock.patch("txwtf.core.storage.S3StorageBackend", return_value=s3.backend):
+            await init_storage_backend(
+                StorageConfig(backend_type=StorageBackendType.S3, s3_bucket="b")
+            )
+        await s3.backend.exists("k")
+        with tempfile.TemporaryDirectory() as tmp:
+            await init_storage_backend(StorageConfig(fs_base_path=tmp))
+            await shutdown_storage_backend()
+        self.assertEqual([(c.opened, c.closed) for c in s3.clients], [(1, 1)])
+
+
+class TestS3ClientLoops(unittest.TestCase):
+    def test_a_new_event_loop_gets_a_new_client(self):
+        s3 = _FakeS3Backend({"k": b"x"})
+        # Each asyncio.run is a new loop, as each test's is.
+        self.assertTrue(asyncio.run(s3.backend.exists("k")))
+        self.assertTrue(asyncio.run(s3.backend.exists("k")))
+        self.assertEqual(len(s3.clients), 2)
+        # The first loop's client was dropped, not closed from the second
+        # loop; the second is closed on its own loop.
+        self.assertEqual([c.closed for c in s3.clients], [0, 0])
+
+        async def twice_then_close():
+            await s3.backend.exists("k")
+            await s3.backend.exists("k")
+            await s3.backend.close()
+
+        asyncio.run(twice_then_close())
+        self.assertEqual(len(s3.clients), 3)
+        self.assertEqual(s3.clients[-1].closed, 1)
+
+
+class TestS3ClientConfig(unittest.IsolatedAsyncioTestCase):
+    async def test_pool_sizes_reach_botocore(self):
+        backend = S3StorageBackend(
+            StorageConfig(
+                s3_bucket="b",
+                s3_endpoint_url="http://127.0.0.1:9",
+                s3_region="us-east-1",
+                s3_access_key="k",
+                s3_secret_key="s",
+                s3_max_pool_connections=5,
+                s3_max_stream_connections=50,
+            )
+        )
+        try:
+            ops = await backend._client()
+            streams = await backend._stream_client()
+            self.assertEqual(ops.meta.config.max_pool_connections, 5)
+            self.assertEqual(streams.meta.config.max_pool_connections, 50)
+            self.assertIsNot(ops, streams)
+            self.assertIs(await backend._client(), ops)
+        finally:
+            await backend.close()
+
+    def test_from_env(self):
+        names = (
+            "TXWTF_STORAGE_S3_MAX_POOL_CONNECTIONS",
+            "TXWTF_STORAGE_S3_MAX_STREAM_CONNECTIONS",
+        )
+        with mock.patch.dict(os.environ):
+            for name in names:
+                os.environ.pop(name, None)
+            config = StorageConfig.from_env()
+            self.assertEqual(
+                (config.s3_max_pool_connections, config.s3_max_stream_connections),
+                (32, 100),
+            )
+            # Empty is the default (compose passes ${VAR:-}).
+            os.environ.update({names[0]: "", names[1]: " "})
+            config = StorageConfig.from_env()
+            self.assertEqual(
+                (config.s3_max_pool_connections, config.s3_max_stream_connections),
+                (32, 100),
+            )
+            os.environ.update({names[0]: "8", names[1]: "250"})
+            config = StorageConfig.from_env()
+            self.assertEqual(
+                (config.s3_max_pool_connections, config.s3_max_stream_connections),
+                (8, 250),
+            )
+            for bad in ("0", "-1", "many"):
+                os.environ[names[1]] = bad
+                with self.assertRaises(ValueError, msg=bad):
+                    StorageConfig.from_env()
 
 
 def _b64(b: bytes) -> str:
