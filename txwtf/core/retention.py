@@ -33,6 +33,9 @@ from txwtf.core.model import (
     OIDCToken,
     RequestLog,
     SystemLog,
+    TrafficPoint1h,
+    TrafficPoint1m,
+    TrafficPoint10s,
     CachedStatistic,
     Candlestick,
     Notification,
@@ -66,6 +69,9 @@ RETENTION_DATA_TYPES = [
     "oidc_tokens",  # Expired OIDC access tokens
     "oidc_refresh_tokens",  # Expired/rotated OIDC refresh tokens
     "oidc_device_codes",  # Expired OIDC device authorizations (RFC 8628)
+    "traffic_10s",  # Traffic series, 10-second points
+    "traffic_1m",  # Traffic series, minute points
+    "traffic_1h",  # Traffic series, hour points
 ]
 
 # Model mapping for each data type
@@ -81,6 +87,9 @@ DATA_TYPE_MODEL_MAP = {
     "oidc_tokens": OIDCToken,
     "oidc_refresh_tokens": OIDCRefreshToken,
     "oidc_device_codes": OIDCDeviceAuthorization,
+    "traffic_10s": TrafficPoint10s,
+    "traffic_1m": TrafficPoint1m,
+    "traffic_1h": TrafficPoint1h,
 }
 
 # Timestamp field for each model. The OIDC types key off ``expires_time``, so
@@ -98,6 +107,9 @@ DATA_TYPE_TIMESTAMP_FIELD = {
     "oidc_tokens": "expires_time",
     "oidc_refresh_tokens": "expires_time",
     "oidc_device_codes": "expires_time",
+    "traffic_10s": "bucket_start",
+    "traffic_1m": "bucket_start",
+    "traffic_1h": "bucket_start",
 }
 
 # Per-type overrides of DEFAULT_RETENTION_DAYS. OIDC rows are spent
@@ -113,6 +125,14 @@ DATA_TYPE_DEFAULT_DAYS = {
     # A device code lives ten minutes; a week past that is plenty to answer
     # "who approved this device sign-in" alongside the system log.
     "oidc_device_codes": 7,
+    # Traffic series (docs/roadmap/TRAFFIC_ANALYTICS.md, section 3): a day of
+    # 10-second points plus a day of slack for the rollup, a month of minutes,
+    # and three years of hours. Long-term history lives in the hours, so the
+    # raw request log keeps 30 days: long enough for abuse reports and support.
+    "traffic_10s": 2,
+    "traffic_1m": 31,
+    "traffic_1h": 1095,
+    "request_logs": 30,
 }
 
 

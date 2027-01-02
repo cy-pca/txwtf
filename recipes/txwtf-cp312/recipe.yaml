@@ -3,7 +3,7 @@ recipe:
   name: txwtf-cp312
   # tests/test_version_consistency.py keeps this equal to pyproject.toml, and
   # build.sh refuses a wheel of any other version.
-  upstream_version: "0.5.0"
+  upstream_version: "0.7.5"
   cvc_revision: 1
 
   maintainer: "CyberPC Angel, LLC"
@@ -12,11 +12,14 @@ recipe:
   license: "MIT"
   tags: [python, source, txwtf, server]
   description: >-
-    txwtf 0.5.0 for CPython 3.12: the atx crypto club web application (FastAPI
+    txwtf 0.7.5 for CPython 3.12: the atx crypto club web application (FastAPI
     backend, `txwtf` CLI, alembic migrations), with the optional features the
     production image installs (postgres, s3, mail, geo, perf). Built from this
     repository with the prefix's own CPython 3.12; every Python dependency is
-    its own cvcpkg package, at the version poetry.lock pins.
+    its own cvcpkg package, at the version poetry.lock pins, and libcvc comes
+    through pycvc-cp312. share/txwtf/arisrvx_main.py runs it inside arisrvx
+    (libcvc's relay). The web app is the separate txwtf-spa package;
+    txwtf-full installs both.
 
 # The source is this repository. cvcpkg resolves a vendored path against the
 # directory that holds recipes/, i.e. the repository root.
@@ -38,6 +41,14 @@ depends:
     - name: poetry-core-cp312
   runtime:
     - name: python312
+    # libcvc, through pycvc (docs/roadmap/LIBCVC_INTEGRATION.md, LC0). Not on
+    # PyPI, so not in poetry.lock: pinned to deploy/libcvc.pins' builds
+    # (tests/test_libcvc_pins.py), both names, or the resolve may pick
+    # libcvc-cuda or a libcvc build pycvc wasn't built against.
+    - name: pycvc-cp312
+      version: "==4.0.21+cvc.1"
+    - name: libcvc
+      version: "==4.0.21+cvc.2"
     # Everything poetry.lock installs for `--only main --extras "postgres s3
     # mail geo perf"` on CPython 3.12 linux, txwtf-client included. Written
     # and checked by scripts/cvcpkg_pins.py (recipe-write / recipe-check);
@@ -95,8 +106,6 @@ depends:
     - name: pyyaml-cp312
     - name: redis-cp312
     - name: requests-cp312
-    - name: restrictedpython-cp312
-    - name: sexpdata-cp312
     - name: six-cp312
     - name: sniffio-cp312
     - name: soupsieve-cp312
@@ -134,12 +143,16 @@ package:
     - { glob: "bin/txwtf", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf/", platforms: [any] }
     - { glob: "lib/python3.12/site-packages/txwtf-*.dist-info/", platforms: [any] }
-    # Served by the app: the SPA shell, and the logo it copies as the default
-    # avatar (core.create_default_global_avatar).
-    - { glob: "lib/python3.12/site-packages/txwtf/static/index.html", platforms: [any] }
-    - { glob: "lib/python3.12/site-packages/txwtf/static/img/atxcf_logo_small.jpg", platforms: [any] }
+    # The backend pages' assets, served at /static (the web app itself is
+    # txwtf-spa; txwtf-full installs both), including the logo it copies as
+    # the default avatar (core.create_default_global_avatar).
+    - { glob: "lib/python3.12/site-packages/txwtf/assets/js/embed.js", platforms: [any] }
+    - { glob: "lib/python3.12/site-packages/txwtf/assets/img/atxcf_logo_small.jpg", platforms: [any] }
     # Registry Lua scripts, loaded by name at runtime.
     - { glob: "lib/python3.12/site-packages/txwtf/core/registry/lua/", platforms: [any] }
+    # Hosted mode: arisrvx --python share/txwtf/arisrvx_main.py --doc share/txwtf/server.ari
+    - { glob: "share/txwtf/arisrvx_main.py", platforms: [any] }
+    - { glob: "share/txwtf/server.ari", platforms: [any] }
     # Migrations: python -m alembic -c <prefix>/share/txwtf/alembic.ini upgrade head
     - { glob: "share/txwtf/alembic.ini", platforms: [any] }
     - { glob: "share/txwtf/migrations/env.py", platforms: [any] }
@@ -170,7 +183,7 @@ notes:
     description: >-
       Uploads live wherever TXWTF_STORAGE_PATH (or the S3/SFTP backend)
       points. System initialization copies the default avatar from the
-      package's static/img into uploads/global under the working directory
+      package's assets/img into uploads/global under the working directory
       (core.create_default_global_avatar). Configuration comes from the
       environment (TXWTF_* variables, see docs/), and the GeoLite2 database
       for the geo feature must be supplied by the operator (MaxMind's EULA

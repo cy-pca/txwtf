@@ -72,6 +72,7 @@ from txwtf.core.model import (
     SystemLog,
     Notification,
     PostGoneReason,
+    GroupAssociation,
 )
 from txwtf.core.events import (
     TxEvent,
@@ -859,6 +860,7 @@ async def _federate_local_activity(
     actor_user_id: int,
     payload: dict,
     ref: Optional[str] = None,
+    object_uuid: Optional[str] = None,
 ) -> None:
     """Best-effort: enqueue a locally-originated activity for federated push.
 
@@ -886,9 +888,115 @@ async def _federate_local_activity(
             actor=actor,
             payload=payload,
             ref=ref,
+            object_uuid=object_uuid,
         )
     except Exception as exc:  # noqa: BLE001 - federation must never break local ops
         logger.warning(f"Federation enqueue failed ({obj_type}): {exc}")
+
+
+def _post_federates(post: Post) -> bool:
+    """Whether a post is pushed to peers: public, not paid, not ephemeral and
+    not a repost (docs/FEDERATION.md#subscriptions-and-the-federated-timeline)."""
+    return (
+        post.visibility == PostVisibility.PUBLIC
+        and not post.is_paid_content
+        and not post.is_ephemeral
+        and post.repost_id is None
+    )
+
+
+async def _group_may_receive(
+    session: AsyncSession,
+    shared_group_id: int,
+    author_id: int,
+    group_id: Optional[int],
+    conversation_id: Optional[int],
+) -> bool:
+    """Whether a file shared with ``shared_group_id`` may be attached by
+    ``author_id`` to a post for ``group_id`` or a message in
+    ``conversation_id``: the author is a member, and the post or conversation
+    stays inside the group."""
+    members = select(GroupAssociation.user_id).where(
+        GroupAssociation.group_id == shared_group_id
+    )
+    is_member = (
+        await session.exec(members.where(GroupAssociation.user_id == author_id))
+    ).first()
+    if is_member is None:
+        return False
+    if group_id is not None:
+        return group_id == shared_group_id
+    if conversation_id is not None:
+        outsider = (
+            await session.exec(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conversation_id,
+                    ConversationParticipant.left_at == None,  # noqa: E711
+                    col(ConversationParticipant.user_id).not_in(members),
+                )
+            )
+        ).first()
+        return outsider is None
+    return False
+
+
+async def _check_attachment_ids(
+    session: AsyncSession,
+    file_ids: Optional[List[int]],
+    author_id: int,
+    group_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
+) -> List[int]:
+    """Check that ``author_id`` may attach each file, and return the ids in
+    order without duplicates.
+
+    A post or message hands its viewers a URL for every attachment, signed
+    when the file is private, so attaching a file shares it. A file that is
+    not deleted may be attached when:
+
+    - ``author_id`` owns it;
+    - it is not private and is global (a site asset every user can read); or
+    - it is not private, is shared with a group the author belongs to, and
+      the post or conversation stays inside that group: a GROUP post for that
+      group (``group_id``), or a conversation (``conversation_id``) whose
+      current participants are all members.
+
+    Private files are owner-only, as for reads (``_viewer_can_read_file`` in
+    txwtf.api.social). Another user's non-private file is refused too: it is
+    not public, only unlisted. A missing id gets the same error as a refused
+    one, so ids can't be probed.
+    """
+    if not file_ids:
+        return []
+    ids = list(dict.fromkeys(file_ids))
+    rows = await session.exec(
+        select(UserFile).where(
+            col(UserFile.id).in_(ids),
+            UserFile.deleted == False,  # noqa: E712
+        )
+    )
+    files = {f.id: f for f in rows.all()}
+    group_ok: Dict[int, bool] = {}
+    for file_id in ids:
+        f = files.get(file_id)
+        allowed = f is not None and f.user_id == author_id
+        if f is not None and not allowed and not f.is_private:
+            if f.is_global:
+                allowed = True
+            elif f.shared_with_group_id is not None:
+                gid = f.shared_with_group_id
+                if gid not in group_ok:
+                    group_ok[gid] = await _group_may_receive(
+                        session, gid, author_id, group_id, conversation_id
+                    )
+                allowed = group_ok[gid]
+        if not allowed:
+            raise SocialError(
+                ErrorCode.InvalidInput,
+                f"Cannot attach file {file_id}: it does not exist or you "
+                "may not share it here",
+            )
+    return ids
 
 
 async def create_post(
@@ -1002,6 +1110,13 @@ async def create_post(
     if repost_id:
         await _get_post_visible_to(session, repost_id, user_id)
 
+    attachment_ids = await _check_attachment_ids(
+        session,
+        attachment_ids,
+        user_id,
+        group_id=(visible_to_group_id if visibility == PostVisibility.GROUP else None),
+    )
+
     # Render content to HTML
     emoji_mapping = await build_emoji_mapping(session, content)
     content_html = render_content_html(content, emoji_mapping=emoji_mapping)
@@ -1111,26 +1226,17 @@ async def create_post(
     if emit_event:
         await _emit_post_created_event(session, post, mentioned_users)
 
-    # Federate public, non-paid, non-ephemeral posts to subscribed peers.
-    if (
-        visibility == PostVisibility.PUBLIC
-        and not is_paid_content
-        and not is_ephemeral
-        and repost_id is None
-    ):
+    # Federate public, non-paid, non-ephemeral posts to subscribed peers. The
+    # Object-ID is derived from the post so an edit or delete can name it.
+    if _post_federates(post):
+        from txwtf.core import fed_feed
+
         await _federate_local_activity(
             session,
             obj_type="reply" if reply_to_id else "post",
             actor_user_id=user_id,
-            payload={
-                "post_id": post.id,
-                "content": post.content,
-                "content_html": post.content_html,
-                "reply_to_id": reply_to_id,
-                "created_at": (
-                    post.created_at.isoformat() if post.created_at else None
-                ),
-            },
+            payload=fed_feed.post_payload(post),
+            object_uuid=fed_feed.post_object_uuid(post),
         )
 
     return post
@@ -1499,6 +1605,11 @@ async def update_post(
     if emit_event:
         await _emit_post_updated_event(post)
 
+    if content is not None and _post_federates(post):
+        from txwtf.core import fed_feed
+
+        await fed_feed.federate_post_update(session, post)
+
     return post
 
 
@@ -1567,6 +1678,11 @@ async def delete_post(
     if emit_event:
         await _emit_post_deleted_event(post)
 
+    if _post_federates(post):
+        from txwtf.core import fed_feed
+
+        await fed_feed.federate_post_delete(session, post)
+
     return True
 
 
@@ -1616,12 +1732,18 @@ async def _hard_delete_posts(session: AsyncSession, post_ids: List[int]) -> None
         return
 
     # Collect attachment file storage keys so we can remove the actual files
-    # after the DB rows are gone.
+    # after the DB rows are gone. Only the author's own files go: a shared
+    # (global or group) file, or one attached before ownership was checked,
+    # belongs to someone else and stays.
     att_rows = (
         await session.exec(
             select(PostAttachment, UserFile)
             .join(UserFile, PostAttachment.user_file_id == UserFile.id)
-            .where(col(PostAttachment.post_id).in_(post_ids))
+            .join(Post, Post.id == PostAttachment.post_id)
+            .where(
+                col(PostAttachment.post_id).in_(post_ids),
+                UserFile.user_id == Post.user_id,
+            )
         )
     ).all()
     user_file_ids = [uf.id for _, uf in att_rows]
@@ -2595,6 +2717,7 @@ async def tip_post(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -2649,7 +2772,7 @@ async def tip_post(
 
     # Compute platform fee
     fee_percent = await get_platform_fee_percent(session, "tip")
-    fee_amount = (amount * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(amount, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > amount:
@@ -2803,6 +2926,7 @@ async def unlock_post(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -2857,7 +2981,7 @@ async def unlock_post(
 
     # Compute platform fee
     fee_percent = await get_platform_fee_percent(session, "unlock")
-    fee_amount = (price * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(price, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > price:
@@ -3122,7 +3246,13 @@ async def cancel_promotion(
     from sqlalchemy import update
 
     if promotion is not None:
-        promotion.expires_at = now
+        # End it at the start of the current second, not at `now` itself.
+        # MySQL keeps DATETIME to whole seconds and rounds the fraction, so
+        # `now` at hh:mm:27.6 is stored as hh:mm:28, and _get_active_promotion
+        # (expires_at > now) would still find the cancelled promotion for up
+        # to half a second. The truncated value is never later than `now` on
+        # any backend.
+        promotion.expires_at = now.replace(microsecond=0)
         session.add(promotion)
 
     stmt = (
@@ -3715,6 +3845,14 @@ async def expire_promotions(session: AsyncSession, limit: int = 500) -> int:
     return len(post_ids)
 
 
+def _attachment_withheld(user_file: UserFile, author_id: Optional[int]) -> bool:
+    """Whether a listing must not hand out a URL for an attachment: a private
+    file attached by someone other than its owner. Attaching one is refused
+    (see ``_check_attachment_ids``); this keeps rows made before that check
+    from serving signed URLs."""
+    return bool(user_file.is_private) and user_file.user_id != author_id
+
+
 async def get_post_attachments(
     session: AsyncSession,
     post_id: int,
@@ -3723,6 +3861,7 @@ async def get_post_attachments(
     Get all attachments for a post with their file metadata.
 
     Includes deleted files with a deleted flag so the frontend can render a placeholder.
+    A private file the post's author does not own gets the same placeholder.
 
     For large images (> 1MB), includes a preview_url field with a lower-resolution
     thumbnail that should be displayed in feeds. The full-resolution image is in url.
@@ -3730,8 +3869,9 @@ async def get_post_attachments(
     Returns: List of attachment dicts with file info
     """
     statement = (
-        select(PostAttachment, UserFile)
+        select(PostAttachment, UserFile, Post.user_id)
         .join(UserFile, PostAttachment.user_file_id == UserFile.id)
+        .join(Post, Post.id == PostAttachment.post_id)
         .where(PostAttachment.post_id == post_id)
         .order_by(PostAttachment.display_order)
     )
@@ -3739,14 +3879,23 @@ async def get_post_attachments(
     result = await session.exec(statement)
 
     attachments = []
-    for attachment, user_file in result:
-        if user_file.deleted:
-            # Return a placeholder for deleted files
+    for attachment, user_file, author_id in result:
+        withheld = _attachment_withheld(user_file, author_id)
+        if user_file.deleted or withheld:
+            # Return a placeholder for deleted (or withheld) files
             attachments.append(
                 {
                     "id": user_file.id,
-                    "filename": user_file.original_name or "Deleted file",
-                    "mime_type": user_file.mime_type or "application/octet-stream",
+                    "filename": (
+                        "Unavailable file"
+                        if withheld
+                        else user_file.original_name or "Deleted file"
+                    ),
+                    "mime_type": (
+                        "application/octet-stream"
+                        if withheld
+                        else user_file.mime_type or "application/octet-stream"
+                    ),
                     "file_size": 0,
                     "url": None,
                     "preview_url": None,
@@ -3776,6 +3925,7 @@ async def get_post_attachments(
                         user_file.cached_url or f"/uploads/{user_file.storage_key}",
                         user_file.storage_key,
                         user_file.is_private,
+                        file_id=user_file.id,
                     ),
                     "preview_url": preview_url,
                     "display_order": attachment.display_order,
@@ -3796,12 +3946,14 @@ async def get_dm_attachments(
     Get all attachments for a direct message with their file metadata.
 
     Includes deleted files with a deleted flag so the frontend can render a placeholder.
+    A private file the sender does not own gets the same placeholder.
 
     Returns: List of attachment dicts with file info
     """
     statement = (
-        select(DMAttachment, UserFile)
+        select(DMAttachment, UserFile, DirectMessage.sender_id)
         .join(UserFile, DMAttachment.user_file_id == UserFile.id)
+        .join(DirectMessage, DirectMessage.id == DMAttachment.direct_message_id)
         .where(DMAttachment.direct_message_id == message_id)
         .order_by(DMAttachment.display_order)
     )
@@ -3809,14 +3961,23 @@ async def get_dm_attachments(
     result = await session.exec(statement)
 
     attachments = []
-    for attachment, user_file in result:
-        if user_file.deleted:
-            # Return a placeholder for deleted files
+    for attachment, user_file, sender_id in result:
+        withheld = _attachment_withheld(user_file, sender_id)
+        if user_file.deleted or withheld:
+            # Return a placeholder for deleted (or withheld) files
             attachments.append(
                 {
                     "id": user_file.id,
-                    "original_name": user_file.original_name or "Deleted file",
-                    "mime_type": user_file.mime_type or "application/octet-stream",
+                    "original_name": (
+                        "Unavailable file"
+                        if withheld
+                        else user_file.original_name or "Deleted file"
+                    ),
+                    "mime_type": (
+                        "application/octet-stream"
+                        if withheld
+                        else user_file.mime_type or "application/octet-stream"
+                    ),
                     "file_size": 0,
                     "url": None,
                     "preview_url": None,
@@ -3845,6 +4006,7 @@ async def get_dm_attachments(
                         user_file.cached_url or f"/uploads/{user_file.storage_key}",
                         user_file.storage_key,
                         user_file.is_private,
+                        file_id=user_file.id,
                     ),
                     "preview_url": preview_url,
                     "display_order": attachment.display_order,
@@ -4490,6 +4652,7 @@ async def get_hashtag_timeline(
     viewer_user_id: Optional[int] = None,
     limit: int = 50,
     offset: int = 0,
+    public_only: bool = False,
 ) -> Tuple[List[Post], int]:
     """
     Get posts with a specific hashtag.
@@ -4497,9 +4660,14 @@ async def get_hashtag_timeline(
     Args:
         session: Database session
         tag_name: The hashtag name
-        viewer_user_id: If provided, filter out posts from blocked users
+        viewer_user_id: Count and list only the posts this viewer may see
+            (see ``_post_visible_condition``), leaving out other authors'
+            unlisted posts; if provided, also filter out posts from blocked
+            users
         limit: Max posts to return
         offset: Pagination offset
+        public_only: Count and return only public posts (the anonymous feed),
+            leaving out unlisted ones too
     """
     # Get tag
     tag_stmt = select(Tag).where(Tag.name == tag_name.lower())
@@ -4514,13 +4682,23 @@ async def get_hashtag_timeline(
     if viewer_user_id:
         blocked_ids = await get_blocked_user_ids(session, viewer_user_id)
 
+    # Visibility is filtered in SQL for both the count and the page, so the
+    # total (and the caller's ``has_more``) only counts posts the viewer can
+    # see, and offsets page through visible posts alone. Unlisted posts are
+    # reachable by link but, as in the other timelines, are not listed here
+    # except to their author.
+    listed_cond = Post.visibility != PostVisibility.UNLISTED
+    if viewer_user_id is not None:
+        listed_cond = or_(listed_cond, Post.user_id == viewer_user_id)
+    visible_cond = and_(_post_visible_condition(viewer_user_id), listed_cond)
+
     # Count (excluding blocked). Must apply the SAME filters as the page query
     # below — in particular ``Post.deleted == False`` — so the total does not
     # leak the existence of deleted (or otherwise non-listed) posts (#security).
     count_stmt = (
         select(func.count(PostTag.id))
         .join(Post, PostTag.post_id == Post.id)
-        .where(PostTag.tag_id == tag.id, Post.deleted == False)
+        .where(PostTag.tag_id == tag.id, Post.deleted == False, visible_cond)
     )
     if blocked_ids:
         count_stmt = count_stmt.where(Post.user_id.not_in(blocked_ids))
@@ -4529,6 +4707,8 @@ async def get_hashtag_timeline(
     read_level = await get_user_read_level(session, viewer_user_id)
     read_cond = _read_level_condition(viewer_user_id, read_level)
     count_stmt = count_stmt.where(read_cond)
+    if public_only:
+        count_stmt = count_stmt.where(Post.visibility == PostVisibility.PUBLIC)
     count_result = await session.exec(count_stmt)
     total = count_result.one()
 
@@ -4542,19 +4722,23 @@ async def get_hashtag_timeline(
             PostTag.tag_id == tag.id,
             Post.deleted == False,
             read_cond,
+            visible_cond,
         )
     )
 
     # Filter out blocked users
     if blocked_ids:
         statement = statement.where(Post.user_id.not_in(blocked_ids))
+    if public_only:
+        statement = statement.where(Post.visibility == PostVisibility.PUBLIC)
 
     statement = statement.order_by(Post.created_at.desc()).offset(offset).limit(limit)
 
     result = await session.exec(statement)
     posts = list(result.all())
 
-    # Filter by visibility
+    # visible_cond already narrowed the page; _can_view_post stays the
+    # authoritative per-post check.
     visible_posts = []
     for post in posts:
         if await _can_view_post(session, post, viewer_user_id):
@@ -5758,7 +5942,12 @@ async def get_or_create_conversation(
     conv = result.first()
 
     if conv:
+        # An existing conversation stays readable even after a block; sending
+        # in it is what send_direct_message refuses.
         return conv
+
+    if not await may_start_conversation(session, user_id, other_user_id):
+        raise _conversation_refused()
 
     # Create new conversation
     conv = Conversation(
@@ -5814,6 +6003,18 @@ async def create_group_conversation(
         await authorize_database_session(
             session, PermissionCode.SocialConversationCreate
         )
+
+    # A guest can be added to a group DM, but can't create one
+    # (CALLS_AND_GUESTS.md section 2).
+    creator = await session.get(User, creator_id)
+    if creator is not None and creator.is_guest:
+        raise SocialError(
+            ErrorCode.GuestNotAllowed, "Guests can't create group conversations"
+        )
+
+    # Someone who has blocked the creator isn't added.
+    blockers = await _blockers_of(session, creator_id, participant_ids)
+    participant_ids = [u for u in participant_ids if u not in blockers]
 
     if creator_id not in participant_ids:
         participant_ids.append(creator_id)
@@ -5903,14 +6104,50 @@ async def send_direct_message(
             ErrorCode.ConversationAccessDenied, "Not a participant in this conversation"
         )
 
+    # In a 1:1 conversation, someone the other side has blocked can read but
+    # not send (CALLS_AND_GUESTS.md section 2).
+    if await blocked_in_conversation(session, conversation_id, sender_id):
+        raise _conversation_refused()
+
+    # An end-to-end encrypted conversation takes no plaintext: its members'
+    # clients read only the encrypted channel, so it would sit readable on the
+    # server and go unseen (docs/ENCRYPTED_MESSAGING.md). Group system
+    # messages don't come through here and stay as they are.
+    encrypted = (
+        await session.exec(
+            select(Conversation.is_encrypted).where(Conversation.id == conversation_id)
+        )
+    ).first()
+    if encrypted:
+        sender = await session.get(User, sender_id)
+        raise SocialError(
+            ErrorCode.E2EEConversationEncrypted,
+            (
+                "Guests can't send in an end-to-end encrypted conversation"
+                if sender is not None and sender.is_guest
+                else "This conversation is end-to-end encrypted: send the message "
+                "encrypted"
+            ),
+        )
+
     # Validate content
     if not content or not content.strip():
         raise SocialError(ErrorCode.InvalidInput, "Message content cannot be empty")
+
+    attachment_ids = await _check_attachment_ids(
+        session, attachment_ids, sender_id, conversation_id=conversation_id
+    )
 
     # Validate paid-content price
     is_paid_content = False
     price_value: Optional[Decimal] = None
     if price_scrip is not None:
+        # A guest has no wallet, so it sells nothing (CALLS_AND_GUESTS.md).
+        sender = await session.get(User, sender_id)
+        if sender is not None and sender.is_guest:
+            raise SocialError(
+                ErrorCode.GuestNotAllowed, "Guests can't send paid messages"
+            )
         price_value = Decimal(str(price_scrip))
         if price_value <= 0:
             raise DMUnlockInvalidPriceError(price_value)
@@ -6080,6 +6317,33 @@ async def get_conversations(
     conversations = list(result.all())
 
     return conversations, total
+
+
+async def get_own_read_states(
+    session: AsyncSession,
+    user_id: int,
+    conversation_ids: List[int],
+) -> Dict[int, Tuple[int, Optional[datetime]]]:
+    """
+    The caller's own read state in each of ``conversation_ids``: its unread
+    count and when it last read the conversation (``POST .../read``), from its
+    own participant row only, never another member's. A conversation the user
+    isn't in (or has left) is absent.
+    """
+    if not conversation_ids:
+        return {}
+    result = await session.exec(
+        select(
+            ConversationParticipant.conversation_id,
+            ConversationParticipant.unread_count,
+            ConversationParticipant.last_read_at,
+        ).where(
+            ConversationParticipant.user_id == user_id,
+            col(ConversationParticipant.conversation_id).in_(conversation_ids),
+            ConversationParticipant.left_at == None,  # noqa: E711
+        )
+    )
+    return {cid: (count or 0, read_at) for cid, count, read_at in result.all()}
 
 
 async def get_conversation_messages(
@@ -6264,6 +6528,7 @@ async def unlock_dm(
         ensure_scrip_currency,
         ensure_treasury_account,
         get_platform_fee_percent,
+        platform_fee_amount,
         get_scrip_balance,
         _treasury_account_id,
         _user_scrip_account_id,
@@ -6317,7 +6582,7 @@ async def unlock_dm(
         raise DMUnlockInsufficientBalanceError(message_id)
 
     fee_percent = await get_platform_fee_percent(session, "dm_unlock")
-    fee_amount = (price * fee_percent).quantize(Decimal("0.0001"))
+    fee_amount = platform_fee_amount(price, fee_percent)
     if fee_amount < 0:
         fee_amount = Decimal("0")
     if fee_amount > price:
@@ -6490,11 +6755,16 @@ async def _hard_delete_dms(session: AsyncSession, message_ids: List[int]) -> Non
     if not message_ids:
         return
 
+    # Only the sender's own files are deleted (see _hard_delete_posts).
     att_rows = (
         await session.exec(
             select(DMAttachment, UserFile)
             .join(UserFile, DMAttachment.user_file_id == UserFile.id)
-            .where(col(DMAttachment.direct_message_id).in_(message_ids))
+            .join(DirectMessage, DirectMessage.id == DMAttachment.direct_message_id)
+            .where(
+                col(DMAttachment.direct_message_id).in_(message_ids),
+                UserFile.user_id == DirectMessage.sender_id,
+            )
         )
     ).all()
     user_file_ids = [uf.id for _, uf in att_rows]
@@ -6833,9 +7103,43 @@ async def add_group_participants(
     added: List[int] = []
     create_notification = _get_create_notification()
     inviter_name = await _username_for(session, inviter_id)
+    # Someone who has blocked the inviter isn't added.
+    blockers = await _blockers_of(session, inviter_id, user_ids)
+
+    # A guest has no /e2ee routes, so it can't join an encrypted group. The
+    # whole list is checked first, so a refusal adds nobody.
+    if conv.is_encrypted:
+        joining = [u for u in user_ids if u != SYSTEM_USER_ID and u not in blockers]
+        guests = set(
+            (
+                await session.exec(
+                    select(User.id).where(
+                        col(User.id).in_(joining),
+                        User.is_guest == True,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        if guests:
+            active = set(
+                (
+                    await session.exec(
+                        select(ConversationParticipant.user_id).where(
+                            ConversationParticipant.conversation_id == conversation_id,
+                            ConversationParticipant.left_at == None,  # noqa: E711
+                        )
+                    )
+                ).all()
+            )
+            if guests - active:
+                raise SocialError(
+                    ErrorCode.E2EEConversationHasGuest,
+                    "Guests can't use end-to-end encryption, so a guest can't "
+                    "join an encrypted group",
+                )
 
     for uid in user_ids:
-        if uid == SYSTEM_USER_ID:
+        if uid == SYSTEM_USER_ID or uid in blockers:
             continue
         # Skip users who are already active participants.
         existing = (
@@ -7408,6 +7712,11 @@ async def delete_group(
         )
         await _hard_delete_dms(session, msg_ids)
 
+    # Its calls go with it: call.conversation_id has no ON DELETE.
+    from txwtf.core.calls import delete_calls
+    from txwtf.core.model import Call
+
+    await delete_calls(session, Call.conversation_id == conversation_id)
     await session.exec(
         delete(ConversationParticipant).where(
             ConversationParticipant.conversation_id == conversation_id
@@ -7598,6 +7907,10 @@ async def add_dm_reaction(
         raise DMMessageNotFoundError(message_id)
 
     await _verify_dm_participant(session, message.conversation_id, user_id)
+    # As for sending: in a 1:1 conversation, someone the other side has
+    # blocked can't react either.
+    if await blocked_in_conversation(session, message.conversation_id, user_id):
+        raise _conversation_refused()
 
     emoji = await get_or_create_emoji(session, emoji_name)
 
@@ -7960,6 +8273,46 @@ async def _can_view_post(
         return viewer_follows_author and author_follows_viewer
 
     return False
+
+
+def _post_visible_condition(viewer_user_id: Optional[int]):
+    """SQL predicate matching ``_can_view_post`` for ``viewer_user_id``.
+
+    Lets list queries count and page only the posts the viewer may see.
+    Keep the two in step: public and unlisted posts for everyone; for a
+    signed-in viewer also their own posts, followers-only posts by authors
+    they follow, and private posts by mutual follows. Group posts are not
+    visible to others (``_can_view_post`` has no group check yet).
+    """
+    open_cond = Post.visibility.in_([PostVisibility.PUBLIC, PostVisibility.UNLISTED])
+    if viewer_user_id is None:
+        return open_cond
+    viewer_follows_author = (
+        select(Follow.id)
+        .where(
+            Follow.follower_id == viewer_user_id,
+            Follow.following_id == Post.user_id,
+        )
+        .exists()
+    )
+    author_follows_viewer = (
+        select(Follow.id)
+        .where(
+            Follow.follower_id == Post.user_id,
+            Follow.following_id == viewer_user_id,
+        )
+        .exists()
+    )
+    return or_(
+        open_cond,
+        Post.user_id == viewer_user_id,
+        and_(Post.visibility == PostVisibility.FOLLOWERS, viewer_follows_author),
+        and_(
+            Post.visibility == PostVisibility.PRIVATE,
+            viewer_follows_author,
+            author_follows_viewer,
+        ),
+    )
 
 
 async def _process_hashtags(
@@ -8518,6 +8871,73 @@ async def _emit_dm_event(
 # =============================================================================
 # User Blocking
 # =============================================================================
+
+
+def _conversation_refused() -> SocialError:
+    # One answer for a block and for dms.guests, so it says neither.
+    return SocialError(
+        ErrorCode.ConversationAccessDenied, "You can't message this user"
+    )
+
+
+async def _blockers_of(
+    session: AsyncSession, user_id: int, candidate_ids: List[int]
+) -> Set[int]:
+    """Which of ``candidate_ids`` have blocked ``user_id``."""
+    from txwtf.core.model import UserBlock
+
+    ids = [c for c in set(candidate_ids) if c != user_id]
+    if not ids:
+        return set()
+    rows = (
+        await session.exec(
+            select(UserBlock.blocker_id).where(
+                UserBlock.blocked_id == user_id,
+                col(UserBlock.blocker_id).in_(ids),
+            )
+        )
+    ).all()
+    return set(rows)
+
+
+async def may_start_conversation(
+    session: AsyncSession, starter_id: int, other_id: int
+) -> bool:
+    """Whether ``starter_id`` may start a 1:1 conversation with ``other_id``.
+
+    A block stops the blocked user from starting a conversation with the user
+    who blocked them, and a guest starts one only with someone whose
+    ``dms.guests`` allows it (CALLS_AND_GUESTS.md section 2).
+    """
+    if await is_blocked(session, other_id, starter_id):
+        return False
+    starter = await session.get(User, starter_id)
+    if starter is not None and starter.is_guest:
+        from txwtf.core.call_policy import guests_may_dm
+
+        if not await guests_may_dm(session, other_id):
+            return False
+    return True
+
+
+async def blocked_in_conversation(
+    session: AsyncSession, conversation_id: int, sender_id: int
+) -> bool:
+    """Whether the other side of a 1:1 conversation has blocked ``sender_id``.
+
+    Blocks among a group's members don't stop anyone sending there.
+    """
+    conv = await session.get(Conversation, conversation_id)
+    if conv is None or conv.is_group:
+        return False
+    other = (
+        conv.participant_2_id
+        if conv.participant_1_id == sender_id
+        else conv.participant_1_id
+    )
+    if other is None:
+        return False
+    return await is_blocked(session, other, sender_id)
 
 
 async def block_user(

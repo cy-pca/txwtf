@@ -367,7 +367,8 @@ def get_federation_router(
             except FederationError as e:
                 raise _http_exc(e)
             obj = await prop.get_object(session, object_id)
-            if obj is None or not obj.envelope:
+            # Non-public objects answer exactly like missing ones.
+            if not prop.is_pull_servable(obj):
                 raise HTTPException(status_code=404, detail="Unknown object")
             return JSONResponse(content=json.loads(obj.envelope))
 
@@ -382,12 +383,12 @@ def get_federation_router(
             except FederationError as e:
                 raise _http_exc(e)
             root = await prop.get_object(session, object_id)
-            if root is None:
+            if not prop.is_pull_servable(root):
                 raise HTTPException(status_code=404, detail="Unknown object")
             replies = await prop.list_thread_replies(session, object_id)
             return {
-                "root": json.loads(root.envelope) if root.envelope else None,
-                "replies": [json.loads(r.envelope) for r in replies if r.envelope],
+                "root": json.loads(root.envelope),
+                "replies": [json.loads(r.envelope) for r in replies],
             }
 
     @router.get("/federation/anti-entropy")
@@ -395,9 +396,11 @@ def get_federation_router(
         request: Request,
         since: str = Query(None, description="ISO timestamp watermark"),
         limit: int = Query(prop.ANTI_ENTROPY_LIMIT),
+        types: str = Query(None, description="Comma-separated object types"),
     ):
         """Gossip sync: list Object-IDs received since a watermark so a peer can
-        pull anything it missed during an outage."""
+        pull anything it missed during an outage. Lists only public posts,
+        replies and reactions (:data:`propagation.PULL_OBJECT_TYPES`)."""
         path = "/federation/anti-entropy"
         async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
@@ -406,7 +409,14 @@ def get_federation_router(
             except FederationError as e:
                 raise _http_exc(e)
             since_dt = prop._parse_dt(since) if since else None
-            objects = await prop.list_objects_since(session, since_dt, limit=limit)
+            obj_types = (
+                [t.strip().lower() for t in types.split(",") if t.strip()]
+                if types
+                else None
+            )
+            objects = await prop.list_objects_since(
+                session, since_dt, limit=limit, obj_types=obj_types
+            )
             return {
                 "object_ids": [o.object_id for o in objects],
                 "watermark": (objects[-1].received_at.isoformat() if objects else None),
@@ -612,6 +622,7 @@ def get_federation_router(
                 "grant_id": record.id,
             }
 
+    @router.head("/federation/media/blob/{object_id}", include_in_schema=False)
     @router.get("/federation/media/blob/{object_id}")
     async def federation_media_blob(
         object_id: int,
@@ -621,11 +632,16 @@ def get_federation_router(
     ):
         """Serve opaque ciphertext for an authorized remote grantee (M4).
 
-        Authenticated as a signed peer request; the origin authorizes strictly
-        against the real ``MediaKeyGrant`` for the requesting peer's domain +
-        the named grantee + CEK version, then returns the ciphertext bytes. The
-        plaintext/CEK is never touched by any domain in the path."""
-        from txwtf.core import media_federation
+        Authenticated as a signed peer request (signed for the method it
+        uses, GET or HEAD); the origin authorizes strictly against the real
+        ``MediaKeyGrant`` for the requesting peer's domain + the named grantee
+        + CEK version, then streams the ciphertext from storage. HEAD answers
+        the size, and one byte range gets 206 (an unsatisfiable one 416), as
+        on ``/media/encrypted/{id}`` (txwtf.api.blob_response); with no ETag,
+        ``If-Range`` never holds. The plaintext/CEK is never touched by any
+        domain in the path."""
+        from txwtf.api.blob_response import blob_response
+        from txwtf.core import media_federation, media_store
         from txwtf.core.errors import MediaStoreError
         from txwtf.core.storage import get_storage_backend
 
@@ -633,7 +649,9 @@ def get_federation_router(
         async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             try:
                 await _require_enabled(session)
-                peer = await _verify_peer_request(session, request, "GET", path)
+                peer = await _verify_peer_request(
+                    session, request, request.method, path
+                )
             except FederationError as e:
                 raise _http_exc(e)
             try:
@@ -641,9 +659,8 @@ def get_federation_router(
             except RuntimeError:
                 raise HTTPException(503, "Storage backend not available")
             try:
-                data = await media_federation.serve_ciphertext(
+                obj = await media_federation.authorize_ciphertext_pull(
                     session,
-                    storage,
                     media_object_id=object_id,
                     cek_version=cek_version,
                     requester_domain=peer.domain,
@@ -654,10 +671,9 @@ def get_federation_router(
                 msg = e.args[1] if len(e.args) > 1 else "Media store error"
                 status = _MEDIA_ERROR_STATUS.get(code, 400)
                 raise HTTPException(status_code=status, detail=msg)
-            from fastapi import Response
-
-            return Response(
-                content=data,
+            return await blob_response(
+                request,
+                lambda: media_store.open_ciphertext(storage, obj),
                 media_type="application/octet-stream",
                 headers={
                     "X-Cek-Version": str(cek_version),

@@ -59,6 +59,8 @@ tar -C "${SRC}" --exclude='__pycache__' --exclude='*.pyc' -cf - migrations | tar
 
 # The systemd deployment (deploy/systemd/README.md): unit templates and the
 # scripts that render them, so a host is set up from this bundle alone.
+# arisrvx's entry point and the server document (hosted mode, txwtf.arisrvx).
+cp "${SRC}/share/txwtf/arisrvx_main.py" "${SRC}/share/txwtf/server.ari" "${SHARE}/"
 mkdir -p "${SHARE}/deploy"
 cp "${SRC}"/deploy/systemd/*.service.in "${SRC}"/deploy/systemd/*.timer.in \
     "${SRC}"/deploy/systemd/*.sh "${SRC}/deploy/systemd/README.md" "${SHARE}/deploy/"

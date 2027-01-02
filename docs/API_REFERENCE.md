@@ -99,6 +99,75 @@ response is identical to a normal login. `401` for an unknown, expired or
 revoked token, `403` for one without the scope or from a client that is not
 first-party. See [OIDC.md](OIDC.md#native-terminal-and-browser-apps-signing-in-to-the-api).
 
+#### Signing in as a guest (a device key, no account)
+
+A client with no account signs in by proving it holds an Ed25519 device key
+([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md), C1a):
+
+```http
+POST /guest/challenge
+```
+```json
+{"challenge": "<32 random bytes, base64url>", "expires_in": 60}
+```
+
+```http
+POST /guest/login
+Content-Type: application/json
+
+{
+    "device_key": "<Ed25519 public key, base64url>",
+    "challenge": "<the challenge>",
+    "signature": "<Ed25519 signature, base64url>"
+}
+```
+
+The signature is over `"txwtf-guest-v1\0"`, this instance's base URL (its
+OIDC issuer, `https://<home domain>`), a NUL byte, and the challenge text as it
+was handed out. The response is identical to a normal login, with
+`user.is_guest` true; the session lasts at most 24 hours (the default), and the
+client signs a new challenge to renew it. A challenge is good once. A bad,
+reused or expired challenge or signature answers `401` (`GuestLoginRefused`),
+whichever it was; `403` (`GuestsDisabled`) when the `guests.enabled` setting is
+off. The same key is always the same guest on this instance.
+
+A guest session may use only the routes made for guests: its own record,
+sessions and status, `/ws/ticket`, the DMs it is in and starting a 1:1 DM, DM
+reactions, and blocking. Every other route answers `403` (`GuestNotAllowed`),
+and a route with an optional login treats it as anonymous. A guest unused for
+`guests.idle_days` (30) is removed with its 1:1 conversations and its messages.
+
+`POST /guest/login/hub {"client_id": "..."}` signs a sublevels hub's NMDC
+client in as the guest keyed by `hub:<client_id>`. Only a caller holding
+`GuestLoginAsHub` may use it. It isn't charged `guest_create`: its caller is the
+hub's own service account, which signs every NMDC client in from one address.
+
+A guest has no wallet: it can't send a paid DM. Usernames starting `guest-`
+are reserved for guests.
+
+**Merging a guest into an account.** Send the guest's session token as
+`guest_token` in the body of `/user/login`, `/user/login/2fa` or
+`/user/login/oidc`. When `guests.offer_merge_on_signin` is on (the default),
+the response carries
+`"guest_merge": {"guest": {"id", "username", "name"}, "conversations": N, "blocks": N}`.
+If the user agrees, the guest's device signs a fresh challenge (exactly as for
+`/guest/login`), and under the account's new session:
+
+```http
+POST /guest/merge
+Authorization: Bearer <account token>
+Content-Type: application/json
+
+{"guest_token": "<the guest's token>", "challenge": "...", "signature": "..."}
+```
+
+The guest's 1:1 conversations (folded into the account's own conversation with
+the same person, where there is one), its group conversations and its blocks
+move to the account, a block of the guest becomes a block of the account, and
+the guest is removed, all in one transaction. Both sessions must be live, and
+the signature is required so that a guest token alone can't make a guest part
+of an account. A hub's guest has no device key, so it isn't offered a merge.
+
 ### Logout
 
 ```http
@@ -795,9 +864,12 @@ Response:
 ```json
 {
     "mode": "theme",
-    "webgl_type": "earth",
     "attachment_id": null,
-    "attachment_fit": "cover"
+    "attachment_fit": "cover",
+    "attachment_url": null,
+    "video_ids": [],
+    "videos_fit": "cover",
+    "videos_cycle": false
 }
 ```
 
@@ -805,7 +877,10 @@ Response:
 
 Controls how the background is rendered.
 
-**Valid modes:** `theme`, `webgl`, `attachment`
+**Valid modes:** `theme` (the default: the web app's gradient), `attachment`, `videos`
+
+A stored mode that isn't one of these (such as the retired `webgl`) reads as
+`theme`. Setting one answers 400.
 
 ```http
 GET /site/background/mode
@@ -819,31 +894,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
-    "mode": "webgl"
-}
-```
-
-**Permission**: `SiteSettingSet`
-
-### WebGL Type
-
-Controls which WebGL animation is displayed (when mode is `webgl`).
-
-**Valid types:** `earth`
-
-```http
-GET /site/background/webgl/type
-```
-
-Response: `"earth"` (raw string)
-
-```http
-PUT /site/background/webgl/type
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-    "type": "earth"
+    "mode": "attachment"
 }
 ```
 
@@ -1122,9 +1173,37 @@ endpoint groups:
 | Promotions | `GET /social/promotion/tiers`, `POST/DELETE /social/posts/{id}/promote`, `GET /social/posts/{id}/promote/stats`, `POST /social/posts/{id}/promote/click` |
 | Reactions, dislikes & read level | `GET/POST/DELETE /social/posts/{id}/reactions`, `POST/DELETE /social/posts/{id}/dislike`, `GET/PUT /social/settings/read-level` |
 | Timelines | `GET /social/timeline/public` (all public posts), `GET /social/timeline/home` (Following: followed accounts + own posts only), `GET /social/timeline/friends` (mutual follows); all take `mode=ranked\|latest\|trending`, `limit`, `before_id` |
+| Federated timeline | `GET /social/timeline/federated` and, without auth, `GET /social/timeline/federated/feed`: public posts received from peered servers, newest first; `limit`, `cursor` (from `next_cursor`), `include_replies`, `origin` ([FEDERATION.md](FEDERATION.md#subscriptions-and-the-federated-timeline)) |
 | Feed & analytics | `GET /social/timeline/public/feed?mode=ranked\|latest\|trending`, `GET /social/hashtags/{hashtag}/feed`, `GET /social/posts/{id}/analytics`, `GET /social/user/{id}/analytics`, `GET /social/user/{id}/analytics/revenue` |
 | Direct messages | `GET/POST /social/dm/conversations`, `POST /social/dm/conversations/group`, `GET/POST /social/dm/conversations/{id}/messages`, participants/role/ownership routes, `POST /social/dm/messages/{id}/unlock`, `GET/POST/DELETE /social/dm/messages/{id}/reactions` |
 | Treasury & monetization | `GET/PUT /admin/billing/treasury/settings`, `GET /admin/billing/treasury/balance`, `GET /admin/billing/treasury/revenue`, `PUT /admin/users/{id}/monetization`, `GET /admin/monetization/accounts\|payouts\|analytics\|events`, `POST /admin/monetization/payout/trigger`, `GET /social/monetization/me`, `GET /social/monetization/me/score` |
+
+**Blocks and DMs** ([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md)
+section 2). A block (`POST /social/block/{id}`) stops the blocked user from
+starting a 1:1 conversation with the user who blocked them, and from sending in
+one they already share (plaintext or encrypted); they can still read it. In a
+group, someone who has blocked the creator or the inviter isn't added, and
+blocks among members don't stop anyone sending. A guest starts a 1:1 DM only
+with someone whose `dms.guests` is `allow`, and can be added to a group DM but
+can't create one (`403 GuestNotAllowed`). Each refusal of a conversation or a
+message is the same `403 ConversationAccessDenied`.
+
+**Call and DM rules.** `GET /calls/policy` and `PUT /calls/policy` (any subset
+of the fields) read and set the signed-in user's own rules, guests included:
+
+```json
+{
+    "from": "everyone",          // everyone | accounts | contacts: who may ring me
+    "anonymous": "allow",        // allow | block: guests may ring me
+    "countries_mode": "off",     // off | deny | allow
+    "countries": [],             // ISO 3166-1 alpha-2, at most 250
+    "in_call": "mutuals",        // mutuals | busy: who sees I'm in a call
+    "dms": {"guests": "allow"}   // allow | block: guests may start a DM with me
+}
+```
+
+`dms.guests` is checked now; the call rules are checked when calls are rung
+(C1c and C1d).
 
 Deleted or expired posts return **HTTP 410 Gone** with a structured
 `post_gone` payload (reason, message, `deleted_at`, `author_username`); see
@@ -1153,6 +1232,102 @@ through the allow-list. Search and per-item organizable metadata are strictly
 per-account scoped.
 
 ---
+
+## Call Endpoints
+
+Audio and video calls ([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md)).
+A call belongs to a conversation and is rung to its other members' devices
+over `/ws/events`. The media goes through the arisrv relay beside the instance
+(`relay_url`), end-to-end encrypted by the clients; TX.WTF only rings, and
+signs a short-lived token for each member who accepts.
+
+| Route | Does |
+|---|---|
+| `POST /calls {conversation_id, video}` | Starts a call and rings the conversation's other members; a live call there is returned as it is (`created: false`). `403 CallUnavailable` when refused as a whole, whatever the reason |
+| `GET /calls?live=1` | The caller's live calls (without `live`, its recent ones) |
+| `GET /calls/{id}` | A call the caller is a member of (`404` otherwise) |
+| `POST /calls/{id}/accept {device_key, media}` | Accepts on this device: `{call, token, relay_url, expires}`. `device_key` is the device's key for the relay (libcvc `relay-device-key`), `media` `audio` or `video`. `409 CallFull` past `calls.max_members` |
+| `POST /calls/{id}/decline` | Declines on every device |
+| `POST /calls/{id}/leave` | Leaves; the call ends when fewer than two members are left in it |
+| `POST /calls/{id}/token {device_key}` | A new token for a member still in the call |
+| `GET /calls/keys` | The call-signing public keys, a JWK Set. No login |
+| `GET /calls/config` | `{enabled, allow_anonymous, relay_url, max_members}`. No login; `/social/site-info` carries the same as `calls` |
+| `GET/PUT /calls/policy` | The user's own call and DM rules (see above) |
+
+A call is `ringing` until someone other than the caller accepts, then
+`active`, then `ended` with a reason: `hangup`, `no_answer`, `declined` or
+`failed`. A conversation has at most one live call: `POST /calls` returns it
+to its creator and to members it rings or holds. A member who missed, declined
+or left a live group call (or was busy, or joined the group since) may join it
+later, if the check passes as if the call's creator rang them and the call
+isn't full: `POST /calls` rings them again, or they accept directly, and the
+others get `call.updated`. Anyone else gets `403 CallUnavailable`. A member is
+in a call on the device (session) that accepted: `/token` works only there,
+and an accept from another device is `409 CallBusy`. A member is `ringing`, `accepted`, `declined`, `missed` (no answer
+within `calls.ring_seconds`, 45), `left`, `busy` (already in another live call;
+not rung) or `refused` (not rung). Blocks either way between caller and member
+refuse the member; a 1:1 call with a refused member is `403 CallUnavailable`.
+
+Events (`category: call`), each on the member's own `events.user.<id>`:
+
+- `call.ringing`: `{call, conversation, from: {id, name, username, guest},
+  video, group, members, expires_in, blocked_present}`. `blocked_present` is
+  true when the member being rung has blocked someone in the call or rung for
+  it; warn them before they accept. A member is `{id, name, username, guest}`:
+  `name` is the display name and may be `null`, `username` is always set.
+- `call.updated`: `{call, state, members: [{id, name, username, guest, state}]}`.
+  One that adds a member (a late join: rung again, or accepting straight away)
+  also carries `blocked_present`, each recipient's own: whether they have
+  blocked someone in the call or rung for it, the newcomer included. So the
+  newcomer and anyone who blocked them are both warned; it never refuses.
+  Other updates leave it out.
+- `call.answered_elsewhere`: `{call, state, session}` to a member's devices
+  once the device on session `session` accepted or declined.
+- `call.ended`: `{call, reason}`.
+- `user.in_call`: `{user_id, username, in_call}` to a user's mutual follows
+  when they join or leave a call, if their `in_call` rule is `mutuals`. With
+  `busy`, nobody is told, and their status reads `busy` during the call.
+  `GET /user/{username}/status` carries `in_call` for a mutual (null otherwise).
+
+### Who gets rung
+
+At `POST /calls`, for each member the caller would ring, in order:
+
+1. calls are on (`calls.enabled`, and `calls.relay_url` set);
+2. a guest caller needs `calls.allow_anonymous`, and the member's `anonymous`
+   set to `allow` (a guest member isn't rung with `allow_anonymous` off);
+3. no block either way between caller and member;
+4. the member's `from`: `everyone`; `accounts` (no guests); `contacts` (mutual
+   follows, or someone the member has written to, plainly or encrypted, in a
+   1:1 conversation);
+5. the member's countries against the caller's country at that request:
+   under `deny` a listed country is refused, under `allow` anything unlisted
+   is, unknown (`ZZ`) included. The country is never stored with the call.
+
+A member who fails is `refused` and never rung. A 1:1 call with a refused
+member is `403 CallUnavailable`, the same whatever the reason; a group call
+goes ahead without them if anyone is left to ring. Starting calls is limited
+per user: 10 a minute for an account and 3 for a guest (`calls_start`), on
+top of the per-address tiers.
+
+### Calls and guest settings (admin)
+
+`GET /admin/calls/settings` (`CallSettingsGet`) and `PUT
+/admin/calls/settings` (`CallSettingsSet`, any subset by name):
+
+| Setting | Default | |
+|---|---|---|
+| `calls.enabled` | true | Calls at all |
+| `calls.allow_anonymous` | true | Guests may start calls and be rung |
+| `calls.max_members` | 8 | 2 to 8 (libcvc's limit) |
+| `calls.ring_seconds` | 45 | |
+| `calls.relay_url` | none | The arisrv beside this instance (`ws://` or `wss://`); empty turns calls off |
+| `calls.history_days` | 90 | Ended calls older than this are deleted |
+| `guests.enabled` | true | Guest sign-in at all |
+| `guests.offer_merge_on_signin` | true | |
+| `guests.idle_days` | 30 | |
+
+An unknown name or a bad value is `400`, and nothing is stored.
 
 ## Error Responses
 

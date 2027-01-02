@@ -900,6 +900,7 @@ class TestEventTypes:
             EventCategory.ADMIN: "admin.",
             EventCategory.STREAM: "stream.",
             EventCategory.SOCIAL: "social.",
+            EventCategory.CALL: "call.",
         }
 
         for event_type in EventType:

@@ -722,6 +722,10 @@ class TestRequestLogging(unittest.IsolatedAsyncioTestCase):
                 response = await ac.get("/user/info")
                 # This should return 403 (no auth), but still get logged
 
+            # Rows are written in batches (txwtf.core.request_log); write them
+            # before reading.
+            await self._app._request_log_writer.flush()
+
             # Check that request was logged
             async with get_session(engine) as session:
                 from sqlmodel import select

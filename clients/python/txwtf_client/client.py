@@ -166,9 +166,15 @@ class TxwtfClient:
             timeout: HTTP timeout in seconds, an ``httpx.Timeout``, or None
                    for no timeout. Defaults to httpx's 5 seconds.
         """
+        from txwtf_client import __version__
+
         self.base_url: str = base_url.rstrip("/")
+        # Names the SDK to the server, whose traffic series count clients by
+        # family (txwtf.core.traffic.client_family).
         self.client: httpx.AsyncClient = httpx.AsyncClient(
-            base_url=self.base_url, timeout=timeout
+            base_url=self.base_url,
+            timeout=timeout,
+            headers={"User-Agent": f"txwtf-client/{__version__}"},
         )
         self.token: Optional[str] = token
         self.user: UserAPI = UserAPI(self)
@@ -182,6 +188,7 @@ class TxwtfClient:
         self.loan: LoanAPI = LoanAPI(self)
         self.stats: StatsAPI = StatsAPI(self)
         self.retention: RetentionAPI = RetentionAPI(self)
+        self.traffic: TrafficAPI = TrafficAPI(self)
         self.streams: StreamAPI = StreamAPI(self)
         self.notifications: NotificationAPI = NotificationAPI(self)
         self.social: SocialAPI = SocialAPI(self)
@@ -197,6 +204,8 @@ class TxwtfClient:
         self.admin_federation: "AdminFederationAPI" = AdminFederationAPI(self)
         self.monetization: "MonetizationAPI" = MonetizationAPI(self)
         self.admin_mail: "AdminMailAPI" = AdminMailAPI(self)
+        self.guest: "GuestAPI" = GuestAPI(self)
+        self.calls: "CallsAPI" = CallsAPI(self)
         self.ws: WebSocketClient = WebSocketClient(self)
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -345,17 +354,25 @@ class UserAPI:
         return await self.client.request("POST", "/user/register", json=json_data)
 
     async def login(
-        self, username: str, password: str, expire_delta: Optional[int] = None
+        self,
+        username: str,
+        password: str,
+        expire_delta: Optional[int] = None,
+        guest_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Logs in a user.
+        Logs in a user. ``guest_token``: the session token of a guest this
+        client was signed in as; the response may then offer ``guest_merge``
+        (see :meth:`GuestAPI.merge`).
         """
-        json_data = {
+        json_data: Dict[str, Any] = {
             "username": username,
             "password": password,
         }
         if expire_delta is not None:
             json_data["expire_delta"] = expire_delta
+        if guest_token is not None:
+            json_data["guest_token"] = guest_token
         return await self.client.request("POST", "/user/login", json=json_data)
 
     async def login_2fa(self, challenge: str, code: str) -> Dict[str, Any]:
@@ -1322,6 +1339,213 @@ class AuthAPI:
         )
 
 
+class GuestAPI:
+    """Guest accounts: sign in with an Ed25519 device key, no password.
+
+    The SDK carries no crypto library, so the caller signs: pass the device
+    public key and a function that signs bytes with its private key. The
+    signed bytes are :meth:`signed_message` of this instance's base URL (its
+    ``https://<home domain>``, the OIDC issuer) and the challenge::
+
+        key = Ed25519PrivateKey.generate()  # kept by the client
+        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        await client.guest.sign_in(public, key.sign, "https://tx.wtf")
+    """
+
+    CONTEXT = b"txwtf-guest-v1\0"
+
+    def __init__(self, client: TxwtfClient):
+        self.client: TxwtfClient = client
+
+    @staticmethod
+    def b64url(data: bytes) -> str:
+        import base64
+
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    @classmethod
+    def signed_message(cls, instance_url: str, challenge: str) -> bytes:
+        """The bytes a guest signs: context, base URL, NUL, the challenge."""
+        return (
+            cls.CONTEXT
+            + instance_url.encode("utf-8")
+            + b"\0"
+            + challenge.encode("ascii")
+        )
+
+    async def challenge(self) -> Dict[str, Any]:
+        """``{challenge, expires_in}``: single use, good for 60 seconds."""
+        return await self.client.request("POST", "/guest/challenge")
+
+    async def login(
+        self,
+        device_key: str,
+        challenge: str,
+        signature: str,
+        expire_delta: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Sign in with a signed challenge (both base64url). Returns a login
+        response, as :meth:`UserAPI.login` does."""
+        body: Dict[str, Any] = {
+            "device_key": device_key,
+            "challenge": challenge,
+            "signature": signature,
+        }
+        if expire_delta is not None:
+            body["expire_delta"] = expire_delta
+        return await self.client.request("POST", "/guest/login", json=body)
+
+    async def sign_in(
+        self,
+        device_key: bytes,
+        sign: Callable[[bytes], Any],
+        instance_url: Optional[str] = None,
+        expire_delta: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fetch a challenge, sign it with ``sign`` and sign in; the token is
+        set on the client. ``instance_url`` defaults to the client's base URL;
+        pass the instance's own when the client reaches it by another."""
+        issued = await self.challenge()
+        message = self.signed_message(
+            instance_url or self.client.base_url, issued["challenge"]
+        )
+        signature = sign(message)
+        if asyncio.iscoroutine(signature) or isinstance(signature, asyncio.Future):
+            signature = await signature
+        response = await self.login(
+            self.b64url(device_key),
+            issued["challenge"],
+            self.b64url(signature),
+            expire_delta,
+        )
+        if "token" in response:
+            self.client.set_token(response["token"])
+        return response
+
+    async def login_hub(
+        self, client_id: str, expire_delta: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """For a hub's service account (``GuestLoginAsHub``): a session for the
+        guest keyed by the hub client ``client_id``. The client's own token is
+        left as it is."""
+        body: Dict[str, Any] = {"client_id": client_id}
+        if expire_delta is not None:
+            body["expire_delta"] = expire_delta
+        return await self.client.request("POST", "/guest/login/hub", json=body)
+
+    async def merge(
+        self, guest_token: str, challenge: str, signature: str
+    ) -> Dict[str, Any]:
+        """Under an account's session: move the guest whose live session
+        ``guest_token`` is into the account. The guest's device signs a fresh
+        challenge (base64url), as for :meth:`login`. Returns what moved."""
+        return await self.client.request(
+            "POST",
+            "/guest/merge",
+            json={
+                "guest_token": guest_token,
+                "challenge": challenge,
+                "signature": signature,
+            },
+        )
+
+    async def merge_signed(
+        self,
+        guest_token: str,
+        sign: Callable[[bytes], Any],
+        instance_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """:meth:`merge`, fetching and signing the challenge with ``sign`` (the
+        guest device's private key)."""
+        issued = await self.challenge()
+        signature = sign(
+            self.signed_message(
+                instance_url or self.client.base_url, issued["challenge"]
+            )
+        )
+        if asyncio.iscoroutine(signature) or isinstance(signature, asyncio.Future):
+            signature = await signature
+        return await self.merge(
+            guest_token, issued["challenge"], self.b64url(signature)
+        )
+
+
+class CallsAPI:
+    """Calls: ring a conversation, answer, and get relay tokens.
+
+    The media goes through the relay beside the instance (``relay_url``), end
+    to end encrypted by the client; the token from :meth:`accept` or
+    :meth:`token` admits this device to the call's room there. Ringing and
+    the rest arrive as ``call.*`` events on the user's ``events.user.<id>``.
+    """
+
+    def __init__(self, client: TxwtfClient):
+        self.client: TxwtfClient = client
+
+    async def config(self) -> Dict[str, Any]:
+        """``{enabled, allow_anonymous, relay_url, max_members}``; no login."""
+        return await self.client.request("GET", "/calls/config")
+
+    async def keys(self) -> Dict[str, Any]:
+        """The call-signing public keys, a JWK Set; no login."""
+        return await self.client.request("GET", "/calls/keys")
+
+    async def start(self, conversation_id: int, video: bool = False) -> Dict[str, Any]:
+        """Start a call in a conversation (or get its live one) and ring it."""
+        return await self.client.request(
+            "POST", "/calls", json={"conversation_id": conversation_id, "video": video}
+        )
+
+    async def list(self, live: bool = False, limit: int = 50) -> Dict[str, Any]:
+        """``{calls: [...]}``: live ones, or the most recent."""
+        params: Dict[str, Any] = {"limit": limit}
+        if live:
+            params["live"] = 1
+        return await self.client.request("GET", "/calls", params=params)
+
+    async def get(self, call_id: str) -> Dict[str, Any]:
+        return await self.client.request("GET", f"/calls/{quote(call_id)}")
+
+    async def accept(
+        self, call_id: str, device_key: str, media: str = "audio"
+    ) -> Dict[str, Any]:
+        """Accept on this device: ``{call, token, relay_url, expires}``.
+        ``device_key`` is the device's key for the relay, base64url."""
+        return await self.client.request(
+            "POST",
+            f"/calls/{quote(call_id)}/accept",
+            json={"device_key": device_key, "media": media},
+        )
+
+    async def decline(self, call_id: str) -> Dict[str, Any]:
+        return await self.client.request("POST", f"/calls/{quote(call_id)}/decline")
+
+    async def leave(self, call_id: str) -> Dict[str, Any]:
+        return await self.client.request("POST", f"/calls/{quote(call_id)}/leave")
+
+    async def token(
+        self, call_id: str, device_key: str, media: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """A new token for a call this user is still in."""
+        body: Dict[str, Any] = {"device_key": device_key}
+        if media is not None:
+            body["media"] = media
+        return await self.client.request(
+            "POST", f"/calls/{quote(call_id)}/token", json=body
+        )
+
+    async def policy(self) -> Dict[str, Any]:
+        """This user's call and DM rules."""
+        return await self.client.request("GET", "/calls/policy")
+
+    async def set_policy(self, **changes: Any) -> Dict[str, Any]:
+        """Set any of ``from`` (pass ``from_``), ``anonymous``,
+        ``countries_mode``, ``countries``, ``in_call`` and ``dms``."""
+        if "from_" in changes:
+            changes["from"] = changes.pop("from_")
+        return await self.client.request("PUT", "/calls/policy", json=changes)
+
+
 class SiteAPI:
     def __init__(self, client: TxwtfClient):
         self.client: TxwtfClient = client
@@ -1613,8 +1837,8 @@ class SiteAPI:
         Gets all background settings.
 
         Returns:
-            Dictionary with keys: mode, webgl_type, attachment_id,
-            attachment_fit, attachment_url
+            Dictionary with keys: mode, attachment_id, attachment_fit,
+            attachment_url, video_ids, videos_fit, videos_cycle
         """
         return await self.client.request("GET", "/site/background")
 
@@ -1623,7 +1847,7 @@ class SiteAPI:
         Gets the background mode.
 
         Returns:
-            One of 'webgl', 'attachment', or 'theme'
+            One of 'theme', 'attachment', or 'videos'
         """
         return await self.client.request("GET", "/site/background/mode")
 
@@ -1632,36 +1856,13 @@ class SiteAPI:
         Sets the background mode.
 
         Args:
-            mode: One of 'webgl', 'attachment', or 'theme'
+            mode: One of 'theme', 'attachment', or 'videos'
 
         Returns:
             Response with url field containing the mode
         """
         return await self.client.request(
             "PUT", "/site/background/mode", json={"mode": mode}
-        )
-
-    async def get_background_webgl_type(self) -> str:
-        """
-        Gets the WebGL background type.
-
-        Returns:
-            WebGL type string (e.g., 'earth')
-        """
-        return await self.client.request("GET", "/site/background/webgl/type")
-
-    async def set_background_webgl_type(self, webgl_type: str) -> Dict[str, Any]:
-        """
-        Sets the WebGL background type.
-
-        Args:
-            webgl_type: WebGL type string (e.g., 'earth')
-
-        Returns:
-            Response with url field containing the type
-        """
-        return await self.client.request(
-            "PUT", "/site/background/webgl/type", json={"type": webgl_type}
         )
 
     async def get_background_attachment_id(self) -> Optional[int]:
@@ -2279,6 +2480,141 @@ class StatsAPI:
         )
 
 
+class TrafficAPI:
+    """Traffic analytics admin API (/admin/traffic/).
+
+    live, series and top require StatsTrafficView; the country policy needs
+    TrafficCountryPolicyGet and TrafficCountryPolicySet. public needs no login;
+    its settings need TrafficPublicStatsGet and TrafficPublicStatsSet.
+    """
+
+    def __init__(self, client: "TxwtfClient"):
+        self.client = client
+
+    async def live(self) -> Dict[str, Any]:
+        """
+        The last complete minute of traffic, summed across nodes.
+
+        Returns:
+            Rates per second, requests by status class, latency (average,
+            peak, p50, p95, p99), logins, refusals, WebSocket sessions,
+            requests by client family, live connections (total and per node)
+            and logged-in sessions.
+        """
+        return await self.client.request("GET", "/admin/traffic/live")
+
+    async def series(
+        self,
+        name: str,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        step: str = "auto",
+        labels: Optional[Dict[str, str]] = None,
+        group_by: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        One traffic series over a range, summed across nodes.
+
+        Args:
+            name: Series name (requests, requests.geo, clients, logins,
+                refusals, ws.sessions, ws.messages, bytes.in, bytes.out,
+                latency_ms, federation.activities, sessions.active,
+                federation.peers.live, connections.live)
+            start: ISO 8601 start (default an hour before end)
+            end: ISO 8601 end (default now)
+            step: 10s, 1m, 1h, 1d, or auto (the tier that fits the range;
+                at most 5000 points)
+            labels: Keep only points with these label values
+            group_by: Labels to keep apart; the others are summed
+
+        Returns:
+            {name, kind, step, start, end, points: [{t, labels, value,
+            count, sum, min, max}]}; latency_ms points add p50, p95, p99
+            and hist, and a connections.live point's max is its peak.
+        """
+        params: Dict[str, Any] = {"name": name, "step": step}
+        if start is not None:
+            params["from"] = start
+        if end is not None:
+            params["to"] = end
+        if labels:
+            params["labels"] = ",".join(f"{k}={v}" for k, v in labels.items())
+        if group_by:
+            params["group_by"] = ",".join(group_by)
+        return await self.client.request("GET", "/admin/traffic/series", params=params)
+
+    async def top(
+        self,
+        by: str,
+        hours: int = 24,
+        limit: int = 10,
+        labels: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        The label values with the most events over the last hours.
+
+        Args:
+            by: group, country, region, client, status_class, refusal_reason or
+                login_method
+            hours: How far back to look (default 24)
+            limit: How many entries (default 10, at most 100)
+            labels: Count only events with these values of the ranked
+                series' other labels (e.g. {"country": "US"} for region)
+
+        Returns:
+            {by, hours, start, end, total, entries: [{value, count, share}]}
+        """
+        params: Dict[str, Any] = {"by": by, "hours": hours, "limit": limit}
+        if labels:
+            params["labels"] = ",".join(f"{k}={v}" for k, v in labels.items())
+        return await self.client.request("GET", "/admin/traffic/top", params=params)
+
+    async def get_country_policy(self) -> Dict[str, Any]:
+        """The country deny/allow policy."""
+        return await self.client.request("GET", "/admin/traffic/country-policy")
+
+    async def set_country_policy(self, **policy: Any) -> Dict[str, Any]:
+        """
+        Replace the country deny/allow policy.
+
+        Args:
+            mode: off, deny or allow
+            countries: ISO 3166-1 alpha-2 codes
+            admit_unknown, exempt_federation, exempt_backchannel: bools
+            exempt_users: usernames of exempt accounts
+        """
+        return await self.client.request(
+            "PUT", "/admin/traffic/country-policy", json=policy
+        )
+
+    async def public(self) -> Dict[str, Any]:
+        """
+        The public traffic figures (/stats/public); no login needed.
+
+        Returns:
+            {generated_at, cache_seconds, sections, rates, live, countries,
+            daily}; a hidden section is None. Raises a 404 error when an
+            admin has turned them off.
+        """
+        return await self.client.request("GET", "/stats/public")
+
+    async def get_public_config(self) -> Dict[str, Any]:
+        """What /stats/public shows (needs TrafficPublicStatsGet)."""
+        return await self.client.request("GET", "/admin/traffic/public")
+
+    async def set_public_config(self, **config: Any) -> Dict[str, Any]:
+        """
+        Replace what /stats/public shows (needs TrafficPublicStatsSet).
+
+        Args:
+            enabled: serve /stats/public at all
+            hidden_sections: rates, live, countries and/or daily
+            min_clients: distinct clients a country needs to be listed
+            max_countries: countries listed per window
+        """
+        return await self.client.request("PUT", "/admin/traffic/public", json=config)
+
+
 class RetentionAPI:
     """Data Retention API - manage data retention policies and export data."""
 
@@ -2755,6 +3091,37 @@ class SocialAPI:
             params["before_id"] = before_id
         return await self.client.request(
             "GET", "/social/timeline/public", params=params
+        )
+
+    async def get_federated_timeline(
+        self,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+        include_replies: bool = False,
+        origin: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Get the federated timeline: public posts received from peer servers.
+
+        Args:
+            limit: Maximum number of posts (default 50, at most 100)
+            cursor: ``next_cursor`` from the previous page
+            include_replies: Also list replies
+            origin: Only posts from this peer domain
+
+        Returns:
+            Dict with posts (each with origin_domain, actor, content,
+            content_html, url, ...), has_more, next_cursor
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        if include_replies:
+            params["include_replies"] = "true"
+        if origin:
+            params["origin"] = origin
+        return await self.client.request(
+            "GET", "/social/timeline/federated", params=params
         )
 
     async def get_friends_timeline(
@@ -3399,11 +3766,27 @@ class SocialAPI:
         ``url`` returned by :meth:`upload_encrypted_file`). The caller is
         responsible for decrypting the returned ciphertext with the file key
         recovered from the E2EE message body.
+
+        A path, or a URL on the API server's own origin, is fetched with the
+        session token. Any other URL, such as the presigned object-storage
+        link a server on the S3 backend returns, is fetched without it: the
+        presigned URL carries its own authorization, S3 refuses a request
+        with two, and the session token must not go to another host.
         """
-        headers = {}
-        if self.client.token:
-            headers["Authorization"] = f"Bearer {self.client.token}"
-        response = await self.client.client.get(url, headers=headers)
+        target = httpx.URL(url)
+        api = self.client.client.base_url
+        if target.is_absolute_url and (
+            target.scheme,
+            target.host,
+            target.port,
+        ) != (api.scheme, api.host, api.port):
+            async with httpx.AsyncClient(timeout=self.client.client.timeout) as storage:
+                response = await storage.get(url)
+        else:
+            headers = {}
+            if self.client.token:
+                headers["Authorization"] = f"Bearer {self.client.token}"
+            response = await self.client.client.get(url, headers=headers)
         response.raise_for_status()
         return response.content
 
@@ -5725,12 +6108,20 @@ class E2EEAPI:
     bots can drive the zero-knowledge key directory, passphrase-wrapped key
     backup, encrypted direct messages, and cross-domain (federated) encrypted
     DMs. The heavy client-side crypto (X3DH / Double Ratchet / Argon2id backup)
-    lives in ``txwtf/static/js/e2ee.js``; this client transports the resulting
+    lives in txwtf-spa's ``web/js/e2ee.js`` (cy-pca/txwtf-spa); this client transports the resulting
     opaque public keys and ciphertext only — it never derives a private key.
     """
 
     def __init__(self, client: TxwtfClient):
         self.client: TxwtfClient = client
+
+    @staticmethod
+    def _device(device_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """``device_id`` as the query parameter the DM calls take.
+
+        None is device 1's view, as for single-device clients.
+        """
+        return {"device_id": int(device_id)} if device_id is not None else None
 
     # -- Key directory ----------------------------------------------------
 
@@ -5790,6 +6181,14 @@ class E2EEAPI:
         """Fetch a local user's X3DH prekey bundle (consumes one one-time prekey)."""
         return await self.client.request("GET", f"/e2ee/keys/{username}")
 
+    async def get_identity_keys(self, user_id: int) -> Dict[str, Any]:
+        """Return a local user's published identity keys by user id.
+
+        No prekeys and no OPK consumption: for checking that an X3DH
+        initiator's identity is the sender's published one.
+        """
+        return await self.client.request("GET", f"/e2ee/keys/identity/{int(user_id)}")
+
     # -- Passphrase-wrapped private-key backup ----------------------------
 
     async def put_backup(
@@ -5804,7 +6203,8 @@ class E2EEAPI:
         """Store the caller's passphrase-wrapped private-key backup blob.
 
         The server holds only opaque ciphertext + public KDF params; it can
-        never derive the key.
+        never derive the key. ``version`` is the blob's format: 1 (identity
+        and SPK) or 2 (account key and box key, multi-device).
         """
         body: Dict[str, Any] = {
             "ciphertext": ciphertext,
@@ -5826,10 +6226,14 @@ class E2EEAPI:
 
     # -- Encrypted direct messages (local) --------------------------------
 
-    async def encrypt_conversation(self, conversation_id: int) -> Dict[str, Any]:
+    async def encrypt_conversation(
+        self, conversation_id: int, device_id: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Cut a conversation over to end-to-end-encrypted mode (idempotent)."""
         return await self.client.request(
-            "POST", f"/e2ee/dm/conversations/{conversation_id}/encrypt"
+            "POST",
+            f"/e2ee/dm/conversations/{conversation_id}/encrypt",
+            params=self._device(device_id),
         )
 
     async def send_message(
@@ -5841,6 +6245,8 @@ class E2EEAPI:
         envelope: Optional[str] = None,
         price_scrip: Optional[Union[str, Decimal]] = None,
         expires_in: Optional[int] = None,
+        device_id: Optional[int] = None,
+        unreachable: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         """Send an end-to-end-encrypted direct message.
 
@@ -5850,11 +6256,21 @@ class E2EEAPI:
             ciphertext: Opaque client-encrypted message body.
             recipient_keys: One entry per other participant:
                 ``{"recipient": id|username, "wrapped_key": b64,
-                "header": b64}``.
+                "header": b64}``. For ``dr-v2``, one per device, with
+                ``device_id`` and ``algorithm`` (``dr-v2``, or ``dr-v1`` plus
+                ``envelope`` for a v1 device 1), including the sender's own
+                other devices.
             algorithm: Ratchet algorithm tag (default ``dr-v1``).
             envelope: Optional opaque envelope blob.
             price_scrip: Optional paid-content price (gates wrapped-key release).
             expires_in: Optional disappearing-message TTL in seconds.
+            device_id: The sending device; required for ``dr-v2``.
+            unreachable: ``dr-v2`` only: participants with no ``dr-v2``
+                device who get no key.
+
+        A ``dr-v2`` send whose keys don't cover the devices raises
+        ``httpx.HTTPStatusError`` with 409; its JSON body has ``missing``
+        and ``extra``.
         """
         body: Dict[str, Any] = {
             "ciphertext": ciphertext,
@@ -5867,8 +6283,13 @@ class E2EEAPI:
             body["price_scrip"] = str(price_scrip)
         if expires_in is not None:
             body["expires_in"] = int(expires_in)
+        if unreachable is not None:
+            body["unreachable"] = [int(u) for u in unreachable]
         return await self.client.request(
-            "POST", f"/e2ee/dm/conversations/{conversation_id}/messages", json=body
+            "POST",
+            f"/e2ee/dm/conversations/{conversation_id}/messages",
+            json=body,
+            params=self._device(device_id),
         )
 
     async def send_group_message(
@@ -5880,6 +6301,7 @@ class E2EEAPI:
         envelope: Optional[str] = None,
         price_scrip: Optional[Union[str, Decimal]] = None,
         expires_in: Optional[int] = None,
+        device_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Send an end-to-end-encrypted group message (sender fan-out).
 
@@ -5898,6 +6320,7 @@ class E2EEAPI:
             envelope=envelope,
             price_scrip=price_scrip,
             expires_in=expires_in,
+            device_id=device_id,
         )
 
     async def list_messages(
@@ -5905,25 +6328,88 @@ class E2EEAPI:
         conversation_id: int,
         limit: int = 50,
         before_id: Optional[int] = None,
+        device_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """List encrypted messages (newest first) for the caller."""
+        """List encrypted messages (newest first) for the caller.
+
+        With ``device_id`` each message carries that device's key, and
+        ``for_other_device`` when only the caller's other devices have one.
+        """
         params: Dict[str, Any] = {"limit": limit}
         if before_id is not None:
             params["before_id"] = before_id
+        params.update(self._device(device_id) or {})
         return await self.client.request(
             "GET",
             f"/e2ee/dm/conversations/{conversation_id}/messages",
             params=params,
         )
 
-    async def get_message_key(self, message_id: int) -> Dict[str, Any]:
+    async def get_message_key(
+        self, message_id: int, device_id: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Return the caller's wrapped key + header for a message, if released."""
-        return await self.client.request("GET", f"/e2ee/dm/messages/{message_id}/key")
-
-    async def unlock_message(self, message_id: int) -> Dict[str, Any]:
-        """Pay to unlock a paid encrypted DM, releasing the caller's key."""
         return await self.client.request(
-            "POST", f"/e2ee/dm/messages/{message_id}/unlock"
+            "GET",
+            f"/e2ee/dm/messages/{message_id}/key",
+            params=self._device(device_id),
+        )
+
+    async def unlock_message(
+        self, message_id: int, device_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Pay to unlock a paid encrypted DM, releasing all the caller's keys.
+
+        The key returned is ``device_id``'s (device 1's when None).
+        """
+        return await self.client.request(
+            "POST",
+            f"/e2ee/dm/messages/{message_id}/unlock",
+            params=self._device(device_id),
+        )
+
+    async def mark_messages_read(
+        self,
+        conversation_id: int,
+        device_id: Optional[int] = None,
+        up_to_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Record read receipts for one device (device 1 when None).
+
+        Returns ``{"conversation_id", "device_id", "marked"}``.
+        """
+        body: Dict[str, Any] = {}
+        if up_to_id is not None:
+            body["up_to_id"] = int(up_to_id)
+        return await self.client.request(
+            "POST",
+            f"/e2ee/dm/conversations/{conversation_id}/read",
+            json=body,
+            params=self._device(device_id),
+        )
+
+    async def add_message_keys(
+        self,
+        keys: List[Dict[str, Any]],
+        device_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Add ``rewrap-v2`` keys for the caller's own devices.
+
+        Args:
+            keys: ``{"message_id": int, "device_id": int, "wrapped_key": b64,
+                "header": b64}`` entries: a message's content key boxed for
+                one of the caller's active ``dr-v2`` devices.
+            device_id: The device doing the re-wrapping, if it names itself.
+
+        Returns:
+            ``{"added": [...], "skipped": [...]}``; a device that already
+            has a key for a message is skipped.
+        """
+        return await self.client.request(
+            "POST",
+            "/e2ee/dm/messages/keys",
+            json={"keys": keys},
+            params=self._device(device_id),
         )
 
     # -- Cross-domain (federated) encrypted DMs ---------------------------
@@ -6409,6 +6895,14 @@ class AdminFederationAPI:
     async def probe_peer(self, domain: str) -> Dict[str, Any]:
         """Probe a peer's federation endpoint and record the outcome."""
         return await self.client.request("POST", f"{self._P}/peers/{domain}/probe")
+
+    async def subscribe_peer(self, domain: str) -> Dict[str, Any]:
+        """Send (or refresh) this server's feed subscription to a peer now."""
+        return await self.client.request("POST", f"{self._P}/peers/{domain}/subscribe")
+
+    async def sync_peer(self, domain: str) -> Dict[str, Any]:
+        """Subscribe to a peer and pull the public posts we are missing now."""
+        return await self.client.request("POST", f"{self._P}/peers/{domain}/sync")
 
     async def report_peer_abuse(self, domain: str, count: int = 1) -> Dict[str, Any]:
         """Record ``count`` abuse reports against a peer (lowers trust)."""

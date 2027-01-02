@@ -509,6 +509,12 @@ async def read_ciphertext(
     return await storage.retrieve(media_object.storage_key)
 
 
+async def open_ciphertext(storage, media_object: UserFile):
+    """Open an encrypted media object's ciphertext for streaming, ranged reads
+    (``StorageBackend.open_reader``)."""
+    return await storage.open_reader(media_object.storage_key)
+
+
 async def delete_object(
     session: AsyncSession,
     *,

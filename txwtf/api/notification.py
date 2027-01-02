@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from txwtf.core.db import get_session
 from txwtf.core.model import NotificationType
 from txwtf.core.notification import (
+    count_notifications,
     get_notifications,
     get_unviewed_count,
     mark_notification_viewed,
@@ -140,16 +141,14 @@ def get_notification_router(
                     offset=offset,
                 )
 
-                # Get total count and unviewed count
-                all_notifications = await get_notifications(
+                # Get total count (counted in the database, not by loading
+                # every notification) and unviewed count
+                total_count = await count_notifications(
                     session=session,
                     user_id=target_user_id,
                     viewed=viewed,
                     notification_type=notif_type,
-                    limit=10000,
-                    offset=0,
                 )
-                total_count = len(all_notifications)
 
                 unviewed_count = await get_unviewed_count(
                     session=session,

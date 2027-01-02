@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import time
-from typing import Any, Union, List, Dict, Optional
+from typing import Any, Union, List, Dict, Optional, Tuple
 from typing_extensions import Annotated
 from sqlmodel import select
 from sqlalchemy import func
@@ -16,7 +16,7 @@ from sqlalchemy import inspect as sa_inspect
 from decouple import config
 
 from fastapi import APIRouter, FastAPI, Body, Depends, HTTPException, Request, Header
-from fastapi import Response
+from fastapi import Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
@@ -26,8 +26,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 import txwtf.core
+import txwtf.cvc
 from txwtf.core.bank import Bank
-from txwtf.core.mkt import Market
+from txwtf.core.mkt import MARKET_FEE, Market
 from txwtf.core.loan import LoanService, InterestType, LoanStatus, LoanOfferStatus
 from txwtf.core import (
     gen_secret,
@@ -100,8 +101,6 @@ from txwtf.core import (
     set_system_timezone,
     get_background_mode,
     set_background_mode,
-    get_background_webgl_type,
-    set_background_webgl_type,
     get_background_attachment_id,
     set_background_attachment_id,
     get_background_attachment_fit,
@@ -121,6 +120,7 @@ from txwtf.core import (
     resolve_user_card_image_url,
     resolve_user_header_image_url,
     resolve_user_profile_bg_url,
+    remote_addr,
 )
 from txwtf.core.db import (
     get_engine,
@@ -134,11 +134,13 @@ from txwtf.core.defaults import (
     DEFAULT_JWT_ALGORITHM,
     CORS_ORIGINS,
     ACTIVITY_EXCLUDED_ENDPOINTS,
+    GUESTS_IDLE_JOB_INTERVAL_SECONDS,
     RETENTION_SWEEP_INTERVAL_SECONDS,
 )
 from txwtf.core.codes import ErrorCode, PermissionCode
 from txwtf.core.errors import (
     TXWTFError,
+    CountryRefusedError,
     AuthorizedSessionError,
     PermissionError,
     InviteError,
@@ -298,7 +300,13 @@ from txwtf.core.wallet.admin import (
 )
 from txwtf.core.wallet.fees import estimate_withdrawal_fee
 from txwtf.core.wallet import get_wallet_config
+from txwtf.api.country_policy import (
+    CountryPolicyMiddleware,
+    country_refused_handler,
+)
 from txwtf.api.ratelimit import RateLimitMiddleware
+from txwtf.api.guests import guest_merge_offer, guest_refused, guest_route_allowed
+from txwtf.core.call_presence import in_call_for_viewer
 from txwtf.core.retention import (
     RETENTION_DATA_TYPES,
     get_retention_setting,
@@ -475,17 +483,30 @@ class JWTBearer(HTTPBearer):
             )
 
         try:
-            return await self.verify_jwt(credentials.credentials)
+            payload = await self.verify_jwt(credentials.credentials)
         except TXWTFError as e:
             code, msg = e.args
             raise HTTPException(
                 status_code=401, detail="{} ({})".format(msg, code.name)
             )
+        # A guest (txwtf.core.guests) may use only the routes made for it;
+        # every account route refuses it.
+        if payload.get("guest") and not guest_route_allowed(
+            request.method, request.scope.get("path", "")
+        ):
+            raise guest_refused()
+        # The request log (RequestLoggingMiddleware) reads the user from the
+        # scope, which the router shares with the middleware.
+        request.scope["user_id"] = payload.get("user_id")
+        return payload
 
     async def verify_jwt(self, jwtoken: str):
         payload = decode_jwt(self._jwt_secret, self._jwt_algorithm, jwtoken)
         async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
-            await authorized_session_verify(session, payload["uuid"], self._jwt_secret)
+            user = await authorized_session_verify(
+                session, payload["uuid"], self._jwt_secret
+            )
+        payload["guest"] = bool(user is not None and user.is_guest)
         return payload
 
 
@@ -517,11 +538,17 @@ class JWTBearerOptional(JWTBearer):
             return None
 
         try:
-            return await self.verify_jwt(credentials.credentials)
+            payload = await self.verify_jwt(credentials.credentials)
         except TXWTFError:
             return None
         except Exception:
             return None
+        # A guest is anonymous on a route that isn't made for guests.
+        if payload.get("guest") and not guest_route_allowed(
+            request.method, request.scope.get("path", "")
+        ):
+            return None
+        return payload
 
 
 class FrontendNoCacheMiddleware:
@@ -551,7 +578,7 @@ class FrontendNoCacheMiddleware:
     """
 
     _PREFIXES = ("/static/js/", "/static/css/", "/app/")
-    _EXACT = ("/app", "/")
+    _EXACT = ("/app", "/", "/static/config.json")
 
     def __init__(self, app):
         self.app = app
@@ -582,79 +609,151 @@ class FrontendNoCacheMiddleware:
 
 
 class RequestLoggingMiddleware:
-    """Middleware to log API requests for statistics."""
+    """Middleware to log API requests and WebSocket sessions for statistics.
 
-    def __init__(self, app, engine: AsyncEngine):
+    Rows go to a :class:`txwtf.core.request_log.RequestLogWriter`, which writes
+    them in batches, so logging costs a list append on the request path. Each
+    row has the client's real address (the rate limiter's trusted-proxy rule,
+    not the proxy's), its country (a cached GeoIP lookup; country only), the
+    request and response sizes, and the user when a bearer token named one.
+    A WebSocket session is one row, method ``WS``, with its duration as the
+    response time and 101 (accepted) or 403 (refused) as its status.
+    """
+
+    def __init__(self, app, engine: AsyncEngine, writer=None):
         self.app = app
         self.engine = engine
+        self.writer = writer
+
+    @staticmethod
+    def _header(scope, name: bytes) -> Optional[str]:
+        for key, value in scope.get("headers") or ():
+            if key == name:
+                return value.decode("latin-1")
+        return None
+
+    def _client(self, scope) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        from txwtf.core import geo
+        from txwtf.core.ratelimit import client_identity
+        from txwtf.core.request_log import client_region
+
+        peer = (scope.get("client") or (None,))[0]
+        addr = client_identity(peer, self._header(scope, b"x-forwarded-for"))
+        if addr == "unknown":
+            return None, None, None
+        try:
+            country = geo.country_code(addr)
+        except Exception:
+            country = None
+        return addr[:256], country, client_region(addr)
+
+    def _record(self, scope, **fields) -> None:
+        if self.writer is None:
+            return
+        from txwtf.core import country_policy as cp
+        from txwtf.core.request_log import connection_tls
+
+        path = scope.get("path", "") or ""
+        addr, country, region = self._client(scope)
+        user_agent = self._header(scope, b"user-agent")
+        referrer = self._header(scope, b"referer")
+        # The matched route's path template, for the traffic series' group
+        # label (scope["route"] is set by the router; absent when nothing
+        # matched or the request was refused before routing).
+        route = getattr(scope.get("route"), "path", None)
+        # A login the country policy refused is raised inside the login and
+        # answered with a 403 here, not by the policy's middleware.
+        if (
+            "_refusal" not in fields
+            and scope.get(cp.SCOPE_REFUSED)
+            and not scope.get(cp.SCOPE_EXEMPT)
+            and fields.get("status_code") == 403
+        ):
+            fields["_refusal"] = "country"
+        self.writer.record(
+            _route=route if isinstance(route, str) else None,
+            _region=region,
+            _tls=connection_tls(scope),
+            endpoint=path[:256] or None,
+            user_id=scope.get("user_id"),
+            user_agent=user_agent[:512] if user_agent else None,
+            referrer=referrer[:512] if referrer else None,
+            remote_addr=addr,
+            geo_country_code=country,
+            **fields,
+        )
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        kind = scope["type"]
+        if kind not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "") or ""
+        # Static files and the root page aren't API traffic.
+        if path.startswith("/static") or path == "/":
             await self.app(scope, receive, send)
             return
 
         import time
 
         start_time = time.time()
-
-        # Create a new Request to extract info
-        request = Request(scope, receive, send)
-
-        # Track response status code
-        status_code = 200
+        status_code = 101 if kind == "websocket" else 200
         response_size = 0
+        request_size = 0
+
+        async def receive_wrapper():
+            nonlocal request_size
+            message = await receive()
+            if message["type"] == "http.request":
+                request_size += len(message.get("body", b"") or b"")
+            elif message["type"] == "websocket.receive":
+                request_size += len(
+                    message.get("bytes") or (message.get("text") or "").encode()
+                )
+            return message
 
         async def send_wrapper(message):
             nonlocal status_code, response_size
-            if message["type"] == "http.response.start":
+            mtype = message["type"]
+            if mtype == "http.response.start":
                 status_code = message.get("status", 200)
-            elif message["type"] == "http.response.body":
-                body = message.get("body", b"")
-                if body:
-                    response_size += len(body)
+            elif mtype == "http.response.body":
+                response_size += len(message.get("body", b"") or b"")
+            elif mtype == "websocket.send":
+                response_size += len(
+                    message.get("bytes") or (message.get("text") or "").encode()
+                )
+            elif mtype == "websocket.accept":
+                accepted["seen"] = True
+                if traffic is not None:
+                    traffic.ws_opened()
+            elif mtype == "websocket.close" and not accepted["seen"]:
+                # Closed before (or instead of) being accepted: refused.
+                status_code = 403
             await send(message)
 
+        accepted = {"seen": False}
+        traffic = getattr(self.writer, "traffic", None)
         try:
-            await self.app(scope, receive, send_wrapper)
+            await self.app(scope, receive_wrapper, send_wrapper)
         finally:
-            # Calculate response time
-            response_time_ms = (time.time() - start_time) * 1000
-
-            # Get user_id from scope if available (set by JWT auth)
-            user_id = scope.get("user_id", None)
-
-            # Skip logging for static files and health checks
-            path = scope.get("path", "")
-            if not path.startswith("/static") and path != "/":
-                # Log the request asynchronously
-                try:
-                    async with get_session(
-                        self.engine, user_id=SYSTEM_USER_ID
-                    ) as session:
-                        log_entry = RequestLog(
-                            endpoint=path[:256] if path else None,
-                            method=scope.get("method", "GET"),
-                            status_code=status_code,
-                            response_time_ms=response_time_ms,
-                            user_id=user_id,
-                            response_size=response_size,
-                            user_agent=(
-                                request.headers.get("user-agent", "")[:512]
-                                if request.headers.get("user-agent")
-                                else None
-                            ),
-                            remote_addr=request.client.host if request.client else None,
-                            referrer=(
-                                request.headers.get("referer", "")[:512]
-                                if request.headers.get("referer")
-                                else None
-                            ),
-                        )
-                        session.add(log_entry)
-                        await session.commit()
-                except Exception as e:
-                    # Don't fail requests due to logging errors
-                    logger.warning(f"Failed to log request: {e}")
+            if accepted["seen"] and traffic is not None:
+                traffic.ws_closed()
+            try:
+                self._record(
+                    scope,
+                    method="WS" if kind == "websocket" else scope.get("method", "GET"),
+                    status_code=status_code,
+                    response_time_ms=(time.time() - start_time) * 1000,
+                    request_size=request_size,
+                    response_size=response_size,
+                )
+                if self.writer is not None and self.writer.write_through:
+                    await self.writer.flush()
+            except Exception as e:
+                # Don't fail requests due to logging errors
+                logger.warning(f"Failed to log request: {e}")
 
 
 class UserActivityMiddleware:
@@ -664,26 +763,21 @@ class UserActivityMiddleware:
         self.app = app
         self.engine = engine
         self.jwt_secret = jwt_secret
-        self._excluded_prefixes = None
 
     async def _get_excluded_prefixes(self) -> list:
-        """Get cached excluded endpoint prefixes."""
-        if self._excluded_prefixes is None:
-            try:
-                async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
-                    from txwtf.core import get_activity_excluded_endpoints
+        """The excluded endpoint prefixes. Settings are read from memory (LC2),
+        so this reads them each time and sees a change at once; it used to cache
+        them for the process's lifetime."""
+        try:
+            async with get_session(self.engine, user_id=SYSTEM_USER_ID) as session:
+                from txwtf.core import get_activity_excluded_endpoints
 
-                    self._excluded_prefixes = await get_activity_excluded_endpoints(
-                        session
-                    )
-            except Exception:
-                # Fallback to defaults
-                self._excluded_prefixes = [
-                    e.strip()
-                    for e in ACTIVITY_EXCLUDED_ENDPOINTS.split(",")
-                    if e.strip()
-                ]
-        return self._excluded_prefixes
+                return await get_activity_excluded_endpoints(session)
+        except Exception:
+            # Fallback to defaults
+            return [
+                e.strip() for e in ACTIVITY_EXCLUDED_ENDPOINTS.split(",") if e.strip()
+            ]
 
     def _is_excluded_path(self, path: str, excluded: list) -> bool:
         """Check if the path should be excluded from activity tracking."""
@@ -738,6 +832,11 @@ async def map_txwtf_errors(default_status_code=400, code_map=None):
         ErrorCode.DMMessageNotFound: 404,
         ErrorCode.ConversationNotFound: 404,
         ErrorCode.ConversationAccessDenied: 403,
+        ErrorCode.E2EEConversationBridged: 409,
+        ErrorCode.E2EEConversationEncrypted: 409,
+        ErrorCode.E2EEConversationHasGuest: 409,
+        # A guest on something only an account may do (CALLS_AND_GUESTS.md).
+        ErrorCode.GuestNotAllowed: 403,
         # Wallet errors
         ErrorCode.WalletUnsupportedOperation: 422,
     }
@@ -751,6 +850,9 @@ async def map_txwtf_errors(default_status_code=400, code_map=None):
 
     try:
         yield
+    except CountryRefusedError:
+        # Answered by country_refused_handler, with the country in the body.
+        raise
     except TXWTFError as e:
         code, msg = e.args
 
@@ -845,7 +947,11 @@ def get_user_router(
                 # response_model=User would otherwise serialize the new hash.
                 return _scrub_password(new_user)
 
-    def _login_response(user: User, token_payload: Dict[str, Any]) -> LoginResponse:
+    def _login_response(
+        user: User,
+        token_payload: Dict[str, Any],
+        guest_merge: Optional[Dict[str, Any]] = None,
+    ) -> LoginResponse:
         expires = datetime.fromtimestamp(token_payload["expires"])
         return LoginResponse(
             # LoginResponse.user is the table model, so without this every
@@ -855,6 +961,14 @@ def get_user_router(
             token=token_payload["token"],
             session_uuid=token_payload["uuid"],
             force_password_change=user.force_password_change or False,
+            guest_merge=guest_merge,
+        )
+
+    async def _merge_offer(guest_token: Optional[str], user: User):
+        # A guest the client was signed in as (txwtf.core.guests): what
+        # POST /guest/merge would move, when merging is offered.
+        return await guest_merge_offer(
+            engine, guest_token, jwt_secret, jwt_algorithm, user.id
         )
 
     @router.post(
@@ -894,7 +1008,9 @@ def get_user_router(
                 expires_in=token_payload["expires_in"],
                 method=token_payload.get("method", "email"),
             )
-        return _login_response(user, token_payload)
+        return _login_response(
+            user, token_payload, await _merge_offer(login.guest_token, user)
+        )
 
     @router.post(
         "/login/2fa",
@@ -923,7 +1039,9 @@ def get_user_router(
                     jwt_algorithm,
                     request_compat(request, user_agent),
                 )
-        return _login_response(user, token_payload)
+        return _login_response(
+            user, token_payload, await _merge_offer(body.guest_token, user)
+        )
 
     @router.post(
         "/login/oidc",
@@ -987,7 +1105,11 @@ def get_user_router(
         # closed by now, so blanking the detached object cannot reach the
         # database.
         user.password = ""
-        return _login_response(user, token_payload)
+        return _login_response(
+            user,
+            token_payload,
+            await _merge_offer(body.guest_token if body is not None else None, user),
+        )
 
     @router.post(
         "/logout",
@@ -1176,6 +1298,7 @@ def get_user_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                     emblems=[
                         UserEmblemInfo(
@@ -1452,6 +1575,7 @@ def get_user_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                     emblems=[
                         UserEmblemInfo(
@@ -1610,6 +1734,7 @@ def get_user_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                     emblems=[
                         UserEmblemInfo(
@@ -1657,6 +1782,7 @@ def get_user_router(
                     status=user.status or "offline",
                     manual_status=user.manual_status,
                     last_activity=user.last_activity,
+                    in_call=await in_call_for_viewer(session, user, user.id),
                 )
 
     @router.put(
@@ -1733,6 +1859,15 @@ def get_user_router(
                     status=public_status,
                     manual_status=None,  # Don't expose others' manual status
                     last_activity=None,  # Don't expose others' last activity
+                    # Only for a mutual follow, and only if the user lets
+                    # mutuals see it (CALLS_AND_GUESTS.md section 3).
+                    in_call=(
+                        None
+                        if public_status == "offline"
+                        else await in_call_for_viewer(
+                            session, user, token_payload["user_id"]
+                        )
+                    ),
                 )
 
     @router.post(
@@ -2008,6 +2143,7 @@ def get_group_router(
                     post_count=user.post_count,
                     status=user.status,
                     is_admin=user.is_admin,
+                    is_guest=bool(user.is_guest),
                     storage_limit=user.storage_limit,
                 )
 
@@ -2726,9 +2862,7 @@ def get_market_router(
         },
     )
 
-    # Hardcode fee as in tests
-    # TODO: set this somewhere from outside
-    fee = Decimal("0.001")
+    fee = MARKET_FEE
 
     @router.post(
         "/limit_order",
@@ -4467,8 +4601,8 @@ def get_site_router(
     async def get_all_background_settings() -> BackgroundSettingsResponse:
         """Get all background settings.
 
-        Returns the current background configuration including mode,
-        WebGL type, attachment ID, and attachment fit mode.
+        Returns the current background configuration: the mode, the
+        attachment's ID, URL and fit, and the videos' IDs, fit and cycling.
         This endpoint is public (no auth required) so the background
         can be applied before user login.
         """
@@ -4488,7 +4622,6 @@ def get_site_router(
 
                 return BackgroundSettingsResponse(
                     mode=settings["mode"],
-                    webgl_type=settings["webgl_type"],
                     attachment_id=settings["attachment_id"],
                     attachment_fit=settings["attachment_fit"],
                     attachment_url=attachment_url,
@@ -4522,32 +4655,6 @@ def get_site_router(
             async with get_session(engine, user_id=token_payload["user_id"]) as session:
                 await set_background_mode(session, mode)
         return UrlResponseSchema(url=mode)
-
-    @router.get(
-        "/background/webgl/type",
-        response_model=str,
-    )
-    @copy_doc(get_background_webgl_type)
-    async def get_bg_webgl_type() -> str:
-        async with map_txwtf_errors():
-            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
-                return await get_background_webgl_type(session)
-
-    @router.put(
-        "/background/webgl/type",
-        response_model=UrlResponseSchema,
-    )
-    @copy_doc(set_background_webgl_type)
-    async def update_bg_webgl_type(
-        type: str = Body(..., embed=True, alias="type"),
-        token_payload: Annotated[
-            JWTBearer, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
-        ] = None,
-    ) -> UrlResponseSchema:
-        async with map_txwtf_errors():
-            async with get_session(engine, user_id=token_payload["user_id"]) as session:
-                await set_background_webgl_type(session, type)
-        return UrlResponseSchema(url=type)
 
     @router.get(
         "/background/attachment/id",
@@ -6154,6 +6261,20 @@ def get_logs_router(
         limit: int = 50,
         offset: int = 0,
         order_desc: bool = True,
+        start_time: Annotated[
+            Optional[datetime],
+            Query(
+                alias="from",
+                description="Only entries at or after this time (ISO 8601).",
+            ),
+        ] = None,
+        end_time: Annotated[
+            Optional[datetime],
+            Query(
+                alias="to",
+                description="Only entries before this time (ISO 8601).",
+            ),
+        ] = None,
         token_payload: Annotated[
             JWTBearer, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
         ] = None,
@@ -6168,6 +6289,8 @@ def get_logs_router(
                     limit=limit,
                     offset=offset,
                     order_desc=order_desc,
+                    start_time=start_time,
+                    end_time=end_time,
                 )
                 # Resolve usernames for all entries
                 user_ids = set(e.user_id for e in entries if e.user_id is not None)
@@ -7162,6 +7285,7 @@ def create_app(
     scrip_cents_per_scrip: int = None,
     scrip_grace_days: int = None,
     disable_background_jobs: bool = None,
+    web_dir: str = None,
 ) -> FastAPI:
 
     start_time = datetime.now(timezone.utc)
@@ -7221,6 +7345,40 @@ def create_app(
         ).lower() in ("1", "true")
 
     engine = get_engine(db_url, use_null_pool=use_null_pool)
+    from txwtf.core.request_log import (
+        RequestLogWriter,
+        get_request_log_writer,
+        set_request_log_writer,
+    )
+
+    # Batches every 2s on PostgreSQL/MySQL. On SQLite every session shares
+    # one connection, so rows are written at the end of each request instead
+    # (write-through, flush_seconds 0), as they were before batching.
+    _default_flush = "0" if engine.dialect.name == "sqlite" else "2"
+    from txwtf.core.traffic import TrafficCounters, set_traffic_counters
+
+    # TA2's traffic series: counted from every request-log row and written
+    # to traffic_point_10s whenever the request log flushes.
+    traffic_counters = TrafficCounters(engine)
+
+    request_log_writer = RequestLogWriter(
+        engine,
+        flush_seconds=float(
+            config("TXWTF_REQUEST_LOG_FLUSH_SECONDS", default=_default_flush)
+        ),
+        max_queue=int(config("TXWTF_REQUEST_LOG_MAX_QUEUE", default="20000")),
+        truncate_addresses=config(
+            "TXWTF_REQUEST_LOG_TRUNCATE_ADDRESSES", default=False, cast=bool
+        ),
+    )
+    request_log_writer.traffic = traffic_counters
+    # TA7: distinct clients per country and hour, for the public figures'
+    # threshold. Hashed with a key every node derives alike.
+    from txwtf.core.public_stats import get_distinct_clients
+
+    traffic_counters.clients = get_distinct_clients()
+    if jwt_secret:
+        traffic_counters.clients.set_key(jwt_secret)
 
     # Import jobs here to avoid circular imports
     from txwtf.core.jobs import (
@@ -7236,10 +7394,16 @@ def create_app(
         stop_post_expiration_job,
         start_content_retention_job,
         stop_content_retention_job,
+        start_guest_idle_job,
+        stop_guest_idle_job,
+        start_call_sweep_job,
+        stop_call_sweep_job,
         start_monetization_payout_job,
         stop_monetization_payout_job,
         start_federation_outbox_job,
         stop_federation_outbox_job,
+        start_federation_sync_job,
+        stop_federation_sync_job,
         start_federation_reconcile_job,
         stop_federation_reconcile_job,
         EmojiImageCopyJobManager,
@@ -7263,6 +7427,11 @@ def create_app(
             await reset_db(engine)
         await init_db(engine)  # TODO: flag for init or something
         await ensure_system_user(engine)  # Ensure system user exists for FK constraints
+        # Settings (LC2): the whole table into memory, mirrored into the state
+        # tree. It listens on the bus once the bus is up, below.
+        from txwtf.core import settings as settings_tree
+
+        settings_store = await settings_tree.start(engine, listen_bus=False)
 
         async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
             # Disable email deliverability verification for now to
@@ -7323,6 +7492,14 @@ def create_app(
                 logger.warning("Default-group backfill failed: %s", exc)
             # Ensure default admin group has all admin permissions (for upgrades).
             await txwtf.core.get_or_create_admin_group(session)
+            # The guests group and the guest salt (CALLS_AND_GUESTS.md, C1a),
+            # made here so concurrent first sign-ins don't race to make them.
+            try:
+                from txwtf.core.guests import ensure_guest_setup
+
+                await ensure_guest_setup(session)
+            except Exception:
+                logger.exception("Failed to set up guest accounts")
 
         # Seed SMTP settings from CLI/env args into DB (CLI takes precedence)
         if any(
@@ -7529,6 +7706,14 @@ def create_app(
         except Exception:
             # Don't block startup; the lazy path still works.
             logger.exception("Failed to ensure the OIDC signing key")
+        # The same for the call-signing key (Ed25519; CALLS_AND_GUESTS.md).
+        try:
+            from txwtf.core.call_tokens import ensure_call_signing_key
+
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                await ensure_call_signing_key(session)
+        except Exception:
+            logger.exception("Failed to ensure the calls signing key")
 
         # Run optional startup callback (e.g., for test data setup)
         if on_startup is not None:
@@ -7624,6 +7809,26 @@ def create_app(
                 )
             )
 
+            # Start the guest idle-removal job (CALLS_AND_GUESTS.md, C1a)
+            guest_idle_interval = int(
+                config(
+                    "TXWTF_GUEST_IDLE_JOB_INTERVAL",
+                    default=str(GUESTS_IDLE_JOB_INTERVAL_SECONDS),
+                )
+            )
+            _gate(
+                await start_guest_idle_job(engine, interval_seconds=guest_idle_interval)
+            )
+
+            # Start the call sweep (CALLS_AND_GUESTS.md, C1c): rings that ran
+            # out, and calls nobody answered.
+            call_sweep_interval = int(
+                config("TXWTF_CALL_SWEEP_JOB_INTERVAL", default="5")
+            )
+            _gate(
+                await start_call_sweep_job(engine, interval_seconds=call_sweep_interval)
+            )
+
             # Start monetization revenue-share payout job (POST_TYPES feature 16)
             monetization_interval = int(
                 config("TXWTF_MONETIZATION_JOB_INTERVAL", default="3600")
@@ -7641,6 +7846,16 @@ def create_app(
             _gate(
                 await start_federation_outbox_job(
                     engine, interval_seconds=fed_outbox_interval
+                )
+            )
+
+            # Start federation feed sync job (subscriptions + anti-entropy pull)
+            fed_sync_interval = int(
+                config("TXWTF_FEDERATION_SYNC_JOB_INTERVAL", default="300")
+            )
+            _gate(
+                await start_federation_sync_job(
+                    engine, interval_seconds=fed_sync_interval
                 )
             )
 
@@ -7667,6 +7882,8 @@ def create_app(
             kafka_servers=kafka_servers,
             kafka_group_id=kafka_group_id,
         )
+        # Other workers' settings changes arrive on the bus.
+        await settings_tree.listen(settings_store)
 
         # Initialize storage backend for file uploads (always needed)
         await init_storage_backend(backend_storage_config(config))
@@ -7687,9 +7904,52 @@ def create_app(
             )
             await app._emoji_copy_job.start()
 
+        # TA2: roll the traffic series up, on the leader only.
+        app._traffic_rollup_job = None
+        if not disable_background_jobs:
+            from txwtf.core.jobs import TrafficRollupJobManager
+
+            app._traffic_rollup_job = _gate(
+                TrafficRollupJobManager(
+                    engine,
+                    interval_seconds=int(
+                        config("TXWTF_TRAFFIC_ROLLUP_INTERVAL", default="60")
+                    ),
+                )
+            )
+            await app._traffic_rollup_job.start()
+
+        # FreeIPA (docs/roadmap/FREEIPA_INTEGRATION.md): reconcile what each
+        # commit changes a moment after it lands, and everything every 15
+        # minutes on the leader. Both do nothing while freeipa.enabled is off.
+        app._freeipa_sync_job = None
+        if not disable_background_jobs:
+            from txwtf.core import freeipa_sync
+            from txwtf.core.jobs import FreeIPASyncJobManager
+
+            freeipa_sync.install_change_hooks(engine)
+            app._freeipa_sync_job = _gate(
+                FreeIPASyncJobManager(
+                    engine,
+                    interval_seconds=int(
+                        config("TXWTF_FREEIPA_SYNC_JOB_INTERVAL", default="900")
+                    ),
+                )
+            )
+            await app._freeipa_sync_job.start()
+
         app._engine = engine
         app._jwt_secret = jwt_secret
         app._jwt_algorithm = jwt_algorithm
+        # Batched request logging (txwtf.core.request_log): the middleware
+        # holds this app's writer; the module-level one is what the rate
+        # limiter logs its 429s through.
+        from txwtf.core.traffic import route_groups
+
+        traffic_counters.groups = route_groups(app.routes)
+        set_traffic_counters(traffic_counters)
+        request_log_writer.start()
+        set_request_log_writer(request_log_writer)
         # Readiness state for load-balancer health checks. Flips to draining on
         # shutdown so the LB stops routing new requests before we tear down.
         app._ready = True
@@ -7725,11 +7985,18 @@ def create_app(
             # Stop content-retention sweep job
             await stop_content_retention_job()
 
+            # Stop the guest idle-removal job
+            await stop_guest_idle_job()
+
+            # Stop the call sweep
+            await stop_call_sweep_job()
+
             # Stop monetization payout job
             await stop_monetization_payout_job()
 
             # Stop federation outbox drain job
             await stop_federation_outbox_job()
+            await stop_federation_sync_job()
 
             # Stop federation reserve reconciliation job
             await stop_federation_reconcile_job()
@@ -7737,8 +8004,25 @@ def create_app(
             # Stop the emoji image copy job
             if app._emoji_copy_job is not None:
                 await app._emoji_copy_job.stop()
+            if getattr(app, "_traffic_rollup_job", None) is not None:
+                await app._traffic_rollup_job.stop()
+            if getattr(app, "_freeipa_sync_job", None) is not None:
+                await app._freeipa_sync_job.stop()
+                from txwtf.core import freeipa_sync
+
+                await freeipa_sync.remove_change_hooks()
+
+        # Write the request log's last rows before the engine goes away.
+        await request_log_writer.stop()
+        if get_request_log_writer() is request_log_writer:
+            set_request_log_writer(None)
+        from txwtf.core.traffic import get_traffic_counters
+
+        if get_traffic_counters() is traffic_counters:
+            set_traffic_counters(None)
 
         # Always shutdown event bus and storage
+        await settings_tree.stop(engine)
         await shutdown_event_bus()
         await shutdown_storage_backend()
 
@@ -7793,11 +8077,27 @@ def create_app(
     if "*" in origins:
         allow_credentials = False
 
-    # Add request logging middleware
-    app.add_middleware(RequestLoggingMiddleware, engine=engine)
+    # Add request logging middleware. Rows are written in batches by
+    # request_log_writer (started and stopped in the lifespan).
+    app._request_log_writer = request_log_writer
+    app.add_middleware(
+        RequestLoggingMiddleware, engine=engine, writer=request_log_writer
+    )
 
     # Add user activity tracking middleware
     app.add_middleware(UserActivityMiddleware, engine=engine, jwt_secret=jwt_secret)
+
+    # Country deny/allow policy, just inside the rate limiter: a flood from a
+    # refused country is throttled before it costs a geolocation or a session
+    # lookup, and a refusal is answered before the session lookups and the
+    # handler inside. It logs its own refusals, as the rate limiter does.
+    app.add_middleware(
+        CountryPolicyMiddleware,
+        engine=engine,
+        jwt_secret=jwt_secret,
+        jwt_algorithm=jwt_algorithm,
+    )
+    app.add_exception_handler(CountryRefusedError, country_refused_handler)
 
     # Rate limiting. Added last so it wraps the others and runs FIRST on the
     # way in (Starlette applies middleware in reverse registration order):
@@ -7832,8 +8132,9 @@ def create_app(
 
     @app.get("/health", tags=["root"])
     async def health_check():
-        """Health check endpoint for container orchestration."""
-        return {"status": "healthy"}
+        """Health check endpoint for container orchestration. ``mode`` is how this
+        process reaches libcvc (txwtf.cvc): ``plain`` or ``hosted`` (in arisrvx)."""
+        return {"status": "healthy", "mode": txwtf.cvc.mode()}
 
     @app.get("/healthz", tags=["root"])
     async def liveness_check():
@@ -7996,12 +8297,13 @@ def create_app(
                 except Exception:
                     pass
 
-            # Get geographic info
-            remote_addr = request.client.host if request.client else None
+            # Get geographic info. The client's address, not the socket peer:
+            # behind nginx the peer is the proxy (see remote_addr).
+            client_addr = remote_addr(request)
             country_code = None
-            if remote_addr:
+            if client_addr:
                 try:
-                    geo = lookup_ip(remote_addr)
+                    geo = lookup_ip(client_addr)
                     if geo:
                         country_code = geo.country_code
                 except Exception:
@@ -8014,7 +8316,7 @@ def create_app(
                 user_id=user_id,
                 referrer=request.headers.get("Referer"),
                 user_agent=request.headers.get("User-Agent"),
-                remote_addr=remote_addr,
+                remote_addr=client_addr,
                 country_code=country_code,
             )
             await session.commit()
@@ -8232,6 +8534,46 @@ def create_app(
         get_fed_auth_router(engine, jwt_secret, jwt_algorithm),
     )
 
+    # Guest sign-in by device key, a hub's guests, and merging a guest into
+    # an account. See docs/roadmap/CALLS_AND_GUESTS.md (C1a).
+    from txwtf.api.guests import get_guest_router
+
+    app.include_router(
+        get_guest_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/guest",
+    )
+
+    # Each user's call and DM rules (CALLS_AND_GUESTS.md section 4).
+    from txwtf.api.call_policy import get_call_policy_router
+
+    app.include_router(
+        get_call_policy_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/calls",
+    )
+
+    # The calls and guest settings (CALLS_AND_GUESTS.md, C1d).
+    from txwtf.api.admin_calls import get_admin_calls_router
+
+    app.include_router(get_admin_calls_router(engine, jwt_secret, jwt_algorithm))
+
+    # FreeIPA, machines and SSH keys (docs/roadmap/FREEIPA_INTEGRATION.md).
+    from txwtf.api.freeipa import get_freeipa_router
+
+    app.include_router(get_freeipa_router(engine, jwt_secret, jwt_algorithm))
+
+    # The settings tree (LC2), for admins: GET /settings/tree?prefix=
+    from txwtf.api.settings_tree import get_settings_tree_router
+
+    app.include_router(get_settings_tree_router(engine, jwt_secret, jwt_algorithm))
+
+    # Calls: the call-signing public keys (CALLS_AND_GUESTS.md, C1e).
+    from txwtf.api.calls import get_calls_router
+
+    app.include_router(
+        get_calls_router(engine, jwt_secret, jwt_algorithm),
+        prefix="/calls",
+    )
+
     # End-to-end-encryption key directory (X3DH prekeys + wrapped-key backup)
     from txwtf.api.e2ee import get_e2ee_router
 
@@ -8251,6 +8593,28 @@ def create_app(
 
     app.include_router(
         get_content_retention_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Country deny/allow policy (TRAFFIC_ANALYTICS.md, section 7). The
+    # middleware is registered with the others above.
+    from txwtf.api.country_policy import get_country_policy_router
+
+    app.include_router(
+        get_country_policy_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Traffic analytics admin API (TRAFFIC_ANALYTICS.md, section 4).
+    from txwtf.api.traffic import get_traffic_router
+
+    app.include_router(
+        get_traffic_router(engine, jwt_secret, jwt_algorithm),
+    )
+
+    # Public traffic figures (TRAFFIC_ANALYTICS.md, section 8).
+    from txwtf.api.public_stats import get_public_stats_router
+
+    app.include_router(
+        get_public_stats_router(engine, jwt_secret, jwt_algorithm),
     )
 
     # Per-account bot memory (durable, queryable, audience-scoped)
@@ -8304,148 +8668,165 @@ def create_app(
         get_registry_router(engine, jwt_secret, jwt_algorithm, _registry_redis_url),
     )
 
-    # **** Static files for web frontend ****
-    static_dir = Path(__file__).parent.parent / "static"
-    if static_dir.exists():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    # **** Web frontend and the backend pages' assets ****
+    # /static layers txwtf/assets (the backend pages' own files, whose URLs
+    # must not break) over the SPA's web directory, TXWTF_WEB_DIR. /app serves
+    # the SPA's index.html, or a 404 note when no SPA is installed. See
+    # txwtf/api/web.py and docs/FRONTEND.md.
+    from txwtf.api.web import (
+        ASSETS_DIR,
+        NO_SPA_NOTE,
+        LayeredStaticFiles,
+        resolve_web_dir,
+    )
 
-        _index_path = static_dir / "index.html"
+    web_root = resolve_web_dir(web_dir)
+    app.state.web_dir = web_root
+    _index_path = web_root / "index.html"
+    _config_path = web_root / "config.json"
 
-        async def _rendered_index():
-            """Serve index.html with the site's real title + logos baked in.
+    @app.get("/static/config.json", tags=["frontend"], include_in_schema=False)
+    async def serve_spa_config():
+        """The SPA's runtime config, or ``{}`` (same origin) when it has none."""
+        if _config_path.is_file():
+            return FileResponse(_config_path, media_type="application/json")
+        return JSONResponse({})
 
-            index.html ships hardcoded ``TX.WTF`` text and default logos; the
-            frontend later overwrites them from ``/social/site-info``, which
-            produces a visible flash of the default branding on first paint.
-            Inject the configured values server-side so the very first byte of
-            HTML already carries the right branding (no flash). Falls back to
-            the raw file on any error.
-            """
-            import html as _html
-            import re as _re
+    app.mount("/static", LayeredStaticFiles([ASSETS_DIR, web_root]), name="static")
 
-            from fastapi.responses import HTMLResponse
+    async def _rendered_index():
+        """Serve index.html with the site's real title + logos baked in.
 
-            text = _index_path.read_text(encoding="utf-8")
-            try:
-                async with get_session(engine, user_id=0) as session:
-                    title = await txwtf.core.get_site_title(session)
-                    logo = await txwtf.core.get_site_logo(session)
-                    logo_small = await txwtf.core.get_site_logo_small(session)
-                    logo_file_id = await txwtf.core.get_site_logo_file_id(session)
-                    logo_small_file_id = await txwtf.core.get_site_logo_small_file_id(
-                        session
-                    )
-                    login_logo, navbar_logo = logo, logo_small
-                    if logo_file_id is not None or logo_small_file_id is not None:
-                        from txwtf.core.model import UserFile
-                        from txwtf.core.storage import get_storage_backend
+        index.html ships hardcoded ``TX.WTF`` text and default logos; the
+        frontend later overwrites them from ``/social/site-info``, which
+        produces a visible flash of the default branding on first paint.
+        Inject the configured values server-side so the very first byte of
+        HTML already carries the right branding (no flash). Falls back to
+        the raw file on any error.
+        """
+        import html as _html
+        import re as _re
 
-                        storage = get_storage_backend()
+        from fastapi.responses import HTMLResponse
 
-                        async def _file_url(fid):
-                            if fid is None:
-                                return None
-                            stmt = select(UserFile).where(
-                                UserFile.id == fid,
-                                UserFile.deleted == False,
-                            )
-                            uf = (await session.exec(stmt)).first()
-                            return await storage.get_url(uf.storage_key) if uf else None
-
-                        login_logo = (await _file_url(logo_file_id)) or logo
-                        navbar_logo = (
-                            await _file_url(logo_small_file_id)
-                        ) or logo_small
-            except Exception:
-                return HTMLResponse(text)
-
-            safe_title = _html.escape(str(title or "").strip() or "tx.wtf")
-
-            def _sub(pattern, repl):
-                nonlocal text
-                text = _re.sub(pattern, repl, text, count=1, flags=_re.S)
-
-            _sub(r"<title>.*?</title>", lambda m: f"<title>{safe_title}</title>")
-            _sub(
-                r'(<span id="navbar-site-title"[^>]*>).*?(</span>)',
-                lambda m: m.group(1) + safe_title + m.group(2),
-            )
-            _sub(
-                r'(<h1 id="login-site-title"[^>]*>).*?(</h1>)',
-                lambda m: m.group(1) + safe_title + m.group(2),
-            )
-            if navbar_logo:
-                nl = _html.escape(str(navbar_logo), quote=True)
-                _sub(
-                    r'(<img id="navbar-logo"[^>]*\bsrc=")[^"]*(")',
-                    lambda m: m.group(1) + nl + m.group(2),
+        if not _index_path.is_file():
+            return HTMLResponse(NO_SPA_NOTE, status_code=404)
+        text = _index_path.read_text(encoding="utf-8")
+        try:
+            async with get_session(engine, user_id=0) as session:
+                title = await txwtf.core.get_site_title(session)
+                logo = await txwtf.core.get_site_logo(session)
+                logo_small = await txwtf.core.get_site_logo_small(session)
+                logo_file_id = await txwtf.core.get_site_logo_file_id(session)
+                logo_small_file_id = await txwtf.core.get_site_logo_small_file_id(
+                    session
                 )
-            if login_logo:
-                ll = _html.escape(str(login_logo), quote=True)
-                _sub(
-                    r'(<img id="login-logo"[^>]*\bsrc=")[^"]*(")',
-                    lambda m: m.group(1) + ll + m.group(2),
-                )
+                login_logo, navbar_logo = logo, logo_small
+                if logo_file_id is not None or logo_small_file_id is not None:
+                    from txwtf.core.model import UserFile
+                    from txwtf.core.storage import get_storage_backend
+
+                    storage = get_storage_backend()
+
+                    async def _file_url(fid):
+                        if fid is None:
+                            return None
+                        stmt = select(UserFile).where(
+                            UserFile.id == fid,
+                            UserFile.deleted == False,
+                        )
+                        uf = (await session.exec(stmt)).first()
+                        return await storage.get_url(uf.storage_key) if uf else None
+
+                    login_logo = (await _file_url(logo_file_id)) or logo
+                    navbar_logo = (await _file_url(logo_small_file_id)) or logo_small
+        except Exception:
             return HTMLResponse(text)
 
-        @app.get("/app", tags=["frontend"])
-        async def serve_frontend():
-            """Serve the web frontend application."""
-            return await _rendered_index()
+        safe_title = _html.escape(str(title or "").strip() or "tx.wtf")
 
-        # User-Agent substrings used by link-unfurling crawlers (Slack,
-        # Facebook, Twitter, LinkedIn, Discord, Telegram, WhatsApp, etc.).
-        # These bots fetch a URL to extract OpenGraph metadata; the SPA
-        # shell has none, so for post deep-links we redirect them to the
-        # server-rendered /social/p/{id} permalink which carries og:* tags.
-        _SOCIAL_CRAWLER_UAS = (
-            "slackbot",
-            "facebookexternalhit",
-            "facebot",
-            "twitterbot",
-            "linkedinbot",
-            "discordbot",
-            "telegrambot",
-            "whatsapp",
-            "skypeuripreview",
-            "pinterest",
-            "redditbot",
-            "embedly",
-            "iframely",
-            "vkshare",
-            "tumblr",
-            "bitlybot",
-            "mastodon",
+        def _sub(pattern, repl):
+            nonlocal text
+            text = _re.sub(pattern, repl, text, count=1, flags=_re.S)
+
+        _sub(r"<title>.*?</title>", lambda m: f"<title>{safe_title}</title>")
+        _sub(
+            r'(<span id="navbar-site-title"[^>]*>).*?(</span>)',
+            lambda m: m.group(1) + safe_title + m.group(2),
         )
+        _sub(
+            r'(<h1 id="login-site-title"[^>]*>).*?(</h1>)',
+            lambda m: m.group(1) + safe_title + m.group(2),
+        )
+        if navbar_logo:
+            nl = _html.escape(str(navbar_logo), quote=True)
+            _sub(
+                r'(<img id="navbar-logo"[^>]*\bsrc=")[^"]*(")',
+                lambda m: m.group(1) + nl + m.group(2),
+            )
+        if login_logo:
+            ll = _html.escape(str(login_logo), quote=True)
+            _sub(
+                r'(<img id="login-logo"[^>]*\bsrc=")[^"]*(")',
+                lambda m: m.group(1) + ll + m.group(2),
+            )
+        return HTMLResponse(text)
 
-        @app.get("/app/{path:path}", tags=["frontend"])
-        async def serve_frontend_spa(path: str, request: Request):
-            """Serve the SPA for all /app/* sub-paths.
+    @app.get("/app", tags=["frontend"])
+    async def serve_frontend():
+        """Serve the web frontend application."""
+        return await _rendered_index()
 
-            This catch-all route enables client-side routing — the browser
-            can navigate to /app/post/42, /app/market/BTC-USD, etc. and
-            the SPA's JavaScript router will parse the URL and show the
-            correct screen.  Without this, refreshing or directly visiting
-            a deep-link URL would return a 404.
+    # User-Agent substrings used by link-unfurling crawlers (Slack,
+    # Facebook, Twitter, LinkedIn, Discord, Telegram, WhatsApp, etc.).
+    # These bots fetch a URL to extract OpenGraph metadata; the SPA
+    # shell has none, so for post deep-links we redirect them to the
+    # server-rendered /social/p/{id} permalink which carries og:* tags.
+    _SOCIAL_CRAWLER_UAS = (
+        "slackbot",
+        "facebookexternalhit",
+        "facebot",
+        "twitterbot",
+        "linkedinbot",
+        "discordbot",
+        "telegrambot",
+        "whatsapp",
+        "skypeuripreview",
+        "pinterest",
+        "redditbot",
+        "embedly",
+        "iframely",
+        "vkshare",
+        "tumblr",
+        "bitlybot",
+        "mastodon",
+    )
 
-            For post deep-links (``/app/post/{id}``) requested by a known
-            link-unfurling crawler, redirect to ``/social/p/{id}`` which
-            renders OpenGraph/Twitter Card meta tags so Slack, Facebook,
-            etc. produce a rich preview instead of a blank unfurl.
-            """
-            import re
+    @app.get("/app/{path:path}", tags=["frontend"])
+    async def serve_frontend_spa(path: str, request: Request):
+        """Serve the SPA for all /app/* sub-paths.
 
-            from fastapi.responses import RedirectResponse
+        This catch-all route enables client-side routing — the browser
+        can navigate to /app/post/42, /app/market/BTC-USD, etc. and
+        the SPA's JavaScript router will parse the URL and show the
+        correct screen.  Without this, refreshing or directly visiting
+        a deep-link URL would return a 404.
 
-            ua = (request.headers.get("user-agent") or "").lower()
-            if ua and any(bot in ua for bot in _SOCIAL_CRAWLER_UAS):
-                m = re.match(r"^post/(\d+)/?$", path)
-                if m:
-                    return RedirectResponse(
-                        url=f"/social/p/{m.group(1)}", status_code=302
-                    )
-            return await _rendered_index()
+        For post deep-links (``/app/post/{id}``) requested by a known
+        link-unfurling crawler, redirect to ``/social/p/{id}`` which
+        renders OpenGraph/Twitter Card meta tags so Slack, Facebook,
+        etc. produce a rich preview instead of a blank unfurl.
+        """
+        import re
+
+        from fastapi.responses import RedirectResponse
+
+        ua = (request.headers.get("user-agent") or "").lower()
+        if ua and any(bot in ua for bot in _SOCIAL_CRAWLER_UAS):
+            m = re.match(r"^post/(\d+)/?$", path)
+            if m:
+                return RedirectResponse(url=f"/social/p/{m.group(1)}", status_code=302)
+        return await _rendered_index()
 
     # **** Favicon endpoint based on site logo ****
     @app.get("/favicon.ico", tags=["frontend"])
@@ -8457,7 +8838,8 @@ def create_app(
         from txwtf.core.storage import get_storage_backend
 
         try:
-            async with get_session(engine, user_id=1) as session:
+            # Reads fixed site settings, like /social/site-info.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Try to get site logo small file ID first, then regular logo
                 file_id = await txwtf.core.get_site_logo_small_file_id(session)
                 if file_id is None:
@@ -8498,7 +8880,7 @@ def create_app(
             )
 
         # Fall back to default favicon from static files
-        default_favicon = static_dir / "img" / "cropped-atxcf_logo_small-32x32.jpg"
+        default_favicon = ASSETS_DIR / "img" / "cropped-atxcf_logo_small-32x32.jpg"
         if default_favicon.exists():
             return FileResponse(
                 default_favicon,
@@ -8519,7 +8901,8 @@ def create_app(
         from txwtf.core.storage import get_storage_backend
 
         try:
-            async with get_session(engine, user_id=1) as session:
+            # Reads fixed site settings, like /social/site-info.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # Try to get regular site logo (larger version) for touch icon
                 file_id = await txwtf.core.get_site_logo_file_id(session)
                 if file_id is None:
@@ -8557,7 +8940,7 @@ def create_app(
             )
 
         # Fall back to default logo from static files
-        default_icon = static_dir / "img" / "atxcf_logo_small.jpg"
+        default_icon = ASSETS_DIR / "img" / "atxcf_logo_small.jpg"
         if default_icon.exists():
             return FileResponse(
                 default_icon,

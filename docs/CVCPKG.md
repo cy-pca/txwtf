@@ -39,8 +39,8 @@ You need:
   [install guide](https://github.com/cy-pca/cvcpkg/blob/master/docs/pypi-install.md).
 
 ```bash
-cvcpkg install cy-pca/txwtf-cp312==0.5.0 --org cy-pca --prefix ./txwtf-0.5.0
-./txwtf-0.5.0/bin/python3.12 -I -m txwtf version
+cvcpkg install cy-pca/txwtf-cp312==0.7.5 --org cy-pca --prefix ./txwtf-0.7.5
+./txwtf-0.7.5/bin/python3.12 -I -m txwtf version
 ```
 
 The prefix holds CPython 3.12, every runtime dependency and txwtf itself. Under
@@ -60,7 +60,7 @@ These are not in the bundle and must be provided by the operator:
   allow it to be redistributed.
 
 Other projects get the client the same way. For example,
-`cvcpkg install cy-pca/txwtf-client-cp312==0.5.0 --org cy-pca --prefix ./deps`
+`cvcpkg install cy-pca/txwtf-client-cp312==0.7.5 --org cy-pca --prefix ./deps`
 installs it with httpx and websockets.
 
 ## How dependencies are locked
@@ -82,19 +82,25 @@ cvcpkg's versions, and the parts are kept in step like this:
   `depends.runtime` for every package the lock installs with the production
   extras (`postgres s3 mail geo perf`). The list between the
   `# >>> poetry.lock` and `# <<< poetry.lock` markers is generated.
-  Windows-only packages (colorama, tzdata) are left out.
+  Windows-only packages (colorama, tzdata) are left out. Above the list,
+  `pycvc-cp312` and `libcvc` aren't on PyPI, so the lock can't name them: they
+  are pinned by hand to the exact builds in `deploy/libcvc.pins`, which CI and
+  the Docker images install too (`scripts/cvcpkg-pycvc.sh`).
+  Their recipes are transfix/libcvc's, which `cvcpkg-validate.yml` overlays
+  from the matching libcvc tag.
 - **[`scripts/cvcpkg_pins.py`](../scripts/cvcpkg_pins.py)** writes and checks
   all of the above. Its docstring has the details.
 
 - **[`.github/cvcpkg-test-requirements.yaml`](../.github/cvcpkg-test-requirements.yaml)**
   is the Python environment of CI's host-side test lanes (Unit Tests, SQLite,
-  MySQL): every package the lock installs with `--with dev` and `TEST_EXTRAS`,
-  minus the dev tools CI never runs (`CVCPKG_TEST_SKIP` in `ci.yaml`: black,
-  flake8, ruff and what only they pull in). Those lanes install it from
-  cvcpkg.org with cvcpkg's release binary, and Lint installs `black-cp312`
-  the same way, so CI fetches nothing from PyPI. Each lane then checks the
-  prefix against the lock's versions (`installed-check`), so the dev group's
-  packages must exist in cvcpkg at the locked versions too.
+  MySQL, traffic, FreeIPA): every package the lock installs with `--with dev`
+  and `TEST_EXTRAS`, minus the dev tools CI never runs (`CVCPKG_TEST_SKIP` in
+  `ci.yaml`: black, flake8, ruff and what only they pull in). Those lanes
+  install it from cvcpkg.org with cvcpkg's release binary, with pycvc and
+  libcvc at `deploy/libcvc.pins`' builds in the same prefix, and Lint installs
+  `black-cp312` the same way, so those lanes fetch nothing from PyPI. Each lane
+  then checks the prefix against the lock's versions (`installed-check`), so
+  the dev group's packages must exist in cvcpkg at the locked versions too.
 
 ## Adding or upgrading a dependency
 
@@ -143,7 +149,7 @@ cvcpkg's versions, and the parts are kept in step like this:
    (step 1), or CI's `installed-check` fails:
 
    ```bash
-   poetry run python scripts/cvcpkg_pins.py --extras s3,geo,sim,tui,mail,perf,kafka,sftp \
+   poetry run python scripts/cvcpkg_pins.py --extras s3,geo,sim,mail,perf,kafka,sftp \
      --with dev --skip "$CVCPKG_TEST_SKIP" \
      --recipe .github/cvcpkg-test-requirements.yaml recipe-write
    ```
@@ -169,7 +175,6 @@ cvcpkg's versions, and the parts are kept in step like this:
    checks:
    - `version` in `pyproject.toml`
    - `txwtf/version.py`
-   - `package.json`
    - `version` in `clients/python/pyproject.toml`, and `__version__` in
      `clients/python/txwtf_client/__init__.py`
    - `upstream_version` in every `recipes/*/recipe.yaml`

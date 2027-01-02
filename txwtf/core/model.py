@@ -8,6 +8,8 @@ import uuid
 from pydantic import EmailStr
 
 from sqlmodel import SQLModel, Column, Field
+from sqlalchemy.dialects import mysql as mysql_types
+from sqlalchemy import text as sa_text
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -19,6 +21,7 @@ from sqlalchemy import (
     TypeDecorator,
     false,
     func,
+    Index,
     UniqueConstraint,
 )
 
@@ -356,6 +359,28 @@ class User(SystemObject, table=True):
         default=None, sa_type=String(253), max_length=253, index=True
     )
 
+    # Guest accounts (docs/roadmap/CALLS_AND_GUESTS.md, C1a). A guest is a row
+    # made for whoever proves it holds an Ed25519 device key, or for a sublevels
+    # hub's client, with no usable password. ``guest_key`` is that device key
+    # (base64url) or ``hub:<client id>``; it is never serialized, since the
+    # salted guest id exists so that the key says nothing to another instance.
+    # ``guest_seen`` is the last sign-in, for the idle-removal job.
+    is_guest: bool = Field(
+        default=False,
+        sa_column=Column(Boolean(), nullable=False, server_default=false(), index=True),
+    )
+    guest_key: Optional[str] = Field(
+        default=None,
+        sa_type=String(160),
+        max_length=160,
+        unique=True,
+        index=True,
+        exclude=True,
+    )
+    guest_seen: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
     invited_by: Optional[int] = None  # Legacy field (user_id who invited)
     invited_by_code_id: Optional[int] = Field(
         default=None,
@@ -499,6 +524,67 @@ class UserPreference(SystemObject, table=True):
     __table_args__ = (UniqueConstraint("user_id", "key", name="uix_user_preference"),)
 
 
+# A settings path: 768 characters (MySQL's limit for a utf8mb4 key), compared
+# byte for byte everywhere (MySQL's default collation ignores case and accents).
+_PATH = String(768).with_variant(
+    mysql_types.VARCHAR(768, collation="utf8mb4_bin"), "mysql", "mariadb"
+)
+
+
+class StateNode(SQLModel, table=True):
+    """One setting on TX.WTF's state tree, keyed by its dotted path.
+
+    docs/roadmap/LIBCVC_INTEGRATION.md section 3 (LC2): this table replaces
+    ``GlobalSettings`` and ``UserPreference``, which stay read-only for a
+    release. The table is the truth; ``txwtf.core.settings`` loads it into an
+    in-memory tree and writes through to it.
+
+    - ``value`` is the value's text in the form ``type`` names
+      (``txwtf.core.settings_schema.encode``); NULL is a node with no value.
+    - ``secret`` rows are never loaded into the tree, only read through the
+      settings service.
+    - ``rev`` goes up by one on every write, so a worker can tell a change it
+      has seen from one it missed.
+    """
+
+    __tablename__ = "state_node"
+
+    path: str = Field(sa_type=_PATH, max_length=768, primary_key=True)
+    value: Optional[str] = Field(default=None, sa_type=Text())
+    type: str = Field(default="str", sa_type=String(16), max_length=16)
+    secret: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=false())
+    )
+    owner_id: Optional[int] = Field(default=None, foreign_key="user.id", index=True)
+    rev: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=sa_text("0")),
+    )
+    modified_time: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True))
+    )
+    modified_by: Optional[int] = Field(default=None)
+
+
+class StateAcl(SQLModel, table=True):
+    """Who may read and write the settings under a path prefix (LC2).
+
+    The row whose prefix covers a path at a segment boundary, longest first,
+    decides; with none, nobody may. ``read_code`` (which also governs has and
+    list) and ``write_code`` are ``|``-separated tokens, any of which allows a
+    caller: a ``PermissionCode`` name, ``*`` (anyone) or ``@owner`` (the user a
+    ``users.<id>`` path belongs to). Empty is nobody: the service's own setting.
+    ``txwtf.core.settings_schema.acl_allows`` is the rule, and
+    ``default_acl`` the first rows.
+    """
+
+    __tablename__ = "state_acl"
+
+    prefix: str = Field(sa_type=_PATH, max_length=768, primary_key=True)
+    read_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    write_code: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+
+
 class UserEmblem(SystemObject, table=True):
     """Emblem/badge assigned to a user."""
 
@@ -547,6 +633,10 @@ class EventLog(ClientTracking):
 
 
 class SystemLog(EventLog, table=True):
+    # The log is read newest first, in time windows; at millions of rows
+    # (tx.wtf) those reads need the index.
+    __table_args__ = (Index("ix_systemlog_event_time", "event_time"),)
+
     user_id: Optional[int] = Field(default=None, foreign_key="user.id")
     auth_user_id: Optional[int] = Field(default=None, foreign_key="user.id")
 
@@ -740,7 +830,7 @@ class OIDCDeviceAuthorization(SystemObject, table=True):
 
 
 class OIDCSigningKey(SystemObject, table=True):
-    """An RSA signing key for ID tokens, one row per ``kid``.
+    """A signing key, one row per ``kid``: RSA for ID tokens, Ed25519 for calls.
 
     Rotation needs more than one key alive at a time: an ID token signed by the
     outgoing key must keep verifying until it expires, and relying parties
@@ -750,6 +840,12 @@ class OIDCSigningKey(SystemObject, table=True):
     ``retired_time`` marks when a key stopped signing; it remains in the JWKS
     until ``expires_time``, after which it is no longer published and may be
     deleted.
+
+    ``purpose`` says what a key signs: ``oidc`` (RS256 ID tokens, published at
+    ``/.well-known/jwks.json``) or ``calls`` (EdDSA call tokens, published at
+    ``/calls/keys``; docs/roadmap/CALLS_AND_GUESTS.md, C1e). A calls key signs
+    nothing before ``not_before``, so a relay's copy of the key set has caught
+    up by the time it does; its predecessor's ``retired_time`` is that moment.
     """
 
     __tablename__ = "oidc_signing_key"
@@ -757,6 +853,14 @@ class OIDCSigningKey(SystemObject, table=True):
     kid: str = Field(index=True, unique=True, sa_type=String(64), max_length=64)
     private_pem: str = Field(sa_type=Text())
     algorithm: str = Field(default="RS256", sa_type=String(16), max_length=16)
+    purpose: str = Field(
+        default="oidc",
+        sa_column=Column(String(16), nullable=False, server_default="oidc", index=True),
+    )
+    # NULL: signs from creation.
+    not_before: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     created_time: Optional[datetime] = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
     )
@@ -1243,7 +1347,12 @@ class EmailVerification(SystemObject, table=True):
     attempts: int = Field(default=0)
     max_attempts: int = Field(default=5)
     verified: bool = Field(default=False)
-    verified_at: Optional[datetime] = Field(default=None)
+    # timezone=True as migration h7i8j9k0l2 creates it. Without it,
+    # create_all made a naive column that PostgreSQL refused aware
+    # datetimes for (login 2FA, password reset).
+    verified_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     ip_address: Optional[str] = Field(sa_type=String(64), default=None)
 
 
@@ -1458,6 +1567,55 @@ class RequestLog(ClientTracking, table=True):
     user_id: Optional[int] = Field(default=None, foreign_key="user.id")
     request_size: int = Field(default=0)  # Request body size in bytes
     response_size: int = Field(default=0)  # Response body size in bytes
+
+
+#
+# Traffic series (docs/roadmap/TRAFFIC_ANALYTICS.md, TA2)
+#
+
+
+class TrafficPointBase(SQLModel):
+    """One series' aggregate over one time bucket.
+
+    ``series`` is a name such as ``requests`` or ``bytes.out``; ``labels`` is
+    its label set in canonical form (``key=value`` pairs sorted by key, joined
+    with ``,``; empty for none). ``count``, ``sum``, ``min`` and ``max`` keep
+    averages and rates exact through downsampling.
+
+    Rows are insert-only. Several nodes (or two flushes of one) can write the
+    same series, labels and bucket; readers and the rollup sum them. That keeps
+    writes a plain INSERT on SQLite, MySQL and PostgreSQL alike.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    series: str = Field(sa_type=String(64), max_length=64, index=True)
+    labels: str = Field(default="", sa_type=String(256), max_length=256)
+    bucket_start: datetime = Field(sa_type=DateTime(timezone=True), index=True)
+    count: int = Field(default=0, sa_type=BigInteger)
+    sum: float = Field(default=0.0)
+    min: Optional[float] = Field(default=None)
+    max: Optional[float] = Field(default=None)
+    #: Counts per fixed bucket (txwtf.core.traffic.HISTOGRAMS), comma
+    #: separated, for the series that keep a histogram (latency_ms).
+    hist: Optional[str] = Field(default=None, sa_type=String(256), max_length=256)
+
+
+class TrafficPoint10s(TrafficPointBase, table=True):
+    """10-second buckets, written by every node; kept two days."""
+
+    __tablename__ = "traffic_point_10s"
+
+
+class TrafficPoint1m(TrafficPointBase, table=True):
+    """Minute buckets, rolled up from the 10-second ones; kept a month."""
+
+    __tablename__ = "traffic_point_1m"
+
+
+class TrafficPoint1h(TrafficPointBase, table=True):
+    """Hour buckets, rolled up from the minute ones; kept three years."""
+
+    __tablename__ = "traffic_point_1h"
 
 
 #
@@ -2189,6 +2347,15 @@ class Conversation(SystemObject, table=True):
     # plaintext DirectMessage rows, and legacy plaintext history is hidden.
     is_encrypted: bool = Field(default=False, index=True)
 
+    # When a participant marked the conversation as reaching a Direct Connect
+    # hub (POST .../bridged; txwtf.core.dm_bridge): set once, never cleared.
+    # A bridged conversation can't be end-to-end encrypted, since the hub's
+    # users read it in plaintext (docs/ENCRYPTED_MESSAGING.md, "Bridged
+    # conversations"). One with an active hub guest is bridged without it.
+    bridged_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
     # Last activity for sorting
     last_message_at: Optional[datetime] = Field(
         default=None, sa_column=Column(DateTime(timezone=True))
@@ -2308,6 +2475,124 @@ class DMUnlock(SystemObject, table=True):
     created_at: Optional[datetime] = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class CallPolicy(SQLModel, table=True):
+    """One user's rules for who may ring or DM them (CALLS_AND_GUESTS.md §4).
+
+    A row exists only once the user sets something; no row means every
+    default. A country list doesn't fit in a UserPreference, hence a table.
+    """
+
+    __tablename__ = "call_policy"
+
+    user_id: int = Field(primary_key=True, foreign_key="user.id")
+    # Who may ring me: everyone, accounts, contacts (mutual follows and anyone
+    # I share a conversation with). "from" is an SQL keyword, hence the name.
+    ring_from: str = Field(default="everyone", sa_type=String(16), max_length=16)
+    # Whether guests may ring me: allow, block.
+    anonymous: str = Field(default="allow", sa_type=String(8), max_length=8)
+    # Callers by country: off, deny (the listed), allow (only the listed).
+    countries_mode: str = Field(default="off", sa_type=String(8), max_length=8)
+    # ISO 3166-1 alpha-2 codes, comma-separated; at most 250.
+    countries: str = Field(default="", sa_type=Text())
+    # Who sees that I'm in a call: mutuals, or nobody and my status shows busy.
+    in_call: str = Field(default="mutuals", sa_type=String(8), max_length=8)
+    # Whether guests may start a DM with me: allow, block.
+    dms_guests: str = Field(default="allow", sa_type=String(8), max_length=8)
+    updated_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class CallState(str, PyEnum):
+    """A call's state (docs/roadmap/CALLS_AND_GUESTS.md, C1c)."""
+
+    RINGING = "ringing"  # nobody but the caller has accepted yet
+    ACTIVE = "active"  # someone else accepted
+    ENDED = "ended"
+
+
+class CallMemberState(str, PyEnum):
+    """One member's part in a call."""
+
+    RINGING = "ringing"
+    ACCEPTED = "accepted"
+    DECLINED = "declined"
+    MISSED = "missed"  # not answered within calls.ring_seconds
+    LEFT = "left"
+    BUSY = "busy"  # already in another live call; not rung
+    REFUSED = "refused"  # the call check refused them; not rung
+
+
+class Call(SQLModel, table=True):
+    """A call in a conversation (C1c). The media goes through the relay and
+    is end-to-end encrypted; this row is only who rang whom, and when."""
+
+    __tablename__ = "call"
+    # One live call per conversation: two members starting one at the same
+    # moment get the same call. A partial index, so PostgreSQL and SQLite
+    # only; MySQL has none (start_call's look-up still covers it there).
+    __table_args__ = (
+        Index(
+            "uix_call_live_conversation",
+            "conversation_id",
+            unique=True,
+            postgresql_where=sa_text("state <> 'ended'"),
+            sqlite_where=sa_text("state <> 'ended'"),
+        ).ddl_if(dialect=("postgresql", "sqlite")),
+    )
+
+    # 22 URL-safe random characters: the token's ``call`` claim.
+    id: str = Field(primary_key=True, sa_type=String(22), max_length=22)
+    conversation_id: int = Field(foreign_key="conversation.id", index=True)
+    creator_id: int = Field(foreign_key="user.id", index=True)
+    video: bool = Field(default=False)
+    state: str = Field(
+        default=CallState.RINGING.value, sa_type=String(16), max_length=16, index=True
+    )
+    # hangup, no_answer, declined or failed, once ended.
+    end_reason: Optional[str] = Field(default=None, sa_type=String(16), max_length=16)
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True), server_default=func.now(), index=True
+        ),
+    )
+    answered_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    ended_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class CallMember(SQLModel, table=True):
+    """A member of a call: rung, or the caller."""
+
+    __tablename__ = "call_member"
+    __table_args__ = (UniqueConstraint("call_id", "user_id", name="uix_call_member"),)
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    call_id: str = Field(foreign_key="call.id", index=True, sa_type=String(22))
+    user_id: int = Field(foreign_key="user.id", index=True)
+    state: str = Field(
+        default=CallMemberState.RINGING.value,
+        sa_type=String(16),
+        max_length=16,
+        index=True,
+    )
+    # The AuthorizedSession that accepted, for answered_elsewhere and /token.
+    session_uuid: Optional[str] = Field(default=None, sa_type=String(48), max_length=48)
+    rung_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    joined_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    left_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
 
 
@@ -2573,7 +2858,8 @@ class UserBlock(SystemObject, table=True):
     When user A blocks user B:
     - A will not see B's posts in top-level feeds
     - B's posts in reply threads will show a "blocked" placeholder for A
-    - B cannot DM A (future feature)
+    - B cannot start a conversation with A, or send in a 1:1 conversation
+      they share (txwtf.core.social.may_start_conversation)
     """
 
     __table_args__ = (
@@ -3338,6 +3624,21 @@ class FederatedPeer(SystemObject, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
 
+    # Feed sync state (txwtf/core/fed_feed.py). ``subscribed_at`` is when the
+    # peer last accepted our ``POST /federation/subscribe`` (NULL: never, or
+    # withdrawn). ``pull_watermark`` is the peer's own anti-entropy watermark,
+    # kept verbatim and sent back as ``since`` on the next pull.
+    subscribed_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    pull_watermark: Optional[str] = Field(
+        default=None, sa_type=String(64), max_length=64
+    )
+    last_pulled_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_sync_error: Optional[str] = Field(default=None, sa_type=Text())
+
     created_time: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
     )
@@ -3935,10 +4236,19 @@ class UserSignedPreKey(SystemObject, table=True):
 
     __tablename__ = "user_signed_prekey"
     __table_args__ = (
-        UniqueConstraint("user_id", "key_id", name="uq_user_signed_prekey_user_key"),
+        UniqueConstraint(
+            "user_id",
+            "device_id",
+            "key_id",
+            name="uq_user_signed_prekey_user_device_key",
+        ),
     )
 
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id this prekey belongs to; 1 is the legacy identity.
+    device_id: int = Field(
+        default=1, sa_column=Column(Integer(), nullable=False, server_default="1")
+    )
     key_id: int = Field(default=0)
     # Base64-encoded 32-byte X25519 public prekey.
     public_key: str = Field(sa_type=String(128), max_length=128)
@@ -3960,10 +4270,19 @@ class UserOneTimePreKey(SystemObject, table=True):
 
     __tablename__ = "user_one_time_prekey"
     __table_args__ = (
-        UniqueConstraint("user_id", "key_id", name="uq_user_one_time_prekey_user_key"),
+        UniqueConstraint(
+            "user_id",
+            "device_id",
+            "key_id",
+            name="uq_user_one_time_prekey_user_device_key",
+        ),
     )
 
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id this prekey belongs to; 1 is the legacy identity.
+    device_id: int = Field(
+        default=1, sa_column=Column(Integer(), nullable=False, server_default="1")
+    )
     key_id: int = Field(default=0)
     # Base64-encoded 32-byte X25519 public one-time prekey.
     public_key: str = Field(sa_type=String(128), max_length=128)
@@ -3973,6 +4292,109 @@ class UserOneTimePreKey(SystemObject, table=True):
     )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+
+
+class E2EEDevice(SystemObject, table=True):
+    """One device (one key store) of an account, for multi-device E2EE.
+
+    See docs/roadmap/MULTI_DEVICE_E2EE.md. Each device has its own public
+    identity keys and its own signed and one-time prekeys (rows in
+    ``user_signed_prekey`` / ``user_one_time_prekey`` with this
+    ``device_id``). ``device_id`` is assigned by the server, unique per user
+    and never reused.
+
+    Device 1 is the account's legacy identity: the ``user_identity_key`` row,
+    which the old single-device endpoints keep acting on. A v2 client that
+    holds that identity takes device 1 over by claiming it with a random
+    ``claim_id``; the first claim wins.
+    """
+
+    __tablename__ = "e2ee_device"
+    __table_args__ = (
+        UniqueConstraint("user_id", "device_id", name="uq_e2ee_device_user_device"),
+    )
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    device_id: int = Field(sa_column=Column(Integer(), nullable=False))
+    # Set by the client, shown in device lists.
+    name: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    # Base64-encoded 32-byte Ed25519 public signing key.
+    identity_key_ed25519: str = Field(sa_type=String(128), max_length=128)
+    # Base64-encoded 32-byte X25519 public DH key.
+    identity_key_x25519: str = Field(sa_type=String(128), max_length=128)
+    registration_id: int = Field(default=0)
+    # Comma-separated message formats the device speaks: dr-v1, dr-v2.
+    protocols: str = Field(default="dr-v1", sa_type=String(64), max_length=64)
+    # pending | active | inactive | revoked
+    status: str = Field(default="pending", sa_type=String(16), index=True)
+    # The legacy claim (device 1 only); never returned by the API.
+    claim_id: Optional[str] = Field(default=None, sa_type=String(128), max_length=128)
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+    last_seen_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    revoked_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class UserAccountKey(SystemObject, table=True):
+    """An account's key and its signed device list (multi-device E2EE).
+
+    See docs/roadmap/MULTI_DEVICE_E2EE.md. ``account_key_ed25519`` (AK) signs
+    the device list; ``account_box_x25519`` (ABK) is the account's
+    non-ratcheted sealing key. For an account that had a legacy identity they
+    start out as device 1's identity keys, so its fingerprint and media grants
+    carry over. Only public keys are stored.
+
+    ``device_list`` is the signed statement exactly as the client sent it (a
+    JSON string), so clients can check ``device_list_signature`` over the same
+    bytes. ``rotations`` is a JSON list of signed account-key rotations.
+    """
+
+    __tablename__ = "user_account_key"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_user_account_key_user"),)
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    # Base64-encoded 32-byte Ed25519 public key (AK).
+    account_key_ed25519: str = Field(sa_type=String(128), max_length=128)
+    # Base64-encoded 32-byte X25519 public key (ABK).
+    account_box_x25519: str = Field(sa_type=String(128), max_length=128)
+    device_list: str = Field(sa_type=Text())
+    # Base64-encoded Ed25519 signature by the AK over the list.
+    device_list_signature: str = Field(sa_type=String(256), max_length=256)
+    device_list_version: int = Field(default=0)
+    rotations: str = Field(default="[]", sa_type=Text())
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now())
+    )
+    updated_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class E2EEDeviceMessage(SystemObject, table=True):
+    """An opaque blob left for one of an account's own devices.
+
+    Used to link a device (the AK and ABK, boxed to the new device's identity
+    key). Deleted once fetched, or after a day.
+    """
+
+    __tablename__ = "e2ee_device_message"
+
+    user_id: int = Field(foreign_key="user.id", index=True)
+    # The E2EEDevice.device_id it is for.
+    device_id: int = Field(sa_column=Column(Integer(), nullable=False))
+    # The device that left it, when the sender named one.
+    sender_device_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer(), nullable=True)
+    )
+    body: str = Field(sa_type=Text())
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now(), index=True)
     )
 
 
@@ -4036,6 +4458,10 @@ class EncryptedMessage(SystemObject, table=True):
 
     conversation_id: int = Field(foreign_key="conversation.id", index=True)
     sender_id: int = Field(foreign_key="user.id", index=True)
+    # The sender's E2EEDevice.device_id; null for an old client (device 1).
+    sender_device_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer(), nullable=True)
+    )
 
     # Opaque AEAD ciphertext of the message body (encrypted under the content
     # key). Base64 or the client's own framing — never interpreted server-side.
@@ -4095,6 +4521,13 @@ class EncryptedMessageKey(SystemObject, table=True):
     For paid/locked messages, ``released`` starts ``False`` and is flipped to
     ``True`` only after the recipient pays, gating access to the wrapped key
     (and thus the plaintext) without the server ever reading content.
+
+    With several devices per account (docs/roadmap/MULTI_DEVICE_E2EE.md) a row
+    is for one device of the recipient: ``recipient_device_id``, null meaning
+    device 1. Rows for the sender's own other devices have ``recipient_id``
+    equal to the sender. ``algorithm`` is the key's own format (``dr-v1``,
+    ``grp-dr-v1``, ``dr-v2``, ``rewrap-v2``), null on rows written before it
+    existed, which take their message's.
     """
 
     __tablename__ = "encrypted_message_key"
@@ -4102,12 +4535,20 @@ class EncryptedMessageKey(SystemObject, table=True):
         UniqueConstraint(
             "encrypted_message_id",
             "recipient_id",
-            name="uq_encrypted_message_key_msg_recipient",
+            "recipient_device_id",
+            name="uq_encrypted_message_key_msg_recipient_device",
         ),
     )
 
     encrypted_message_id: int = Field(foreign_key="encrypted_message.id", index=True)
     recipient_id: int = Field(foreign_key="user.id", index=True)
+    # The recipient's E2EEDevice.device_id; null for device 1.
+    recipient_device_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer(), nullable=True)
+    )
+    algorithm: Optional[str] = Field(default=None, sa_type=String(32), max_length=32)
+    # This key's X3DH envelope, for a dr-v1 key inside a dr-v2 message.
+    envelope: Optional[str] = Field(default=None, sa_type=Text())
 
     # Content key wrapped to this recipient's ratchet session (opaque).
     wrapped_key: str = Field(sa_type=Text())
@@ -4303,4 +4744,152 @@ class Memory(SystemObject, table=True):
         sa_column=Column(
             DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# FreeIPA (docs/roadmap/FREEIPA_INTEGRATION.md): what txwtf pushed into a
+# FreeIPA domain, SSH keys, and the machines registered through txwtf.
+# ---------------------------------------------------------------------------
+
+
+class FreeIPAAccountState(str, PyEnum):
+    PENDING = "pending"  # eligible, not pushed yet
+    ACTIVE = "active"  # pushed and enabled
+    DISABLED = "disabled"  # pushed and locked (disabled here, or no longer eligible)
+    CONFLICT = "conflict"  # its uid is taken by an account txwtf did not create
+    ERROR = "error"  # the last push failed; reason says why
+
+
+class FreeIPAAccount(SQLModel, table=True):
+    """A txwtf user's account in FreeIPA (D1, D4).
+
+    A row exists once a user has been eligible. It is the record of ownership:
+    txwtf modifies, disables and enables only the IPA users it has a row for,
+    and a row is ``linked`` when an admin adopted an IPA account that txwtf did
+    not create. ``uid`` is unique, so two txwtf users can never map to one IPA
+    account; a user whose computed uid is held by another row is a conflict.
+    """
+
+    __tablename__ = "freeipa_account"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", unique=True)
+    uid: str = Field(sa_type=String(64), max_length=64, unique=True)
+    # An admin's choice of uid, used instead of the computed one.
+    uid_override: Optional[str] = Field(default=None, sa_type=String(64), max_length=64)
+    state: str = Field(
+        default=FreeIPAAccountState.PENDING.value, sa_type=String(16), max_length=16
+    )
+    reason: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    linked: bool = Field(default=False)
+    # Whether the account exists in FreeIPA (made by txwtf, or linked).
+    created_in_ipa: bool = Field(default=False)
+    ssh_keys_hash: Optional[str] = Field(
+        default=None, sa_type=String(64), max_length=64
+    )
+    synced_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class FreeIPAGroupMap(SQLModel, table=True):
+    """A txwtf group whose membership is pushed to a FreeIPA group (D5)."""
+
+    __tablename__ = "freeipa_group_map"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    group_id: int = Field(foreign_key="group.id", unique=True)
+    ipa_name: str = Field(sa_type=String(255), max_length=255, unique=True)
+    # True when a machine grant made it, not an admin's mapping: it goes when
+    # the last grant does.
+    implicit: bool = Field(default=False)
+    # Whether txwtf created the IPA group. Only then does unmapping delete it;
+    # a group that already existed keeps everything but txwtf's members.
+    created_in_ipa: bool = Field(default=False)
+    created_by: Optional[int] = Field(default=None, foreign_key="user.id")
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class UserSSHKey(SQLModel, table=True):
+    """One SSH public key on a user's profile (D7), as parsed by
+    txwtf.core.ssh_keys and pushed to FreeIPA as ``ipasshpubkey``."""
+
+    __tablename__ = "user_ssh_key"
+    __table_args__ = (
+        UniqueConstraint("user_id", "fingerprint", name="uix_user_ssh_key_fp"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    key_type: str = Field(sa_type=String(64), max_length=64)
+    key_data: str = Field(sa_type=Text())
+    comment: str = Field(default="", sa_type=String(255), max_length=255)
+    fingerprint: str = Field(sa_type=String(64), max_length=64)
+    bits: Optional[int] = Field(default=None)
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class MachineState(str, PyEnum):
+    REGISTERED = "registered"  # a host in FreeIPA, not enrolled yet
+    ENROLLED = "enrolled"  # FreeIPA holds a keytab for it
+    ERROR = "error"  # the last change could not be pushed; reason says why
+
+
+class Machine(SQLModel, table=True):
+    """A machine registered through txwtf: one FreeIPA host, with one HBAC rule
+    and one sudo rule named ``<prefix>m<id>`` (D7)."""
+
+    __tablename__ = "machine"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(sa_type=String(63), max_length=63)
+    fqdn: str = Field(sa_type=String(253), max_length=253, unique=True)
+    owner_user_id: int = Field(foreign_key="user.id", index=True)
+    description: str = Field(default="", sa_type=String(255), max_length=255)
+    state: str = Field(
+        default=MachineState.REGISTERED.value, sa_type=String(16), max_length=16
+    )
+    reason: Optional[str] = Field(default=None, sa_type=String(512), max_length=512)
+    enrolled_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    synced_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+    )
+
+
+class MachineGrant(SQLModel, table=True):
+    """Access to a machine for one user or one group; ``sudo`` adds root (D7).
+    The owner's access is implicit and has no row."""
+
+    __tablename__ = "machine_grant"
+    __table_args__ = (
+        UniqueConstraint("machine_id", "user_id", name="uix_machine_grant_user"),
+        UniqueConstraint("machine_id", "group_id", name="uix_machine_grant_group"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    machine_id: int = Field(foreign_key="machine.id", index=True)
+    user_id: Optional[int] = Field(default=None, foreign_key="user.id", index=True)
+    group_id: Optional[int] = Field(default=None, foreign_key="group.id", index=True)
+    sudo: bool = Field(default=False)
+    granted_by: Optional[int] = Field(default=None, foreign_key="user.id")
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
     )

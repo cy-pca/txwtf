@@ -6,9 +6,13 @@ name: cvcpkg validate
 #   - scripts/cvcpkg_pins.py check: poetry.lock is on the versions cvcpkg
 #     ships;
 #   - scripts/cvcpkg_pins.py recipe-check: txwtf-cp312 depends on exactly what
-#     poetry.lock installs with the production extras, and
-#     .github/cvcpkg-test-requirements.yaml (ci.yaml's test lanes) lists what
-#     it installs with the dev group and TEST_EXTRAS.
+#     poetry.lock installs with the production extras, plus pycvc and libcvc,
+#     and .github/cvcpkg-test-requirements.yaml (ci.yaml's test lanes) lists
+#     what it installs with the dev group and TEST_EXTRAS.
+#
+# pycvc-cp312's and libcvc's recipes are transfix/libcvc's (cvcpkg/recipes),
+# not cy-pca/cvcpkg's: they are overlaid from the libcvc tag deploy/libcvc.pins
+# names (v<upstream version>).
 #
 # CVCPKG_SHA pins cy-pca/cvcpkg: the CLI and its bundled recipe tree, i.e. the
 # shared dependency set. Recipes that open cvcpkg PRs add or update are
@@ -21,6 +25,8 @@ on:
   pull_request:
     paths:
       - "recipes/**"
+      - "deploy/libcvc.pins"
+      - "share/txwtf/**"
       - "pyproject.toml"
       - "poetry.lock"
       - "clients/python/pyproject.toml"
@@ -32,6 +38,8 @@ on:
     branches: ["master"]
     paths:
       - "recipes/**"
+      - "deploy/libcvc.pins"
+      - "share/txwtf/**"
       - "pyproject.toml"
       - "poetry.lock"
       - "clients/python/pyproject.toml"
@@ -49,8 +57,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # cy-pca/cvcpkg master, 2026-10-12.
-  CVCPKG_SHA: 77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+  # cy-pca/cvcpkg 2.5.19 (its release commit, 2026-12-18).
+  CVCPKG_SHA: 0b936b4b369a8f693fa79342ee1e4181569a433e
   # Open cvcpkg PRs whose recipes to overlay, one "<pr>:<sha>" per line
   # (as a >- block); none pending.
   CVCPKG_PENDING: ""
@@ -116,6 +124,20 @@ jobs:
             echo "cvcpkg#${pr} @ ${sha:0:10}: $(ls "${out}" | wc -l) recipe(s) overlaid"
             dirs="${dirs} --recipes-dir ${out}"
           done
+          # libcvc's own recipes (libcvc, pycvc-cp312, arisrvx), at the release
+          # deploy/libcvc.pins names.
+          libcvc="$(sed -n 's/^libcvc==\([0-9.]*\)+.*/\1/p' deploy/libcvc.pins)"
+          test -n "${libcvc}"
+          lsrc="${CI_SCRATCH}/libcvc-src"
+          rm -rf "${lsrc}" "${CI_SCRATCH}/libcvc-recipes"
+          git init -q "${lsrc}"
+          git -C "${lsrc}" remote add origin https://github.com/transfix/libcvc.git
+          git -C "${lsrc}" fetch -q --depth 1 --filter=tree:0 origin "refs/tags/v${libcvc}"
+          mkdir -p "${CI_SCRATCH}/libcvc-recipes"
+          git -C "${lsrc}" archive FETCH_HEAD cvcpkg/recipes \
+            | tar -x -C "${CI_SCRATCH}/libcvc-recipes" --strip-components=1
+          echo "transfix/libcvc v${libcvc}: $(ls "${CI_SCRATCH}/libcvc-recipes/recipes" | wc -l) recipe(s) overlaid"
+          dirs="${dirs} --recipes-dir ${CI_SCRATCH}/libcvc-recipes/recipes"
           echo "CVCPKG_RECIPE_DIRS=${dirs}" >> "${GITHUB_ENV}"
 
       - name: cvcpkg validate recipes/

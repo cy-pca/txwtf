@@ -3788,6 +3788,74 @@ class TestSocialPublicEndpoints(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("pinned_post", data)
                 self.assertEqual(data["pinned_post"]["id"], post2_id)
 
+    async def test_hashtag_timeline_counts_only_visible_posts(self):
+        """The tag timeline's total and has_more count only the posts the
+        signed-in viewer may see. Unlisted posts are listed to their author
+        only."""
+        async with LifespanManager(self._app, startup_timeout=30) as manager:
+            author, author_token, _ = await self._register_and_login(manager)
+            viewer, viewer_token, _ = await self._register_and_login(manager)
+            author_headers = {"Authorization": f"Bearer {author_token}"}
+            viewer_headers = {"Authorization": f"Bearer {viewer_token}"}
+
+            async with get_client(manager.app, author_headers) as ac:
+                for visibility in ("public", "unlisted", "followers", "private"):
+                    response = await ac.post(
+                        "/social/posts",
+                        json={
+                            "content": f"{visibility} post #seentag",
+                            "visibility": visibility,
+                        },
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+
+            async def page(headers, limit):
+                async with get_client(manager.app, headers) as ac:
+                    response = await ac.get(
+                        "/social/timeline/tag/seentag", params={"limit": limit}
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    data = response.json()
+                    # Sorted: posts made in the same second tie on created_at.
+                    return sorted(p["visibility"] for p in data["posts"]), data
+
+            # A stranger sees the public post only; the other three tagged
+            # posts are neither counted nor reported as more to load.
+            posts, data = await page(viewer_headers, 1)
+            self.assertEqual(posts, ["public"])
+            self.assertEqual(data["total"], 1)
+            self.assertFalse(data["has_more"])
+
+            # Following the author opens the followers-only post.
+            async with get_client(manager.app, viewer_headers) as ac:
+                response = await ac.post(
+                    "/social/follow", json={"user_id": author["id"]}
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+            posts, data = await page(viewer_headers, 1)
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(data["total"], 2)
+            self.assertTrue(data["has_more"])
+            posts, data = await page(viewer_headers, 2)
+            self.assertEqual(posts, ["followers", "public"])
+            self.assertFalse(data["has_more"])
+
+            # A mutual follow opens the private post. The unlisted post stays
+            # out of the viewer's listing; its author sees all four.
+            async with get_client(manager.app, author_headers) as ac:
+                response = await ac.post(
+                    "/social/follow", json={"user_id": viewer["id"]}
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+            posts, data = await page(viewer_headers, 4)
+            self.assertEqual(posts, ["followers", "private", "public"])
+            self.assertEqual(data["total"], 3)
+            self.assertFalse(data["has_more"])
+            posts, data = await page(author_headers, 4)
+            self.assertEqual(posts, ["followers", "private", "public", "unlisted"])
+            self.assertEqual(data["total"], 4)
+            self.assertFalse(data["has_more"])
+
     async def test_unpin_post_from_hashtag(self):
         """The owner clears a pin with an explicit null pinned_post_id."""
         async with LifespanManager(self._app, startup_timeout=30) as manager:

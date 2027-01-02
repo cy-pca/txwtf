@@ -68,6 +68,7 @@ from txwtf.core.federation import (
     build_key_id,
     sign_request,
     body_sha256_hex,
+    peer_origin,
 )
 from txwtf.core.model import (
     FederatedAuthGroupPolicy,
@@ -641,12 +642,9 @@ async def register_with_peer(
     )
     headers["content-type"] = "application/json"
 
-    base = (peer.federation_base_url or "").rstrip("/")
-    # federation_base_url points at ".../federation"; the registration path is
-    # rooted, so strip the suffix rather than concatenating it twice.
-    if base.endswith("/federation"):
-        base = base[: -len("/federation")]
-    url = base + CLIENT_REGISTRATION_PATH
+    # The registration path is rooted, so append it to the peer's origin
+    # rather than to its ".../federation" base.
+    url = peer_origin(peer.federation_base_url) + CLIENT_REGISTRATION_PATH
 
     status, payload = await _http(
         "POST",

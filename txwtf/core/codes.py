@@ -109,6 +109,15 @@ SystemLogEventCode = IntEnum(
         # refused one, has to be answerable from the log.
         "OIDCDeviceAuthorizationApproved",
         "OIDCDeviceAuthorizationDenied",
+        # Call tokens (docs/roadmap/CALLS_AND_GUESTS.md, C1e): a new calls
+        # signing key was made, to start signing at its not_before.
+        "CallSigningKeyRotated",
+        # Guest accounts (docs/roadmap/CALLS_AND_GUESTS.md, C1a): a guest row
+        # made for a device key or a hub client, removed by the idle job, or
+        # merged into an account on sign-in.
+        "GuestCreated",
+        "GuestRemoved",
+        "GuestMerged",
     ],
 )
 
@@ -304,6 +313,66 @@ ErrorCode = IntEnum(
         # account. One code for all three, so the response does not say
         # whether the account exists (appended to preserve values).
         "InvalidCredentials",
+        # Multi-device E2EE (appended to preserve values). See
+        # docs/roadmap/MULTI_DEVICE_E2EE.md.
+        "E2EEDeviceNotFound",
+        "E2EEDeviceConflict",
+        "E2EEDeviceLimitExceeded",
+        # Multi-device E2EE phase S2: account keys, signed device lists and
+        # device messages (appended to preserve values).
+        "E2EEAccountNotFound",
+        "E2EEDeviceListInvalid",
+        "E2EEDeviceListStale",
+        "E2EEDeviceMessageLimitExceeded",
+        # Multi-device E2EE phase S3: a dr-v2 send whose keys don't cover the
+        # recipients' devices (appended to preserve values).
+        "E2EEDeviceMismatch",
+        # Traffic analytics TA6: a request from a country the country policy
+        # refuses (appended to preserve values). See
+        # docs/roadmap/TRAFFIC_ANALYTICS.md, section 7.
+        "CountryRefused",
+        # Call tokens, C1e of docs/roadmap/CALLS_AND_GUESTS.md (appended to
+        # preserve values): no calls key may sign yet (every one is still
+        # before its not_before).
+        "CallKeyUnavailable",
+        # Guest accounts, C1a of docs/roadmap/CALLS_AND_GUESTS.md (appended to
+        # preserve values). GuestNotAllowed: a guest session on a route only an
+        # account may use. GuestLoginRefused: a bad, reused or expired
+        # challenge or signature. GuestsDisabled: guest sign-in is off here.
+        "GuestNotAllowed",
+        "GuestLoginRefused",
+        "GuestsDisabled",
+        # Calls, C1c of docs/roadmap/CALLS_AND_GUESTS.md (appended to preserve
+        # values). CallUnavailable: a call refused as a whole, for whatever
+        # reason (the caller is never told which). CallFull: past
+        # calls.max_members. CallEnded: answering a call that has ended or no
+        # longer rings this member. CallBusy: accepting while in another call.
+        "CallUnavailable",
+        "CallNotFound",
+        "CallFull",
+        "CallEnded",
+        "CallBusy",
+        # Bridged conversations (docs/ENCRYPTED_MESSAGING.md, appended to
+        # preserve values). E2EEConversationBridged: encrypting a conversation
+        # that reaches a Direct Connect hub. E2EEConversationEncrypted: a
+        # plaintext message into an end-to-end encrypted conversation.
+        # E2EEConversationHasGuest: encrypting a conversation with a guest, or
+        # adding a guest to an encrypted group (guests have no /e2ee routes).
+        "E2EEConversationBridged",
+        "E2EEConversationEncrypted",
+        "E2EEConversationHasGuest",
+        # FreeIPA and machines (docs/roadmap/FREEIPA_INTEGRATION.md, appended
+        # to preserve values). FreeIPADisabled: the integration is off or not
+        # configured (503). FreeIPARequestInvalid: a bad machine name, uid,
+        # group name or grant. FreeIPAConflict: the name is taken, here or in
+        # FreeIPA. FreeIPAObjectNotFound: no such machine, grant, user or
+        # mapped group. MachineEnrolled: resetting the enrollment password of
+        # an enrolled machine without MachineAdmin.
+        "FreeIPADisabled",
+        "FreeIPARequestInvalid",
+        "FreeIPAConflict",
+        "FreeIPAObjectNotFound",
+        "MachineEnrolled",
     ],
 )
 
@@ -710,6 +779,38 @@ PermissionCodeInfo = {
     "MediaStoreGrantAsUser": "Grant/revoke access to the current user's encrypted media",
     "MediaStoreReadAsUser": "Fetch encrypted media ciphertext and own wrapped key for objects granted to the current user",
     "OIDCClientAdmin": "ADMIN: Register, inspect, rotate and delete OIDC relying-party clients",
+    # Country policy (docs/roadmap/TRAFFIC_ANALYTICS.md, section 7). Holding
+    # TrafficCountryPolicyExempt exempts an account from the policy; the admin
+    # group holds it like every other code.
+    "TrafficCountryPolicyGet": "ADMIN: View the country deny/allow policy",
+    "TrafficCountryPolicySet": "ADMIN: Change the country deny/allow policy",
+    "TrafficCountryPolicyExempt": "ADMIN: Exempt from the country deny/allow policy",
+    # Traffic analytics admin API (TRAFFIC_ANALYTICS.md, section 4): live
+    # figures, series and top-N tables under /admin/traffic/.
+    "StatsTrafficView": "View traffic analytics (live rates, series, top countries and groups)",
+    # Public traffic figures (TRAFFIC_ANALYTICS.md, section 8): what
+    # /stats/public shows, under /admin/traffic/public.
+    "TrafficPublicStatsGet": "ADMIN: View what the public traffic figures show",
+    "TrafficPublicStatsSet": "ADMIN: Turn the public traffic figures off or on, or hide sections",
+    # Guest accounts (CALLS_AND_GUESTS.md, C1a): sign a sublevels hub's NMDC
+    # client in as a guest by its relay client id (POST /guest/login/hub).
+    # Meant for the hub's own service account on its embedded TX.WTF.
+    "GuestLoginAsHub": "ADMIN: Sign a hub's client in as a guest (POST /guest/login/hub)",
+    # Calls and guests settings (CALLS_AND_GUESTS.md, C1d): calls.* and
+    # guests.* under /admin/calls/settings.
+    "CallSettingsGet": "ADMIN: View the calls and guest settings",
+    "CallSettingsSet": "ADMIN: Change the calls and guest settings",
+    # FreeIPA (FREEIPA_INTEGRATION.md, D5): the integration's settings, sync
+    # state, group mapping and account links under /admin/freeipa.
+    "FreeIPAAdmin": "ADMIN: Configure the FreeIPA integration, view and run its sync, map groups and link accounts",
+    # Machines (D7): register a machine as a FreeIPA host, get its enrollment
+    # password, and grant or revoke access to machines you own. No group holds
+    # it by default; an admin grants it to the groups that may have machines.
+    "MachineOwn": "Register machines and manage access to the machines you own",
+    "MachineAdmin": "ADMIN: List and manage every machine and its access grants",
+    # SSH public keys on a user's profile (D7), pushed to FreeIPA.
+    "SSHKeyManageSelf": "Add, list and remove your own SSH public keys",
+    "SSHKeyAdmin": "ADMIN: List and remove any user's SSH public keys",
     "NUM_CODES": "INTERNAL: Sentinel value representing the count of valid codes. DO NOT USE as a permission.",
 }
 
@@ -1013,6 +1114,32 @@ class PermissionGroups:
         PermissionCode.MailboxBidCreate,
         PermissionCode.MailboxBidCancel,
         PermissionCode.MailboxBidList,
+        # SSH public keys (FREEIPA_INTEGRATION.md, D7)
+        PermissionCode.SSHKeyManageSelf,
+    )
+    # A guest account (docs/roadmap/CALLS_AND_GUESTS.md, C1a): a device key
+    # signed in, with no password. It reads and writes the DMs it is in,
+    # starts a 1:1 DM, blocks, and reads its own record. It has no group
+    # memberships to share with accounts, so it lists no users, and no
+    # storage, wallet, posting or settings codes. Routes refuse a guest
+    # session outside txwtf.api.guests.GUEST_ROUTES whatever it holds; these
+    # codes are what those routes check.
+    guest = (
+        # Reading site settings (the default avatar, for one) as its own
+        # record is shown; no settings route is open to a guest.
+        PermissionCode.SettingReadAsOwner,
+        PermissionCode.SettingHasAsOwner,
+        PermissionCode.UserReadSelf,
+        PermissionCode.SocialDMSendAsUser,
+        PermissionCode.SocialDMReadAsUser,
+        PermissionCode.SocialDMReactionCreateAsUser,
+        PermissionCode.SocialDMReactionDeleteAsUser,
+        PermissionCode.SocialDMReactionReadAsUser,
+        PermissionCode.SocialConversationCreateAsUser,
+        # Blocks are checked with the follow codes (txwtf.core.social).
+        PermissionCode.SocialFollowCreateAsUser,
+        PermissionCode.SocialFollowDeleteAsUser,
+        PermissionCode.SocialFollowReadAsUser,
     )
     site_admin = (
         # Site logo management (admin only for write)
@@ -1080,6 +1207,7 @@ class PermissionGroups:
         PermissionCode.StatsTransferView,
         PermissionCode.StatsApiView,
         PermissionCode.StatsUserView,
+        PermissionCode.StatsTrafficView,
         PermissionCode.StatsJobView,
         PermissionCode.StatsJobManage,
         # Data retention

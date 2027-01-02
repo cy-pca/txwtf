@@ -199,6 +199,45 @@ async def get_notifications(
     return list(result.all())
 
 
+async def count_notifications(
+    session: AsyncSession,
+    user_id: Optional[int] = None,
+    viewed: Optional[bool] = None,
+    notification_type: Optional[NotificationType] = None,
+) -> int:
+    """
+    Count the notifications :func:`get_notifications` would return without
+    paging: the same user, permissions and filters, counted in the database.
+
+    Returns:
+        The number of matching notifications
+    """
+    from sqlalchemy import func
+
+    session_user_id = getattr(session, "__user_id", None)
+    target_user_id = user_id if user_id is not None else session_user_id
+
+    if target_user_id is None:
+        return 0
+
+    if session_user_id is not None and session_user_id not in (0, 1):
+        if target_user_id == session_user_id:
+            await authorize_database_session(
+                session, PermissionCode.NotificationReadAsUser
+            )
+        else:
+            await authorize_database_session(session, PermissionCode.NotificationRead)
+
+    stmt = select(func.count(Notification.id)).where(
+        Notification.user_id == target_user_id
+    )
+    if viewed is not None:
+        stmt = stmt.where(Notification.viewed == viewed)
+    if notification_type is not None:
+        stmt = stmt.where(Notification.notification_type == notification_type)
+    return (await session.exec(stmt)).one()
+
+
 async def get_unviewed_count(
     session: AsyncSession,
     user_id: Optional[int] = None,

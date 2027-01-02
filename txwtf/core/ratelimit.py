@@ -30,6 +30,7 @@ Design notes
   (NTP correction) can neither extend nor collapse a window.
 """
 
+import functools
 import ipaddress
 import logging
 import os
@@ -120,6 +121,16 @@ DEFAULT_POLICIES: Dict[str, RatePolicy] = {
     # Endpoints that send mail or create accounts — abuse is someone else's
     # inbox, so these are tighter than the rest.
     "auth_email": RatePolicy("auth_email", limit=5, window_seconds=60),
+    # New guest rows per client address (CALLS_AND_GUESTS.md, C1a). Charged
+    # by /guest/login only when it is about to make a row, on top of the
+    # route's auth_strict: a returning guest costs nothing here, while a
+    # client minting device keys gets ten guests an hour.
+    "guest_create": RatePolicy("guest_create", limit=10, window_seconds=3600),
+    # Starting calls (POST /calls), per USER rather than per address
+    # (CALLS_AND_GUESTS.md section 4): ringing is cheap to ask for and costly
+    # to receive. On top of the per-address tiers.
+    "calls_start": RatePolicy("calls_start", limit=10, window_seconds=60),
+    "calls_start_guest": RatePolicy("calls_start_guest", limit=3, window_seconds=60),
     # Interactive search. Debounced typeahead legitimately fires several
     # requests per second while someone types, so this needs a real burst
     # allowance even though each query is comparatively costly.
@@ -132,6 +143,11 @@ DEFAULT_POLICIES: Dict[str, RatePolicy] = {
     "write": RatePolicy("write", limit=120, window_seconds=60, burst_limit=20),
     # Ordinary reads, including the public/unauthenticated ones.
     "read": RatePolicy("read", limit=300, window_seconds=60, burst_limit=60),
+    # The public traffic figures (/stats/public): no login, served from a
+    # 60 s cache, so a page or app needs about one a minute.
+    "public_stats": RatePolicy(
+        "public_stats", limit=30, window_seconds=60, burst_limit=10
+    ),
     # Static assets and user media. A single feed page pulls one request per
     # post image plus one per avatar, so ordinary browsing legitimately bursts
     # to hundreds of requests in seconds — the ``read`` budget would reject
@@ -203,10 +219,93 @@ def exempt_identities() -> frozenset:
 
     Matched against the *resolved* client identity -- the same value the
     bucket key is derived from -- so an entry means the same thing whether or
-    not the deployment sits behind a proxy.
+    not the deployment sits behind a proxy. An entry is an address, matched
+    exactly, or a network in CIDR form (``2001:db8:1:2::/64``), matched by
+    containment; :func:`is_exempt` does the matching.
     """
     raw = os.environ.get("TXWTF_RATE_LIMIT_EXEMPT_IPS", "")
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+#: The widest network an exemption entry may name, per IP version. A shorter
+#: prefix is almost certainly a typo (``203.0.113.7/0``) and would switch
+#: limiting off for a large part of the internet, so it is ignored.
+EXEMPT_MIN_PREFIX = {4: 16, 6: 32}
+
+
+@functools.lru_cache(maxsize=8)
+def _exempt_rules(raw: str):
+    """``TXWTF_RATE_LIMIT_EXEMPT_IPS`` parsed: (plain strings, addresses,
+    networks). Cached by the raw value, so each ignored entry is logged once.
+    """
+    strings, addresses, networks = set(), set(), []
+    for entry in (part.strip() for part in raw.split(",")):
+        if not entry:
+            continue
+        if "/" in entry:
+            try:
+                net = ipaddress.ip_network(entry, strict=True)
+            except ValueError:
+                logger.warning(
+                    "Ignoring rate-limit exemption %r: not a network address "
+                    "(host bits set, or not a CIDR)",
+                    entry,
+                )
+                continue
+            if net.prefixlen < EXEMPT_MIN_PREFIX[net.version]:
+                logger.warning(
+                    "Ignoring rate-limit exemption %r: wider than /%d",
+                    entry,
+                    EXEMPT_MIN_PREFIX[net.version],
+                )
+                continue
+            networks.append(net)
+            continue
+        try:
+            addresses.add(_unmapped(ipaddress.ip_address(entry)))
+        except ValueError:
+            strings.add(entry)
+    return frozenset(strings), frozenset(addresses), tuple(networks)
+
+
+def is_exempt(identity: str) -> bool:
+    """Whether ``identity`` is covered by ``TXWTF_RATE_LIMIT_EXEMPT_IPS``.
+
+    An address entry matches only that address (in any spelling of it, so
+    ``2001:DB8::1`` matches ``2001:db8::1``); it never matches a neighbour by
+    prefix. A CIDR entry matches every address inside it, which is how an
+    IPv6 client, whose address changes within its /64, is exempted. A CIDR
+    entry must have no host bits set and be at least a /16 (IPv4) or a /32
+    (IPv6); any other is ignored and logged. Entries that parse as neither
+    are compared as plain strings.
+    """
+    raw = os.environ.get("TXWTF_RATE_LIMIT_EXEMPT_IPS", "")
+    if not raw.strip():
+        return False
+    strings, addresses, networks = _exempt_rules(raw)
+    if identity in strings:
+        return True
+    try:
+        ip = _unmapped(ipaddress.ip_address(identity))
+    except ValueError:
+        return False
+    return ip in addresses or any(ip in net for net in networks)
+    if identity in entries:
+        return True
+    try:
+        ip = _unmapped(ipaddress.ip_address(identity))
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if "/" in entry:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif ip == _unmapped(ipaddress.ip_address(entry)):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
 
 
 def rate_limiting_enabled() -> bool:
@@ -235,6 +334,12 @@ def rate_limiting_enabled() -> bool:
 # configured: loopback and RFC1918/unique-local. A reverse proxy or sidecar
 # reaches the app from one of these; a client on the public internet does not,
 # so its forged header is ignored and its real peer address is used instead.
+# (An IPv4-mapped peer, ``::ffff:10.0.0.5`` from a dual-stack socket, is
+# checked as its IPv4 address.) IPv6 link-local (fe80::/10) is deliberately
+# not a default: any neighbour on the proxy's segment has such an address
+# without routing, so trusting it would let that neighbour name any client.
+# A deployment whose proxy reaches the app over link-local lists it in
+# ``TXWTF_TRUSTED_PROXIES``.
 _DEFAULT_TRUSTED_PROXY_NETS = (
     "127.0.0.0/8",
     "::1/128",
@@ -243,6 +348,73 @@ _DEFAULT_TRUSTED_PROXY_NETS = (
     "192.168.0.0/16",
     "fc00::/7",
 )
+
+#: IPv6 clients are charged by this prefix rather than by address. An IPv6
+#: host normally holds a whole /64 (SLAAC and privacy addresses rotate within
+#: it), so per-address buckets would give one client 2^64 of them.
+IPV6_CLIENT_PREFIX = 64
+
+
+def _unmapped(ip):
+    """``ip`` itself, or the IPv4 address an IPv4-mapped IPv6 address holds."""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip
+
+
+def _normalized(addr: str) -> str:
+    """``addr`` with an IPv4-mapped IPv6 address written as its IPv4 address.
+
+    A dual-stack listener reports IPv4 peers as ``::ffff:a.b.c.d``; writing
+    them as ``a.b.c.d`` keeps one client one identity on either kind of
+    socket. Anything that isn't an IP address comes back unchanged.
+    """
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return addr
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped) if mapped is not None else addr
+
+
+def client_bucket(identity: str) -> str:
+    """The address group a client's budgets and counts are keyed on.
+
+    IPv4 addresses are their own group. An IPv6 address is grouped by its
+    :data:`IPV6_CLIENT_PREFIX` (``2001:db8:1:2::/64``), because a single host
+    can use any address in its /64 and per-address keys would let it reset
+    every limit by changing address. IPv4-mapped addresses count as IPv4.
+    Values that aren't addresses (``unknown``) come back unchanged.
+    """
+    try:
+        ip = _unmapped(ipaddress.ip_address(identity))
+    except ValueError:
+        return identity
+    if ip.version == 4:
+        return str(ip)
+    return str(
+        ipaddress.IPv6Network(
+            (
+                int(ip) >> (128 - IPV6_CLIENT_PREFIX) << (128 - IPV6_CLIENT_PREFIX),
+                IPV6_CLIENT_PREFIX,
+            )
+        )
+    )
+
+
+def truncated_address(addr: str, v4_prefix: int = 24, v6_prefix: int = 48) -> str:
+    """``addr`` cut to its network (``203.0.113.0/24``, ``2001:db8:1::/48``).
+
+    For records kept for a while where the full address isn't needed. Values
+    that aren't addresses come back unchanged.
+    """
+    try:
+        ip = _unmapped(ipaddress.ip_address(addr))
+    except ValueError:
+        return addr
+    bits = ip.max_prefixlen
+    prefix = v4_prefix if ip.version == 4 else v6_prefix
+    net = int(ip) >> (bits - prefix) << (bits - prefix)
+    return str(ipaddress.ip_network((net, prefix)))
 
 
 def _parse_networks(raw: str) -> Tuple[ipaddress._BaseNetwork, ...]:
@@ -270,26 +442,43 @@ def _is_trusted(addr: str, nets: Tuple[ipaddress._BaseNetwork, ...]) -> bool:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return False
-    return any(ip in net for net in nets)
+    unmapped = _unmapped(ip)
+    return any(ip in net or unmapped in net for net in nets)
+
+
+def _unbracketed(entry: str) -> str:
+    """``[v6]`` or ``[v6]:port`` as ``v6``; anything else unchanged."""
+    if entry.startswith("["):
+        end = entry.find("]")
+        if end > 0 and (end == len(entry) - 1 or entry[end + 1] == ":"):
+            return entry[1:end]
+    return entry
 
 
 def client_identity(peer: Optional[str], forwarded_for: Optional[str]) -> str:
     """Resolve the address to charge a request to.
 
-    This is NOT :func:`txwtf.core.remote_addr`. That helper takes the
-    *left-most* ``X-Forwarded-For`` entry, which is fine for logging but fatal
-    for rate limiting: the left-most entry is whatever the client sent, so a
-    caller can rotate a forged header per request and evade every limit. Worse,
-    the nginx configs in this repo use ``$proxy_add_x_forwarded_for``, which
-    *appends* the observed peer to whatever the client supplied — so the real
-    client address is the right-most entry, not the first.
+    Every consumer of a client address uses this rule: the rate limiter, the
+    request log, the country policy, and :func:`txwtf.core.remote_addr` (login
+    and session records, system logs). The left-most ``X-Forwarded-For`` entry
+    is whatever the client sent, and the nginx configs in this repo use
+    ``$proxy_add_x_forwarded_for``, which *appends* the observed peer to
+    whatever the client supplied, so the real client address is the right-most
+    entry, not the first.
 
     The rule here: only consider ``X-Forwarded-For`` at all when the immediate
     peer is a trusted proxy, then walk the chain right-to-left and take the
     first address that is not itself a trusted proxy. That yields the real
     client for any number of chained proxies and is unspoofable from outside.
+
+    The address comes back as written, except that an IPv4-mapped IPv6
+    address (``::ffff:203.0.113.7``, how a dual-stack socket reports an IPv4
+    peer) is written as its IPv4 address, and a bracketed IPv6 entry in the
+    header (``[2001:db8::1]`` or ``[2001:db8::1]:443``) loses its brackets
+    and port. Budgets group IPv6 clients by /64 on top of this; see
+    :func:`client_bucket`.
     """
-    peer = (peer or "").strip()
+    peer = _normalized((peer or "").strip())
     nets = _trusted_networks()
     if not peer or not _is_trusted(peer, nets):
         # Direct connection (or an untrusted peer): only the socket address is
@@ -299,6 +488,7 @@ def client_identity(peer: Optional[str], forwarded_for: Optional[str]) -> str:
     for candidate in reversed([p.strip() for p in (forwarded_for or "").split(",")]):
         if not candidate:
             continue
+        candidate = _normalized(_unbracketed(candidate))
         if _is_trusted(candidate, nets):
             continue  # another hop in our own infrastructure
         try:

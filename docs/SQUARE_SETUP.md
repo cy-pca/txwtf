@@ -64,8 +64,8 @@ SQUARE_ENABLED=true              # master kill-switch
 The production compose file
 ([`docker-compose.production.yml`](../docker-compose.production.yml))
 already passes these straight into the backend container. Restart the
-backend; the values are seeded into the database `globalsettings` table
-on startup.
+backend; the values are seeded into the settings (the `square.*` rows of
+the database's `state_node` table) on startup.
 
 ```bash
 docker compose -f docker-compose.production.yml --env-file .env.production \

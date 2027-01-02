@@ -1,0 +1,17 @@
+# The .ari code base TX.WTF measures for Ariadne document coverage: the denominator of the figure
+# libcvc's reusable workflow reports (transfix/libcvc .github/workflows/ari-coverage.yml; the
+# ariadne-coverage workstream's ACV-9). The format is libcvc's tools/ari_coverage/code_base.txt:
+#
+#   gate    <area> <glob>   the area's files count toward the gated figure
+#   report  <area> <glob>   the area's files are reported, not gated
+#   exclude <glob>          no area takes these
+#
+# Globs are relative to the repository root: `**` is any number of directories, `*` and `?` match
+# within a name. A file goes to the first area that matches it, unless an exclude does.
+
+# The documents the package ships (recipes/txwtf-cp312 installs share/txwtf): server.ari, which
+# arisrvx runs beside the backend. tests/test_arisrvx.py runs it there.
+gate    server  share/txwtf/**/*.ari
+
+# Test documents are test code: tests/ari/server_client.ari runs server.ari's tests.
+exclude tests/**

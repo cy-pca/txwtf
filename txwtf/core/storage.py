@@ -38,9 +38,11 @@ from io import BytesIO
 from pathlib import Path
 from typing import (
     Any,
+    AsyncIterator,
     BinaryIO,
     Dict,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -198,6 +200,11 @@ class StorageConfig:
     s3_endpoint_url: Optional[str] = None  # S3-compatible services (SeaweedFS, etc.)
     s3_public_url_prefix: Optional[str] = None  # CDN or public URL prefix
     s3_presigned_expiry: int = 3600  # Presigned URL expiry in seconds
+    # Connection pools of the backend's two long-lived clients: one for short
+    # operations (HEAD, PUT, GET into memory, DELETE), one for streamed reads,
+    # which hold a connection until their body ends.
+    s3_max_pool_connections: int = 32
+    s3_max_stream_connections: int = 100
 
     # HTTP backend config (read-only, for referencing external content)
     http_allowed_domains: list = field(default_factory=list)
@@ -270,6 +277,12 @@ class StorageConfig:
             s3_presigned_expiry=int(
                 os.environ.get("TXWTF_STORAGE_S3_PRESIGNED_EXPIRY", "3600")
             ),
+            s3_max_pool_connections=_pool_size_env(
+                "TXWTF_STORAGE_S3_MAX_POOL_CONNECTIONS", 32
+            ),
+            s3_max_stream_connections=_pool_size_env(
+                "TXWTF_STORAGE_S3_MAX_STREAM_CONNECTIONS", 100
+            ),
             # SFTP
             sftp_host=os.environ.get("TXWTF_STORAGE_SFTP_HOST"),
             sftp_port=int(os.environ.get("TXWTF_STORAGE_SFTP_PORT", "22")),
@@ -283,6 +296,18 @@ class StorageConfig:
                 os.environ.get("TXWTF_STORAGE_MAX_FILE_SIZE", str(1024 * 1024 * 1024))
             ),
         )
+
+
+def _pool_size_env(name: str, default: int) -> int:
+    """A connection pool size from the environment: unset or empty is
+    ``default`` (the compose files pass ``${VAR:-}``); otherwise at least 1."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    size = int(raw)
+    if size < 1:
+        raise ValueError(f"{name} must be at least 1, not {size}")
+    return size
 
 
 def backend_storage_config(setting=None) -> StorageConfig:
@@ -332,6 +357,102 @@ class StoredFile:
     # Thumbnail/preview info (for large images)
     preview_storage_key: Optional[str] = None
     preview_url: Optional[str] = None
+
+
+# =============================================================================
+# Streaming, ranged reads
+# =============================================================================
+
+# The piece a reader yields at a time.
+READ_CHUNK_SIZE = 256 * 1024
+
+
+class BlobReader(ABC):
+    """A stored object opened for reading: its size, and its bytes as a stream.
+
+    ``StorageBackend.open_reader`` returns one once it has found the object, so
+    a server can answer a HEAD, or check a Range against ``size``, before it
+    reads any bytes. ``iter_range`` yields the inclusive byte range
+    ``start``..``end`` in pieces of at most ``chunk_size``; only the fallback
+    (``BytesReader``) holds the whole object in memory.
+    """
+
+    def __init__(self, size: int):
+        self.size = size
+
+    def _bounds(self, start: int, end: Optional[int]) -> Tuple[int, int]:
+        """``start`` and the last byte to read: ``end``, or the object's last
+        byte when ``end`` is None or past it. ``start == size`` is empty."""
+        if start < 0 or start > self.size or (end is not None and end < start):
+            raise ValueError(f"bad range {start}-{end} of {self.size} bytes")
+        last = self.size - 1 if end is None else min(end, self.size - 1)
+        return start, last
+
+    @abstractmethod
+    def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        """Yield bytes ``start``..``end`` (inclusive; None is the last byte)."""
+
+    async def aclose(self) -> None:
+        """Release what the reader still holds. Safe to call more than once;
+        a later ``iter_range`` still works."""
+
+
+class BytesReader(BlobReader):
+    """A reader over bytes already in memory: the fallback for backends with
+    no ranged read of their own."""
+
+    def __init__(self, data: bytes):
+        super().__init__(len(data))
+        self._data = data
+
+    async def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        start, last = self._bounds(start, end)
+        view = memoryview(self._data)
+        for at in range(start, last + 1, chunk_size):
+            yield bytes(view[at : min(at + chunk_size, last + 1)])
+
+
+class FileReader(BlobReader):
+    """A file on the local filesystem, read a piece at a time from ``start``."""
+
+    def __init__(self, path: Path, size: int):
+        super().__init__(size)
+        self._path = path
+
+    async def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        start, last = self._bounds(start, end)
+        remaining = last - start + 1
+        if remaining <= 0:
+            return
+        f = await asyncio.to_thread(open, self._path, "rb")
+        try:
+            await asyncio.to_thread(f.seek, start)
+            while remaining > 0:
+                chunk = await asyncio.to_thread(f.read, min(chunk_size, remaining))
+                if not chunk:
+                    logger.warning(
+                        "storage: %s ended %d bytes early", self._path, remaining
+                    )
+                    return
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            f.close()
 
 
 # =============================================================================
@@ -391,6 +512,22 @@ class StorageBackend(ABC):
             File content as bytes
         """
         pass
+
+    async def open_reader(self, storage_key: str) -> BlobReader:
+        """
+        Open a stored object for streaming, ranged reads.
+
+        Raises FileNotFoundError when there is no such object. This default
+        reads the whole object (``retrieve``) into a ``BytesReader``; backends
+        that can read a range without that override it.
+
+        Args:
+            storage_key: The key returned from store()
+
+        Returns:
+            A BlobReader with the object's size
+        """
+        return BytesReader(await self.retrieve(storage_key))
 
     @abstractmethod
     async def delete(self, storage_key: str) -> bool:
@@ -479,6 +616,10 @@ class StorageBackend(ABC):
                     f"update: failed to delete superseded key {storage_key}: {e}"
                 )
         return stored
+
+    async def close(self) -> None:
+        """Release long-lived connections (S3's clients). The backend stays
+        usable: the next operation opens what it needs again."""
 
     def _compute_checksum(self, data: bytes) -> str:
         """Compute SHA-256 checksum of data."""
@@ -792,6 +933,17 @@ class FilesystemStorageBackend(StorageBackend):
             raise FileNotFoundError(f"File not found: {storage_key}")
         return await asyncio.to_thread(full_path.read_bytes)
 
+    async def open_reader(self, storage_key: str) -> BlobReader:
+        """Open a file on the local filesystem for ranged reads."""
+        full_path = Path(self.config.fs_base_path) / storage_key
+        try:
+            st = await asyncio.to_thread(full_path.stat)
+        except (FileNotFoundError, NotADirectoryError):
+            raise FileNotFoundError(f"File not found: {storage_key}") from None
+        if not full_path.is_file():
+            raise FileNotFoundError(f"File not found: {storage_key}")
+        return FileReader(full_path, st.st_size)
+
     async def delete(self, storage_key: str) -> bool:
         """Delete file from local filesystem."""
         full_path = Path(self.config.fs_base_path) / storage_key
@@ -880,6 +1032,45 @@ class FilesystemStorageBackend(StorageBackend):
 # =============================================================================
 
 
+class _LoopBoundClient:
+    """An aiobotocore client kept open on the event loop that opened it.
+
+    aiohttp binds a client's connector to the running loop, so a client can't
+    be used from another one. ``get`` opens the client on first use, once
+    however many callers ask at the same time, and opens a new one when the
+    loop has changed (tests run each on a loop of their own). A client left
+    on another loop is dropped: it can't be closed from this one.
+    """
+
+    def __init__(self, open_client):
+        self._open_client = open_client  # () -> the client's context manager
+        self._context = None
+        self._client = None
+        self._loop = None
+        self._lock = None
+
+    async def get(self):
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._client is not None:
+                logger.info("storage: event loop changed; opening a new S3 client")
+            self._context = self._client = None
+            self._loop, self._lock = loop, asyncio.Lock()
+        if self._client is None:
+            async with self._lock:
+                if self._client is None:
+                    context = self._open_client()
+                    self._client = await context.__aenter__()
+                    self._context = context
+        return self._client
+
+    async def close(self) -> None:
+        context, loop = self._context, self._loop
+        self._context = self._client = self._loop = self._lock = None
+        if context is not None and loop is asyncio.get_running_loop():
+            await context.__aexit__(None, None, None)
+
+
 class S3StorageBackend(StorageBackend):
     """
     Amazon S3 or S3-compatible storage backend.
@@ -895,18 +1086,29 @@ class S3StorageBackend(StorageBackend):
     def __init__(self, config: StorageConfig):
         super().__init__(config)
         self._session = None
+        # Two long-lived clients: a fresh client's first call costs 40-50 ms
+        # of CPU (botocore's per-client caches); on an open client an
+        # operation costs about 2 ms.
+        # Streamed GETs hold a connection until their body ends, so they get
+        # a pool of their own and a pool full of downloads never blocks a
+        # HEAD, PUT or DELETE.
+        self._ops = _LoopBoundClient(
+            lambda: self._open_client(config.s3_max_pool_connections)
+        )
+        self._streams = _LoopBoundClient(
+            lambda: self._open_client(config.s3_max_stream_connections)
+        )
 
     @property
     def backend_type(self) -> StorageBackendType:
         return StorageBackendType.S3
 
-    def _s3(self):
-        """Open an S3 client, used as ``async with self._s3() as s3:``.
+    def _open_client(self, max_pool_connections: int):
+        """A new S3 client's context manager, for ``_LoopBoundClient``.
 
         Talks to aiobotocore directly (aioboto3 is a thin wrapper over it whose
         releases pin old aiobotocore/botocore lines). The botocore session is
-        created once and reused; each operation gets its own short-lived
-        client, as before.
+        created once and reused.
         """
         if self._session is None:
             try:
@@ -917,13 +1119,31 @@ class S3StorageBackend(StorageBackend):
                     "Install with: pip install 'txwtf[s3]'"
                 )
             self._session = get_session()
+        from botocore.config import Config
+
         return self._session.create_client(
             "s3",
             endpoint_url=self.config.s3_endpoint_url,
             region_name=self.config.s3_region,
             aws_access_key_id=self.config.s3_access_key,
             aws_secret_access_key=self.config.s3_secret_key,
+            config=Config(max_pool_connections=max_pool_connections),
         )
+
+    async def _client(self):
+        """The client for short operations."""
+        return await self._ops.get()
+
+    async def _stream_client(self):
+        """The client for streamed GETs (``S3Reader``)."""
+        return await self._streams.get()
+
+    async def close(self) -> None:
+        """Close both clients and their connections (at app shutdown)."""
+        try:
+            await self._ops.close()
+        finally:
+            await self._streams.close()
 
     async def store(
         self,
@@ -937,14 +1157,14 @@ class S3StorageBackend(StorageBackend):
         data = self._get_data_bytes(file_data)
         storage_key = self._generate_storage_key(filename, user_id, True)
 
-        async with self._s3() as s3:
-            await s3.put_object(
-                Bucket=self.config.s3_bucket,
-                Key=storage_key,
-                Body=data,
-                ContentType=mime_type,
-                Metadata=metadata or {},
-            )
+        s3 = await self._client()
+        await s3.put_object(
+            Bucket=self.config.s3_bucket,
+            Key=storage_key,
+            Body=data,
+            ContentType=mime_type,
+            Metadata=metadata or {},
+        )
 
         # Generate public URL if configured
         if self.config.s3_public_url_prefix:
@@ -965,26 +1185,41 @@ class S3StorageBackend(StorageBackend):
 
     async def retrieve(self, storage_key: str) -> bytes:
         """Retrieve file from S3."""
-        async with self._s3() as s3:
-            response = await s3.get_object(
+        s3 = await self._client()
+        response = await s3.get_object(
+            Bucket=self.config.s3_bucket,
+            Key=storage_key,
+        )
+        return await response["Body"].read()
+
+    async def open_reader(self, storage_key: str) -> BlobReader:
+        """Open an S3 object for ranged reads: a HEAD for its size, then a
+        ranged GetObject per ``iter_range`` on the streaming client."""
+        s3 = await self._client()
+        try:
+            head = await s3.head_object(
                 Bucket=self.config.s3_bucket,
                 Key=storage_key,
             )
-            return await response["Body"].read()
+        except Exception as e:
+            if _s3_not_found(e):
+                raise FileNotFoundError(f"File not found: {storage_key}") from None
+            raise
+        return S3Reader(self, storage_key, int(head["ContentLength"]))
 
     async def delete(self, storage_key: str) -> bool:
         """Delete file from S3."""
-        async with self._s3() as s3:
-            try:
-                await s3.delete_object(
-                    Bucket=self.config.s3_bucket,
-                    Key=storage_key,
-                )
-                logger.info(f"Deleted file from S3: {storage_key}")
-                return True
-            except Exception as e:
-                logger.error(f"Error deleting from S3: {e}")
-                return False
+        s3 = await self._client()
+        try:
+            await s3.delete_object(
+                Bucket=self.config.s3_bucket,
+                Key=storage_key,
+            )
+            logger.info(f"Deleted file from S3: {storage_key}")
+            return True
+        except Exception as e:
+            logger.error(f"Error deleting from S3: {e}")
+            return False
 
     async def get_url(
         self,
@@ -997,28 +1232,27 @@ class S3StorageBackend(StorageBackend):
 
         expiry = expires_in or self.config.s3_presigned_expiry
 
-        async with self._s3() as s3:
-            url = await s3.generate_presigned_url(
-                "get_object",
-                Params={
-                    "Bucket": self.config.s3_bucket,
-                    "Key": storage_key,
-                },
-                ExpiresIn=expiry,
-            )
-            return url
+        s3 = await self._client()
+        return await s3.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.config.s3_bucket,
+                "Key": storage_key,
+            },
+            ExpiresIn=expiry,
+        )
 
     async def exists(self, storage_key: str) -> bool:
         """Check if file exists in S3."""
-        async with self._s3() as s3:
-            try:
-                await s3.head_object(
-                    Bucket=self.config.s3_bucket,
-                    Key=storage_key,
-                )
-                return True
-            except Exception:
-                return False
+        s3 = await self._client()
+        try:
+            await s3.head_object(
+                Bucket=self.config.s3_bucket,
+                Key=storage_key,
+            )
+            return True
+        except Exception:
+            return False
 
     async def update(
         self,
@@ -1031,14 +1265,14 @@ class S3StorageBackend(StorageBackend):
     ) -> StoredFile:
         """Overwrite the object at an existing key in place (key stays stable)."""
         data = self._get_data_bytes(file_data)
-        async with self._s3() as s3:
-            await s3.put_object(
-                Bucket=self.config.s3_bucket,
-                Key=storage_key,
-                Body=data,
-                ContentType=mime_type,
-                Metadata=metadata or {},
-            )
+        s3 = await self._client()
+        await s3.put_object(
+            Bucket=self.config.s3_bucket,
+            Key=storage_key,
+            Body=data,
+            ContentType=mime_type,
+            Metadata=metadata or {},
+        )
 
         if self.config.s3_public_url_prefix:
             public_url = f"{self.config.s3_public_url_prefix}/{storage_key}"
@@ -1055,6 +1289,48 @@ class S3StorageBackend(StorageBackend):
             checksum=self._compute_checksum(data),
             backend_type=self.backend_type,
         )
+
+
+def _s3_not_found(error: Exception) -> bool:
+    """Whether a botocore ClientError says there is no such key."""
+    response = getattr(error, "response", None)
+    if not isinstance(response, dict):
+        return False
+    code = str(response.get("Error", {}).get("Code", ""))
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return code in ("404", "NoSuchKey", "NotFound") or status == 404
+
+
+class S3Reader(BlobReader):
+    """An S3 object, streamed by a ranged GetObject (one per ``iter_range``)
+    on the backend's streaming client. The GET's connection goes back to that
+    client's pool when the body ends or the iteration is closed."""
+
+    def __init__(self, backend: "S3StorageBackend", storage_key: str, size: int):
+        super().__init__(size)
+        self._backend = backend
+        self._key = storage_key
+
+    async def iter_range(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+        chunk_size: int = READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        start, last = self._bounds(start, end)
+        if last < start:
+            return
+        params = {"Bucket": self._backend.config.s3_bucket, "Key": self._key}
+        if start > 0 or last < self.size - 1:
+            params["Range"] = f"bytes={start}-{last}"
+        s3 = await self._backend._stream_client()
+        response = await s3.get_object(**params)
+        body = response["Body"]
+        try:
+            async for chunk in body.iter_chunks(chunk_size):
+                yield chunk
+        finally:
+            body.close()
 
 
 # =============================================================================
@@ -1373,6 +1649,11 @@ async def init_storage_backend(
     if config is None:
         config = StorageConfig.from_env()
 
+    if _storage_backend is not None:
+        # Initialized again without a shutdown: don't leave the old
+        # backend's clients open.
+        await _storage_backend.close()
+
     _storage_config = config
 
     if config.backend_type == StorageBackendType.FILESYSTEM:
@@ -1427,6 +1708,10 @@ async def shutdown_storage_backend():
         # Cleanup any connections if needed
         if isinstance(_storage_backend, SFTPStorageBackend) and _storage_backend._sftp:
             _storage_backend._sftp = None
+        try:
+            await _storage_backend.close()
+        except Exception:
+            logger.exception("storage: closing the backend failed")
 
         logger.info("Storage backend shutdown complete")
 

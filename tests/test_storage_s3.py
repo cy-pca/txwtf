@@ -32,6 +32,8 @@ container itself (Docker required), using the test-only credentials in
 seaweedfs/s3.json.
 """
 
+import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -245,17 +247,21 @@ async def s3_backend(
         pytest.skip("SeaweedFS not available")
         return
 
-    config = StorageConfig(
-        backend_type=StorageBackendType.S3,
-        s3_bucket=seaweedfs_docker["bucket"],
-        s3_endpoint_url=seaweedfs_docker["endpoint_url"],
-        s3_access_key=seaweedfs_docker["access_key"],
-        s3_secret_key=seaweedfs_docker["secret_key"],
-        s3_region=seaweedfs_docker["region"],
-    )
-
-    backend = S3StorageBackend(config)
+    backend = S3StorageBackend(_s3_config(seaweedfs_docker))
     yield backend
+    await backend.close()
+
+
+def _s3_config(seaweedfs: dict, **pools) -> StorageConfig:
+    return StorageConfig(
+        backend_type=StorageBackendType.S3,
+        s3_bucket=seaweedfs["bucket"],
+        s3_endpoint_url=seaweedfs["endpoint_url"],
+        s3_access_key=seaweedfs["access_key"],
+        s3_secret_key=seaweedfs["secret_key"],
+        s3_region=seaweedfs["region"],
+        **pools,
+    )
 
 
 # =============================================================================
@@ -305,6 +311,37 @@ class TestS3StorageBackend:
         retrieved = await s3_backend.retrieve(stored.storage_key)
 
         assert retrieved == test_content
+
+    async def test_open_reader_ranges(self, s3_backend: S3StorageBackend):
+        """open_reader: the size from a HEAD, then ranged GetObjects."""
+        test_content = os.urandom(3 * 1024 * 1024 + 17)
+        stored = await s3_backend.store(
+            file_data=test_content,
+            filename="ranged.bin",
+            mime_type="application/octet-stream",
+            user_id=1,
+        )
+        reader = await s3_backend.open_reader(stored.storage_key)
+        assert reader.size == len(test_content)
+
+        chunks = [c async for c in reader.iter_range(1000, 1999)]
+        assert b"".join(chunks) == test_content[1000:2000]
+        tail = [c async for c in reader.iter_range(len(test_content) - 10)]
+        assert b"".join(tail) == test_content[-10:]
+        chunks = [c async for c in reader.iter_range(chunk_size=256 * 1024)]
+        assert b"".join(chunks) == test_content
+        assert len(chunks) > 1
+        assert max(map(len, chunks)) <= 256 * 1024
+
+        empty = await s3_backend.store(
+            file_data=b"",
+            filename="empty.bin",
+            mime_type="application/octet-stream",
+            user_id=1,
+        )
+        reader = await s3_backend.open_reader(empty.storage_key)
+        assert reader.size == 0
+        assert [c async for c in reader.iter_range()] == []
 
     async def test_file_exists(self, s3_backend: S3StorageBackend):
         """Test checking if file exists in S3."""
@@ -481,6 +518,118 @@ class TestS3StorageWithMetadata:
         assert await s3_backend.exists(result.storage_key) is True
 
 
+# Big enough that a stream read one piece and then left alone can't have
+# arrived whole: loopback socket buffers and aiohttp's read buffer hold a
+# few MB, so the GET keeps its connection until it is read or closed.
+LONG_STREAM_SIZE = 32 * 1024 * 1024
+
+
+async def _hold_streams(backend: S3StorageBackend, key: str, n: int) -> list:
+    """``n`` streams of ``key``, each read one piece and left open: a list of
+    (the stream, the piece it read)."""
+    held = []
+    for _ in range(n):
+        reader = await backend.open_reader(key)
+        stream = reader.iter_range(chunk_size=64 * 1024)
+        held.append((stream, await asyncio.wait_for(stream.__anext__(), 30)))
+    return held
+
+
+async def _short_operations(backend: S3StorageBackend) -> None:
+    """A PUT, HEADs, a GET into memory and a DELETE."""
+    stored = await backend.store(b"small", "small.txt", "text/plain", 1)
+    assert await backend.exists(stored.storage_key) is True
+    assert await backend.retrieve(stored.storage_key) == b"small"
+    assert (await backend.open_reader(stored.storage_key)).size == 5
+    assert await backend.delete(stored.storage_key) is True
+
+
+@pytest.mark.asyncio
+class TestS3SharedClients:
+    """One long-lived client for short operations and one for streamed GETs,
+    whose connections stay checked out for as long as a download runs."""
+
+    async def test_long_streams_do_not_starve_other_operations(
+        self, seaweedfs_docker: Optional[dict]
+    ):
+        """With every streaming connection held, short operations still run,
+        and the next stream waits for a connection rather than failing."""
+        if seaweedfs_docker is None:
+            pytest.skip("SeaweedFS not available")
+        backend = S3StorageBackend(
+            _s3_config(
+                seaweedfs_docker, s3_max_pool_connections=2, s3_max_stream_connections=2
+            )
+        )
+        data = os.urandom(LONG_STREAM_SIZE)
+        key = (
+            await backend.store(data, "long.bin", "application/octet-stream", 1)
+        ).storage_key
+        held = []
+        try:
+            held = await _hold_streams(backend, key, 2)
+            await asyncio.wait_for(_short_operations(backend), 30)
+
+            # A third stream: its HEAD runs, its GET waits for a connection...
+            third = (await backend.open_reader(key)).iter_range(0, 1023)
+            first = asyncio.ensure_future(third.__anext__())
+            await asyncio.sleep(1.0)
+            assert not first.done()
+            # ...and gets one when a held stream is closed.
+            await held.pop()[0].aclose()
+            piece = await asyncio.wait_for(first, 30)
+            rest = [c async for c in third]
+            assert piece + b"".join(rest) == data[:1024]
+        finally:
+            for stream, _ in held:
+                await stream.aclose()
+            await backend.delete(key)
+            await backend.close()
+
+    async def test_more_streams_than_botocores_default_pool(
+        self, s3_backend: S3StorageBackend
+    ):
+        """botocore's pool is 10 connections. With the default pools, 12 long
+        streams run at once beside short operations, and all read to the end."""
+        data = os.urandom(LONG_STREAM_SIZE)
+        key = (
+            await s3_backend.store(data, "long.bin", "application/octet-stream", 1)
+        ).storage_key
+        held = []
+        try:
+            held = await asyncio.wait_for(_hold_streams(s3_backend, key, 12), 60)
+            await asyncio.wait_for(_short_operations(s3_backend), 30)
+
+            async def finish(stream, piece):
+                h = hashlib.sha256(piece)
+                async for chunk in stream:
+                    h.update(chunk)
+                return h.hexdigest()
+
+            digests = await asyncio.wait_for(
+                asyncio.gather(*(finish(*h) for h in held)), 120
+            )
+            assert set(digests) == {hashlib.sha256(data).hexdigest()}
+        finally:
+            for stream, _ in held:
+                await stream.aclose()
+            await s3_backend.delete(key)
+
+    async def test_one_client_each_across_operations(
+        self, s3_backend: S3StorageBackend
+    ):
+        """Every operation reuses the backend's two clients."""
+        await _short_operations(s3_backend)
+        ops, streams = await s3_backend._client(), await s3_backend._stream_client()
+        stored = await s3_backend.store(b"0123456789", "r.bin", "text/plain", 1)
+        reader = await s3_backend.open_reader(stored.storage_key)
+        assert b"".join([c async for c in reader.iter_range(2, 5)]) == b"2345"
+        await _short_operations(s3_backend)
+        assert await s3_backend._client() is ops
+        assert await s3_backend._stream_client() is streams
+        await s3_backend.delete(stored.storage_key)
+
+
 @pytest.mark.asyncio
 class TestS3ErrorHandling:
     """Test S3 storage error handling."""
@@ -489,6 +638,11 @@ class TestS3ErrorHandling:
         """Test retrieving a file that doesn't exist."""
         with pytest.raises(Exception):  # Could be ClientError or similar
             await s3_backend.retrieve("nonexistent/path/file.txt")
+
+    async def test_open_reader_nonexistent_file(self, s3_backend: S3StorageBackend):
+        """A missing key is FileNotFoundError (the content endpoint's 404)."""
+        with pytest.raises(FileNotFoundError):
+            await s3_backend.open_reader("nonexistent/path/file.txt")
 
     async def test_delete_nonexistent_file(self, s3_backend: S3StorageBackend):
         """Test deleting a file that doesn't exist (should not raise)."""

@@ -67,7 +67,7 @@ from txwtf.core.model import (
     FederatedIdentity,
     FederatedPeerStatus,
     FederationPeeringPolicy,
-    GlobalSettings,
+    StateNode,
     Group,
     GroupAssociation,
     OIDCClient,
@@ -1053,10 +1053,7 @@ class FederatedAuthTest(unittest.IsolatedAsyncioTestCase):
             # some other test had set, and look identical while doing it.
             row = (
                 await s.exec(
-                    select(GlobalSettings).where(
-                        GlobalSettings.var == "oidc.subject_format",
-                        GlobalSettings.parent_id == None,  # noqa: E711
-                    )
+                    select(StateNode).where(StateNode.path == "oidc.subject_format")
                 )
             ).first()
             self.assertIsNone(row, "precondition: no subject format is configured")

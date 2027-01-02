@@ -130,6 +130,40 @@ class TestGeoIPServicePrivateIP(unittest.TestCase):
         # Public IPv4 mapped to IPv6
         self.assertFalse(self.service._is_private_ip("::ffff:8.8.8.8"))
 
+    def test_ipv6_mapped_ipv4_any_case(self):
+        """The ``::ffff:`` prefix is matched in any case and spelling."""
+        self.assertTrue(self.service._is_private_ip("::FFFF:10.0.0.1"))
+        self.assertTrue(self.service._is_private_ip("0:0:0:0:0:ffff:a00:1"))
+        self.assertFalse(self.service._is_private_ip("::FFFF:8.8.8.8"))
+
+    def test_ipv6_link_local_whole_range(self):
+        """fe80::/10 runs to febf::; fe81: through febf: are link-local too."""
+        for addr in ("fe81::1", "fe9a::1", "feab::1", "febf:ffff::1", "FE80::1"):
+            self.assertTrue(self.service._is_private_ip(addr), addr)
+        self.assertTrue(self.service._is_private_ip("fe80::1%eth0"))
+        # fec0::/10 is past the link-local range.
+        self.assertFalse(self.service._is_private_ip("fec0::1"))
+
+    def test_ipv6_public_not_private(self):
+        """Global unicast IPv6 is looked up; ULA is fc00::/7 only."""
+        self.assertFalse(self.service._is_private_ip("2001:4860:4860::8888"))
+        self.assertFalse(self.service._is_private_ip("2a00:1450:4001::1"))
+        # Starts with "fc" as text but is ::fc0:1, not unique-local.
+        self.assertFalse(self.service._is_private_ip("fc0::1"))
+
+    def test_ipv4_link_local(self):
+        self.assertTrue(self.service._is_private_ip("169.254.10.1"))
+
+    def test_shared_and_documentation_ranges(self):
+        """Nothing that isn't globally routable is looked up."""
+        for addr in ("100.64.0.1", "203.0.113.7", "198.51.100.9", "2001:db8::1"):
+            self.assertTrue(self.service._is_private_ip(addr), addr)
+
+    def test_not_an_address(self):
+        """Junk is never looked up."""
+        self.assertTrue(self.service._is_private_ip("unknown"))
+        self.assertTrue(self.service._is_private_ip("1.2.3"))
+
 
 class TestGeoIPServiceLookup(unittest.TestCase):
     """Tests for GeoIP lookup functionality."""

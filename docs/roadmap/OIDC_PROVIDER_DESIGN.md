@@ -138,6 +138,11 @@ permissions (from `GroupPermission`) is an open question below.
 
 ## Composition with FreeIPA
 
+> **Redesigned in [FREEIPA_INTEGRATION.md](FREEIPA_INTEGRATION.md) (December 2026).** FreeIPA now sits
+> *downstream* of txwtf: txwtf pushes users, mapped groups and SSH keys into it, and can be its
+> external identity provider over the device grant (D9). FreeIPA as an identity *source* behind this
+> OIDC surface, described below, is deferred (D8).
+
 `CLOUD_INFRASTRUCTURE_PLAN.md` plans FreeIPA as an identity backend with
 local/FreeIPA/**hybrid** modes and bidirectional group sync. OIDC composes with
 this cleanly by treating FreeIPA as an identity *source behind* the OIDC surface,
@@ -250,7 +255,8 @@ for third parties (design-note #5). Concrete tasks:
   implemented.
 - [x] **Audit logging**: OIDC events land in the system log, including
   refresh-reuse and code-replay theft detection.
-- [ ] **FreeIPA as a claim source**: pluggable identity backend resolving
+- [ ] **FreeIPA as a claim source** (deferred: FREEIPA_INTEGRATION.md D8 makes FreeIPA a
+  downstream of txwtf instead): pluggable identity backend resolving
   `sub`/`email`/`groups` from FreeIPA (LDAP/Kerberos) for staff/infra, hybrid
   local+IPA users, IPA-group → `groups`-claim mapping. Depends on the FreeIPA
   track in `docs/roadmap/CLOUD_INFRASTRUCTURE_PLAN.md`. *(Ties to Open Q #3.)*

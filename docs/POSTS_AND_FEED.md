@@ -266,16 +266,21 @@ top-rated").
 
 ### Timelines
 
-The SPA's feed screen has three tabs, each backed by its own endpoint. All
-three show top-level posts only (no replies), drop deleted posts and posts
-from blocked users, apply the viewer's read level, and paginate with
-`limit` / `before_id` (`has_more` / `next_before_id` in the response).
+The SPA's feed screen has four tabs, each backed by its own endpoint. The
+first three show top-level posts only (no replies), drop deleted posts and
+posts from blocked users, apply the viewer's read level, and paginate with
+`limit` / `before_id` (`has_more` / `next_before_id` in the response). The
+fourth, **Network**, lists public posts received from peered servers; they are
+not local posts, so it pages by `cursor` / `next_cursor`, has no ranking
+modes, and its cards link to the post on its home server instead of offering
+likes and replies.
 
 | Tab | Endpoint | Authors | Visibilities |
 |-----|----------|---------|--------------|
 | Public | `GET /social/timeline/public` | everyone | `public` |
 | Following | `GET /social/timeline/home` | accounts the viewer follows + the viewer | followed: `public`, `followers`, and `private` when the follow is mutual; own posts: any |
 | Friends | `GET /social/timeline/friends` | mutual follows only | `public`, `followers`, `private` |
+| Network | `GET /social/timeline/federated` | accounts on peered servers | `public` (see [FEDERATION.md](FEDERATION.md#subscriptions-and-the-federated-timeline)) |
 
 The Following feed is **following-only** (issue #10): it never falls back
 to public posts from accounts the viewer does not follow (promoted posts
@@ -667,6 +672,7 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | GET | `/social/timeline/home` | Following timeline: followed users + own posts (`mode=`) |
 | GET | `/social/timeline/friends` | Friends timeline: mutual follows (`mode=`) |
 | GET | `/social/timeline/public/feed` | Public ranked feed (`mode=`) |
+| GET | `/social/timeline/federated` | Public posts from peered servers (`limit`, `cursor`, `include_replies`, `origin`); `/social/timeline/federated/feed` without auth |
 | GET | `/social/hashtags/{hashtag}/feed` | Hashtag feed |
 | GET | `/social/posts/{id}/analytics` | Per-post analytics |
 | GET | `/social/user/{id}/analytics` | Per-author analytics |
@@ -676,18 +682,19 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/social/dm/conversations` | List conversations |
+| GET | `/social/dm/conversations` | List conversations, each with the caller's own `unread_count` and `last_read_at` |
 | POST | `/social/dm/conversations` | Start a 1-to-1 conversation |
 | POST | `/social/dm/conversations/group` | Create a group |
 | GET | `/social/dm/conversations/{id}/messages` | List messages |
-| POST | `/social/dm/conversations/{id}/messages` | Send a message (`price_scrip`, `expires_in`) |
+| POST | `/social/dm/conversations/{id}/messages` | Send a message (`price_scrip`, `expires_in`); refused into an encrypted conversation (409 `E2EEConversationEncrypted`, ENCRYPTED_MESSAGING.md) |
 | POST | `/social/dm/conversations/{id}/read` | Mark read |
+| POST | `/social/dm/conversations/{id}/bridged` | Mark it as reaching a Direct Connect hub, so it can't be encrypted (participants; set once) |
 | PUT | `/social/dm/conversations/{id}/settings` | Set conversation settings (TTL) |
 | PUT | `/social/dm/conversations/{id}` | Rename / update group |
 | DELETE | `/social/dm/conversations/{id}` | Delete group (owner) |
 | POST | `/social/dm/conversations/{id}/leave` | Leave group |
 | GET | `/social/dm/conversations/{id}/participants` | List participants |
-| POST | `/social/dm/conversations/{id}/participants` | Add participants |
+| POST | `/social/dm/conversations/{id}/participants` | Add participants (not a guest to an encrypted group: 409 `E2EEConversationHasGuest`) |
 | DELETE | `/social/dm/conversations/{id}/participants/{user_id}` | Remove participant |
 | PUT | `/social/dm/conversations/{id}/participants/{user_id}/role` | Change role |
 | POST | `/social/dm/conversations/{id}/participants/{user_id}/transfer-ownership` | Transfer ownership |
@@ -696,6 +703,12 @@ All social endpoints are mounted under the `/social` prefix; admin billing under
 | POST | `/social/dm/messages/{id}/reactions` | Add a reaction |
 | GET | `/social/dm/messages/{id}/reactions` | List reactions |
 | DELETE | `/social/dm/messages/{id}/reactions/{emoji}` | Remove a reaction |
+
+The list carries the caller's own read state only, never another participant's:
+`unread_count` is how many messages from others came since it last read the
+conversation, and `last_read_at` is when it did (`POST .../read`, which clears the
+count). Both are `null` in a conversation's other responses. Guests get theirs too,
+since the list is one of their routes.
 
 ### Treasury & Monetization (admin / self)
 
@@ -768,7 +781,7 @@ the `user` group except where noted:
 
 ## Configuration Settings
 
-Monetization settings live in `GlobalSettings` (defaults in
+Monetization settings are the `monetization.*` settings (`state_node`; defaults in
 `MONETIZATION_SETTINGS_DEFAULTS`). Percentages are decimals in `0.0–1.0`.
 
 | Key | Default | Purpose |

@@ -1,0 +1,2278 @@
+[
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncBlockingStep::test_async_step_block_true_waits_for_process",
+  "src": "(+ 100 200)",
+  "expected": 300
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncBlockingStep::test_async_step_block_true_wakes_on_resume",
+  "src": "(+ 7 7)",
+  "expected": 14
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncBlockingStep::test_async_step_block_with_concurrency",
+  "src": "(* 2 2)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncBlockingStep::test_async_step_block_with_concurrency",
+  "src": "(* 3 3)",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncCFOSSchedulerBasic::test_async_on_complete_callback",
+  "src": "(+ 50 50)",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncCFOSSchedulerBasic::test_async_signal_handling",
+  "src": "(begin (set x 0) (+ 1 2))",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncCFOSSchedulerBasic::test_async_signal_handling",
+  "src": "(set x 99)",
+  "expected": 99
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncCFOSSchedulerSerialization::test_async_cross_machine_simulation",
+  "src": "\n        (begin\n            (set acc 1)\n            (set n 10)\n            (while (> n 1)\n                (begin\n                    (set acc (* acc n))\n                    (set n (- n 1))\n                )\n            )\n            acc\n        )\n        ",
+  "expected": 3628800
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_all_policies_complete",
+  "src": "(+ 0 100)",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_all_policies_complete",
+  "src": "(+ 1 100)",
+  "expected": 101
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_all_policies_complete",
+  "src": "(+ 2 100)",
+  "expected": 102
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_all_policies_complete",
+  "src": "(+ 3 100)",
+  "expected": 103
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_all_policies_complete",
+  "src": "(+ 4 100)",
+  "expected": 104
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_correctness",
+  "src": "(+ 5 10)",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_correctness",
+  "src": "(+ 6 12)",
+  "expected": 18
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_concurrent_correctness",
+  "src": "(+ 7 14)",
+  "expected": 21
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_round_robin_concurrent",
+  "src": "(begin 1 2)",
+  "expected": 2
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_round_robin_concurrent",
+  "src": "(begin 2 3)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestAsyncSchedulingPoliciesWithConcurrency::test_async_round_robin_concurrent",
+  "src": "(begin 3 4)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestBlockingStep::test_step_block_true_wakes_on_resume",
+  "src": "(+ 5 5)",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerBasic::test_priority_clamping",
+  "src": "(+ 3 4)",
+  "expected": 7
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerSerialization::test_cross_machine_simulation",
+  "src": "\n        (begin\n            (set counter 0)\n            (set sum 0)\n            (while (< counter 100)\n                (begin\n                    (set sum (+ sum counter))\n                    (set counter (+ counter 1))\n                )\n            )\n            sum\n        )\n        ",
+  "expected": 4950
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerSerialization::test_load_state_into_existing_scheduler",
+  "src": "(begin (set x 5) (* x x))",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerSerialization::test_serialize_multiple_processes_mid_execution",
+  "src": "(begin (set a 0) (while (< a 5) (set a (+ a 1))) a)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerSerialization::test_serialize_multiple_processes_mid_execution",
+  "src": "(begin (set b 0) (while (< b 8) (set b (+ b 1))) b)",
+  "expected": 8
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerSerialization::test_serialize_multiple_processes_mid_execution",
+  "src": "(begin (set c 0) (while (< c 3) (set c (+ c 1))) c)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestCFOSSchedulerSerialization::test_serialize_preserves_process_state",
+  "src": "(begin (set x 50) (set y 100) (+ x y))",
+  "expected": 150
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestConcurrentExecution::test_concurrent_execution_completes_correctly",
+  "src": "(begin (set x 0) (while (< x 10) (set x (+ x 1))) x)",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestConcurrentExecution::test_parallel_step_with_priority",
+  "src": "(+ 5 6)",
+  "expected": 11
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestConcurrentExecution::test_run_with_concurrency",
+  "src": "(+ 2 4)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestConcurrentExecution::test_run_with_concurrency",
+  "src": "(+ 3 6)",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestConcurrentExecution::test_run_with_concurrency",
+  "src": "(+ 4 8)",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestProcessControl::test_kill_process",
+  "src": "(begin (+ 1 2) (* 3 4))",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestProcessInformation::test_get_process_info",
+  "src": "(let ((x 5)) x)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulerEdgeCases::test_empty_script",
+  "src": "(begin)",
+  "expected": null
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulerLoop::test_run_completes_all_processes",
+  "src": "(- 10 5)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulerLoop::test_run_with_max_steps",
+  "src": "(begin 1 2 3 4 5 6 7 8 9 10)",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_priority_always_selects_highest",
+  "src": "(begin 7 8 9)",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_priority_rr_highest_priority_group_first",
+  "src": "(begin 10 11 12)",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_priority_rr_policy",
+  "src": "(- 5 1)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_round_robin_cycles_through_all",
+  "src": "(begin (set x 0) (while (< x 5) (set x (+ x 1))) x)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_round_robin_fairness",
+  "src": "(begin 1 2 3 4 5)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_round_robin_handles_completed_processes",
+  "src": "(begin 6 7 8 9 10)",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_round_robin_handles_completed_processes",
+  "src": "42",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPolicies::test_round_robin_policy",
+  "src": "(begin 4 5 6)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 0 0)",
+  "expected": 0
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 1 1)",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 4 4)",
+  "expected": 16
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 6 6)",
+  "expected": 36
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 7 7)",
+  "expected": 49
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 8 8)",
+  "expected": 64
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_concurrent_no_result_corruption",
+  "src": "(* 9 9)",
+  "expected": 81
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_priority_rr_concurrent_all_complete",
+  "src": "(+ 10 1)",
+  "expected": 11
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_priority_rr_concurrent_all_complete",
+  "src": "(+ 11 1)",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_priority_rr_concurrent_all_complete",
+  "src": "(+ 12 1)",
+  "expected": 13
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_all_complete",
+  "src": "(begin 0 1 2 3 4 5)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_all_complete",
+  "src": "(begin 0 1 2 3 4)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_all_complete",
+  "src": "(begin 0 1 2 3)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_all_complete",
+  "src": "(begin 0 1 2)",
+  "expected": 2
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_all_complete",
+  "src": "(begin 0 1)",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_all_complete",
+  "src": "(begin 0)",
+  "expected": 0
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSchedulingPoliciesWithConcurrency::test_round_robin_concurrent_fairness",
+  "src": "(begin (set x 0) (while (< x 20) (set x (+ x 1))) x)",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSignalHandling::test_signal_handler_execution",
+  "src": "(begin (set handled 0) (+ 1 2))",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestSignalHandling::test_signal_handler_execution",
+  "src": "(set handled 1)",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 0 1)",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 2 1)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 3 1)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 4 1)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 5 1)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 6 1)",
+  "expected": 7
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 7 1)",
+  "expected": 8
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 8 1)",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_scheduler.py::TestThreadSafety::test_concurrent_execute",
+  "src": "(+ 9 1)",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 0))\n            ",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 1))\n            ",
+  "expected": 16
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 10))\n            ",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 11))\n            ",
+  "expected": 26
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 12))\n            ",
+  "expected": 27
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 13))\n            ",
+  "expected": 28
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 14))\n            ",
+  "expected": 29
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 15))\n            ",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 16))\n            ",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 17))\n            ",
+  "expected": 32
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 18))\n            ",
+  "expected": 33
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 19))\n            ",
+  "expected": 34
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 2))\n            ",
+  "expected": 17
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 20))\n            ",
+  "expected": 35
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 21))\n            ",
+  "expected": 36
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 22))\n            ",
+  "expected": 37
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 23))\n            ",
+  "expected": 38
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 24))\n            ",
+  "expected": 39
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 25))\n            ",
+  "expected": 40
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 26))\n            ",
+  "expected": 41
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 27))\n            ",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 28))\n            ",
+  "expected": 43
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 29))\n            ",
+  "expected": 44
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 3))\n            ",
+  "expected": 18
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 30))\n            ",
+  "expected": 45
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 31))\n            ",
+  "expected": 46
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 32))\n            ",
+  "expected": 47
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 33))\n            ",
+  "expected": 48
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 34))\n            ",
+  "expected": 49
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 35))\n            ",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 36))\n            ",
+  "expected": 51
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 37))\n            ",
+  "expected": 52
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 38))\n            ",
+  "expected": 53
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 39))\n            ",
+  "expected": 54
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 4))\n            ",
+  "expected": 19
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 40))\n            ",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 41))\n            ",
+  "expected": 56
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 42))\n            ",
+  "expected": 57
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 43))\n            ",
+  "expected": 58
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 44))\n            ",
+  "expected": 59
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 45))\n            ",
+  "expected": 60
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 46))\n            ",
+  "expected": 61
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 47))\n            ",
+  "expected": 62
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 48))\n            ",
+  "expected": 63
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 49))\n            ",
+  "expected": 64
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 5))\n            ",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 6))\n            ",
+  "expected": 21
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 7))\n            ",
+  "expected": 22
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 8))\n            ",
+  "expected": 23
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_concurrent_complex_scripts",
+  "src": "\n                (begin\n                    (set sum 0)\n                    (for i (list 1 2 3 4 5)\n                        (set sum (+ sum i)))\n                    (+ sum 9))\n            ",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 0)",
+  "expected": 0
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 1)",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 2)",
+  "expected": 2
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 3)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 4)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 5)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 6)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 7)",
+  "expected": 7
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 8)",
+  "expected": 8
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessCoroutineSafety::test_async_stackless_interrupt_concurrent",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) 9)",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessEvaluator::test_async_stackless_defun",
+  "src": "\n            (begin\n                (defun add (a b) (+ a b))\n                (add 10 20))\n        ",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessEvaluator::test_async_stackless_serialization",
+  "src": "\n            (begin\n                (set sum 0)\n                (for i (list 1 2 3)\n                    (set sum (+ sum i)))\n                sum)\n        ",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessEvaluator::test_async_stackless_while",
+  "src": "\n            (begin\n                (set sum 0)\n                (set i 0)\n                (while (< i 5)\n                    (begin\n                        (set sum (+ sum i))\n                        (set i (+ i 1))))\n                sum)\n        ",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessSerialization::test_async_pause_serialize_resume",
+  "src": "\n            (begin\n                (defun fib (n)\n                    (if (<= n 1)\n                        n\n                        (+ (fib (- n 1)) (fib (- n 2)))))\n                (fib 10))\n        ",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::TestAsyncStacklessSerialization::test_async_serialize_with_max_steps",
+  "src": "\n            (begin\n                (set sum 0)\n                (set i 0)\n                (while (< i 100)\n                    (begin\n                        (set sum (+ sum i))\n                        (set i (+ i 1))))\n                sum)\n        ",
+  "expected": 4950
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluationStats::test_async_evaluator_stats_concurrent_access",
+  "src": "(begin (+ 1 2) (+ 3 4) (+ 5 6))",
+  "expected": 11
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluationStats::test_async_stackless_stats_during_evaluation",
+  "src": "(begin (+ 1 2) (+ 3 4) (* 5 6))",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluationStats::test_stackless_evaluator_stats_thread_safe_access",
+  "src": "(begin (set n 0) (while (< n 1000) (set n (+ n 1))) n)",
+  "expected": 1000
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluationStats::test_sync_evaluator_stats_reset_between_evaluations",
+  "src": "(+ 1 2 3 4 5 6 7 8 9 10)",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluationStats::test_sync_evaluator_stats_step_count_increases",
+  "src": "(begin (set x 1) (set y 2) (+ x y))",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluationStats::test_sync_evaluator_stats_step_count_increases",
+  "src": "1",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_async_evaluator_evaluate_script_callback",
+  "src": "(- 100 50)",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_async_evaluator_sync_callback",
+  "src": "(+ 10 20)",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_async_stackless_evaluator_async_callback",
+  "src": "(* 7 8)",
+  "expected": 56
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_async_stackless_evaluator_sync_callback",
+  "src": "(/ 100 5)",
+  "expected": 20.0
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_async_stackless_run_callback",
+  "src": "(+ 1 2 3 4 5)",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_multiple_evaluations_with_callbacks",
+  "src": "(+ 0 0)",
+  "expected": 0
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_multiple_evaluations_with_callbacks",
+  "src": "(+ 2 2)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_multiple_evaluations_with_callbacks",
+  "src": "(+ 3 3)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_multiple_evaluations_with_callbacks",
+  "src": "(+ 4 4)",
+  "expected": 8
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_stackless_evaluator_callback",
+  "src": "(+ 5 5 5)",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_stackless_evaluator_run_callback",
+  "src": "(begin (set x 1) (while (< x 5) (set x (+ x 1))) x)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_sync_evaluator_callback_modifies_state",
+  "src": "(* 5 5)",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_script.py::TestEvaluatorCallbacks::test_sync_evaluator_callback_with_complex_result",
+  "src": "(begin (set x 10) (set y 20) (list x y (+ x y)))",
+  "expected": [
+   10,
+   20,
+   30
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_begin",
+  "src": "(begin 1 2 3)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_defmacro",
+  "src": "\n            (begin\n                (defmacro when (cond body)\n                    (if cond body nil))\n                (set x 10)\n                (eval (when (> x 5) 100)))\n        ",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_defun",
+  "src": "\n            (begin\n                (defun double (x) (* x 2))\n                (double 21))\n        ",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_eval",
+  "src": "(eval (quote (+ 1 2 3)))",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_for_loop",
+  "src": "\n            (begin\n                (set sum 0)\n                (for x (list 1 2 3 4)\n                    (set sum (+ sum x)))\n                sum)\n        ",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_if_false",
+  "src": "(if (< 5 3) 100 200)",
+  "expected": 200
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_lambda",
+  "src": "\n            (begin\n                (set add (lambda (a b) (+ a b)))\n                (add 3 4))\n        ",
+  "expected": 7
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_nested_arithmetic",
+  "src": "(+ (* 2 3) (+ 1 2))",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_set_and_read",
+  "src": "(begin (set x 42) x)",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorBasic::test_stackless_while_loop",
+  "src": "\n            (begin \n                (set i 0) \n                (set sum 0)\n                (while (< i 5) \n                    (begin \n                        (set sum (+ sum i)) \n                        (set i (+ i 1))))\n                sum)\n        ",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorClosure::test_stackless_closure_capture",
+  "src": "\n            (begin\n                (set make-adder (lambda (n) (lambda (x) (+ x n))))\n                (set add5 (make-adder 5))\n                (add5 10))\n        ",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorClosure::test_stackless_recursive_function",
+  "src": "\n            (begin\n                (defun factorial (n)\n                    (if (<= n 1)\n                        1\n                        (* n (factorial (+ n -1)))))\n                (factorial 5))\n        ",
+  "expected": 120
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorDefclass::test_stackless_defclass_basic",
+  "src": "\n            (begin\n                (defclass Counter\n                    (init (self start)\n                        (set-attr self \"count\" start))\n                    (incr (self)\n                        (set-attr self \"count\" (+ (get-attr self \"count\") 1)))\n                    (get-count (self)\n                        (get-attr self \"count\")))\n                (set c (Counter 10))\n                (send c \"incr\")\n                (send c \"incr\")\n                (send c \"get-count\"))\n        ",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorInterrupt::test_pause_resume",
+  "src": "\n            (begin\n                (set x 0)\n                (while (< x 100)\n                    (set x (+ x 1)))\n                x)\n        ",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorSerialization::test_deeply_nested_state",
+  "src": "\n            (let ((a 1))\n                (let ((b 2))\n                    (let ((c 3))\n                        (let ((d 4))\n                            (begin\n                                (set sum 0)\n                                (for i (list a b c d)\n                                    (set sum (+ sum (* i i))))\n                                sum)))))\n        ",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorSerialization::test_defun_serialization",
+  "src": "\n            (begin\n                (defun square (x) (* x x))\n                (defun sum-of-squares (a b)\n                    (+ (square a) (square b)))\n                (set partial (square 3))\n                (+ partial (sum-of-squares 4 5)))\n        ",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorSerialization::test_multiple_serialize_deserialize_cycles",
+  "src": "\n            (begin\n                (set sum 0)\n                (for i (list 1 2 3 4 5 6 7 8 9 10)\n                    (set sum (+ sum i)))\n                sum)\n        ",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorSerialization::test_recursive_function_mid_execution",
+  "src": "\n            (begin\n                (defun factorial (n)\n                    (if (<= n 1)\n                        1\n                        (* n (factorial (- n 1)))))\n                (factorial 6))\n        ",
+  "expected": 720
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorSerialization::test_serialization_with_lists",
+  "src": "\n            (begin\n                (set items (list 1 2 3))\n                (append items 4)\n                (append items 5)\n                (set result (list))\n                (for i items\n                    (append result (* i 2)))\n                result)\n        ",
+  "expected": [
+   2,
+   4,
+   6,
+   8,
+   10
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessEvaluatorSerialization::test_state_pause_serialize_resume",
+  "src": "\n            (begin\n                (set sum 0)\n                (for i (list 1 2 3 4 5)\n                    (set sum (+ sum i)))\n                sum)\n        ",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_evaluator_state_thread_safe_done_access",
+  "src": "(begin (set x 0) (while (< x 10000) (set x (+ x 1))) x)",
+  "expected": 10000
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 0))\n                ",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 1))\n                ",
+  "expected": 16
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 10))\n                ",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 11))\n                ",
+  "expected": 26
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 12))\n                ",
+  "expected": 27
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 13))\n                ",
+  "expected": 28
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 14))\n                ",
+  "expected": 29
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 15))\n                ",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 16))\n                ",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 17))\n                ",
+  "expected": 32
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 18))\n                ",
+  "expected": 33
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 19))\n                ",
+  "expected": 34
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 2))\n                ",
+  "expected": 17
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 20))\n                ",
+  "expected": 35
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 21))\n                ",
+  "expected": 36
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 22))\n                ",
+  "expected": 37
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 23))\n                ",
+  "expected": 38
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 24))\n                ",
+  "expected": 39
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 25))\n                ",
+  "expected": 40
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 26))\n                ",
+  "expected": 41
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 27))\n                ",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 28))\n                ",
+  "expected": 43
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 29))\n                ",
+  "expected": 44
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 3))\n                ",
+  "expected": 18
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 30))\n                ",
+  "expected": 45
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 31))\n                ",
+  "expected": 46
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 32))\n                ",
+  "expected": 47
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 33))\n                ",
+  "expected": 48
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 34))\n                ",
+  "expected": 49
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 35))\n                ",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 36))\n                ",
+  "expected": 51
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 37))\n                ",
+  "expected": 52
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 38))\n                ",
+  "expected": 53
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 39))\n                ",
+  "expected": 54
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 4))\n                ",
+  "expected": 19
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 40))\n                ",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 41))\n                ",
+  "expected": 56
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 42))\n                ",
+  "expected": 57
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 43))\n                ",
+  "expected": 58
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 44))\n                ",
+  "expected": 59
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 45))\n                ",
+  "expected": 60
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 46))\n                ",
+  "expected": 61
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 47))\n                ",
+  "expected": 62
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 48))\n                ",
+  "expected": 63
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 49))\n                ",
+  "expected": 64
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 5))\n                ",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 6))\n                ",
+  "expected": 21
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 7))\n                ",
+  "expected": 22
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 8))\n                ",
+  "expected": 23
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessThreadSafety::test_stackless_concurrent_complex_scripts",
+  "src": "\n                    (begin\n                        (set sum 0)\n                        (for i (list 1 2 3 4 5)\n                            (set sum (+ sum i)))\n                        (+ sum 9))\n                ",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(* 2 3 4)]",
+  "src": "(* 2 3 4)",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(begin (set x 10) (set y 20) (+ x y))]",
+  "src": "(begin (set x 10) (set y 20) (+ x y))",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(begin \\n            (defun square (x) (* x x))\\n            (square 7))]",
+  "src": "(begin \n            (defun square (x) (* x x))\n            (square 7))",
+  "expected": 49
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(begin\\n            (set i 0)\\n            (while (< i 5)\\n                (set i (+ i 1)))\\n            i)]",
+  "src": "(begin\n            (set i 0)\n            (while (< i 5)\n                (set i (+ i 1)))\n            i)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(begin\\n            (set sum 0)\\n            (for i (list 1 2 3 4 5)\\n                (set sum (+ sum i)))\\n            sum)]",
+  "src": "(begin\n            (set sum 0)\n            (for i (list 1 2 3 4 5)\n                (set sum (+ sum i)))\n            sum)",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(eval (quote (+ 10 20)))]",
+  "src": "(eval (quote (+ 10 20)))",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::TestStacklessVsRecursiveEquivalence::test_equivalence[(let ((a 5) (b 10)) (* a b))]",
+  "src": "(let ((a 5) (b 10)) (* a b))",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_basic",
+  "src": "(+ 1 2 3)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_concurrent_execution",
+  "src": "(* 3 4)",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_concurrent_execution",
+  "src": "(+ 1 2)",
+  "expected": 3
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_concurrent_execution",
+  "src": "(+ 10 5)",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_control_flow",
+  "src": "\n        (begin\n            (set sum 0)\n            (for i (list 1 2 3 4)\n                (set sum (+ sum i)))\n            sum)\n    ",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_control_flow",
+  "src": "\n        (begin\n            (set x 0)\n            (set sum 0)\n            (while (< x 5)\n                (begin\n                    (set sum (+ sum x))\n                    (set x (+ x 1))))\n            sum)\n    ",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_control_flow",
+  "src": "(if (> 5 3) 100 200)",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_defclass",
+  "src": "\n    (begin\n        (defclass Counter\n            (init (self start)\n                (set-attr self \"count\" start))\n            (incr (self)\n                (set-attr self \"count\" (+ (get-attr self \"count\") 1)))\n            (get-count (self)\n                (get-attr self \"count\")))\n        (set c (Counter 10))\n        (send c \"incr\")\n        (send c \"incr\")\n        (send c \"get-count\"))\n    ",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_defun",
+  "src": "\n    (begin\n        (defun add (a b) (+ a b))\n        (add 10 20))\n    ",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_interrupt_in_for_loop",
+  "src": "\n    (begin\n        (defun make-big-list (n)\n            (begin\n                (set result (list))\n                (set i 0)\n                (while (< i n)\n                    (begin\n                        (append result i)\n                        (set i (+ i 1))))\n                result))\n        (set big-list (make-big-list 10000))\n        (set sum 0)\n        (for x big-list\n            (set sum (+ sum x)))\n        sum)\n    ",
+  "expected": 49995000
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_lambda",
+  "src": "\n    (begin\n        (set make-adder (lambda (n) (lambda (x) (+ x n))))\n        (set add-5 (make-adder 5))\n        (add-5 10))\n    ",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::test_async_evaluator_macros",
+  "src": "\n    (begin\n        (defmacro when (cond body)\n            (if cond body nil))\n        (set x 10)\n        (eval (when (> x 5) 100)))\n    ",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 0))",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 1))",
+  "expected": 51
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 10))",
+  "expected": 60
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 11))",
+  "expected": 61
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 12))",
+  "expected": 62
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 13))",
+  "expected": 63
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 14))",
+  "expected": 64
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 15))",
+  "expected": 65
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 16))",
+  "expected": 66
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 17))",
+  "expected": 67
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 18))",
+  "expected": 68
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 19))",
+  "expected": 69
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 2))",
+  "expected": 52
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 3))",
+  "expected": 53
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 4))",
+  "expected": 54
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 5))",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 6))",
+  "expected": 56
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 7))",
+  "expected": 57
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 8))",
+  "expected": 58
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_concurrent_evaluations",
+  "src": "(begin (set x 0) (while (< x 50) (set x (+ x 1))) (+ x 9))",
+  "expected": 59
+ },
+ {
+  "from": "test_cfos_script.py::test_async_stress_rapid_pause_resume",
+  "src": "(begin (set x 0) (while (< x 500) (set x (+ x 1))) x)",
+  "expected": 500
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_dict_delete",
+  "src": "(begin (set d (dict \"a\" 1 \"b\" 2)) (del-attr d \"a\") d)",
+  "expected": {
+   "b": 2
+  }
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_dict_delete",
+  "src": "(begin (set d (dict \"a\" 1 \"b\" 2)) (del-attr d \"a\"))",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(begin (set lst (list 1 2 3)) (set-nth lst 1 99) lst)",
+  "expected": [
+   1,
+   99,
+   3
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(begin (set lst (list 1 2)) (append lst 3) lst)",
+  "expected": [
+   1,
+   2,
+   3
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(begin (set lst (list 10 20 30)) (del-nth lst 1) lst)",
+  "expected": [
+   10,
+   30
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(begin (set lst (list 10 20 30)) (del-nth lst 1))",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(length (list 1 2 3 4 5))",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(nth (list 10 20 30) 1)",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(slice (list 0 1 2 3 4) 1 3)",
+  "expected": [
+   1,
+   2
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_built_in_list_operations",
+  "src": "(slice (list 0 1 2 3 4) 2)",
+  "expected": [
+   2,
+   3,
+   4
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_defmacro_simple",
+  "src": "\n    (defmacro when (cond body)\n        (if cond body nil))\n    \n    (set x 10)\n    (eval (when (> x 5) (+ x 100)))\n    ",
+  "expected": 110
+ },
+ {
+  "from": "test_cfos_script.py::test_defmacro_substitution",
+  "src": "\n    (defmacro swap (a b)\n        (begin\n            (set temp a)\n            (set a b)\n            (set b temp)))\n    \n    (set x 1)\n    (set y 2)\n    (eval (swap x y))\n    (list x y)\n    ",
+  "expected": [
+   2,
+   1
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_defmacro_unless",
+  "src": "\n    (defmacro unless (cond body)\n        (if cond nil body))\n    \n    (set x 3)\n    (eval (unless (> x 5) \"x is small\"))\n    ",
+  "expected": "x is small"
+ },
+ {
+  "from": "test_cfos_script.py::test_defmacro_with_eval",
+  "src": "\n    (defmacro double-it (expr)\n        (begin expr expr))\n    \n    (set counter 0)\n    (eval (double-it (set counter (+ counter 1))))\n    counter\n    ",
+  "expected": 2
+ },
+ {
+  "from": "test_cfos_script.py::test_eval_builds_and_executes_code",
+  "src": "\n    (set op (quote +))\n    (set code (list op 10 20 30))\n    (eval code)\n    ",
+  "expected": 60
+ },
+ {
+  "from": "test_cfos_script.py::test_eval_with_quote",
+  "src": "\n    (set code (quote (+ 1 2 3)))\n    (eval code)\n    ",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_defclass_user_init_and_method",
+  "src": "(begin (defclass TestClass (init (self val) (set-attr self \"val\" val)) (finalize (self) \"Finalized\") (getVal (self) (get-attr self \"val\"))) (set inst (TestClass 42)) (send inst \"getVal\"))",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_defun_and_call",
+  "src": "(begin (defun double (x) (* x 2)) (double 21))",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_for",
+  "src": "(begin (set sum 0) (for x (list 1 2 3) (set sum (+ sum x))) sum)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_let",
+  "src": "(let ((x 10) (y 20)) (+ x y))",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_nested_function_call",
+  "src": "(begin (defun add (a b) (+ a b)) (defun mul (a b) (* a b)) (add (mul 2 3) 4))",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_simple_defun_call",
+  "src": "(begin (defun greet (name) (str-concat \"Hello, \" name)) (greet \"World\"))",
+  "expected": "Hello, World"
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_user_macro_if_false",
+  "src": "\n    (defmacro my-if (cond then-expr else-expr)\n        (if cond then-expr else-expr))\n    (set x 3)\n    (eval (my-if (> x 5) \"big\" \"small\"))\n    ",
+  "expected": "small"
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_user_macro_if_true",
+  "src": "\n    (defmacro my-if (cond then-expr else-expr)\n        (if cond then-expr else-expr))\n    (set x 10)\n    (eval (my-if (> x 5) \"big\" \"small\"))\n    ",
+  "expected": "big"
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_user_macro_template",
+  "src": "\n    (defmacro make-multiplier (factor)\n        (* x factor))\n    (set x 10)\n    (eval (make-multiplier 5))\n    ",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::test_evaluate_while",
+  "src": "(begin (set i 0) (while (< i 5) (set i (+ i 1))) i)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_script.py::test_full_script_with_defmacro",
+  "src": "\n    (defmacro when (cond body)\n        (if cond body nil))\n    (set result 0)\n    (set x 10)\n    (eval (when (> x 5) (set result (+ x 100))))\n    result\n    ",
+  "expected": 110
+ },
+ {
+  "from": "test_cfos_script.py::test_scoping_closure_capture_outer",
+  "src": "(begin (let ((outer 42)) (set f (lambda () outer)) (f)))",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::test_scoping_local_set_not_affect_outer",
+  "src": "(begin (set x 10) (let ((f (lambda () (set x 20)))) (f) x))",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::test_scoping_local_shadow_global",
+  "src": "(begin (set x 10) (let ((f (lambda () (set x 20) x))) (let ((res (f))) (list res x))))",
+  "expected": [
+   20,
+   10
+  ]
+ },
+ {
+  "from": "test_cfos_script.py::test_scoping_nested_closure",
+  "src": "(begin (let ((outer 100)) (set g (lambda (mid) (let ((inner mid)) (lambda () (+ outer inner))))) (set h (g 50)) (h)))",
+  "expected": 150
+ },
+ {
+  "from": "test_cfos_script.py::test_scoping_read_global",
+  "src": "(begin (set x 10) (let ((f (lambda () x))) (f)))",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_pause_resume",
+  "src": "(begin (set x 0) (while (< x 100) (set x (+ x 1))) x)",
+  "expected": 100
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 10) (set x (+ x 1))) (+ x 3))",
+  "expected": 13
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 10) (set x (+ x 1))) (+ x 4))",
+  "expected": 14
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 10) (set x (+ x 1))) (+ x 5))",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 10) (set x (+ x 1))) (+ x 9))",
+  "expected": 19
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 11) (set x (+ x 1))) (+ x 3))",
+  "expected": 14
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 11) (set x (+ x 1))) (+ x 7))",
+  "expected": 18
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 12) (set x (+ x 1))) (+ x 2))",
+  "expected": 14
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 12) (set x (+ x 1))) (+ x 4))",
+  "expected": 16
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 13) (set x (+ x 1))) (+ x 0))",
+  "expected": 13
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 13) (set x (+ x 1))) (+ x 7))",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 14) (set x (+ x 1))) (+ x 1))",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 14) (set x (+ x 1))) (+ x 4))",
+  "expected": 18
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 15) (set x (+ x 1))) (+ x 1))",
+  "expected": 16
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 16) (set x (+ x 1))) (+ x 8))",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 17) (set x (+ x 1))) (+ x 2))",
+  "expected": 19
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 17) (set x (+ x 1))) (+ x 8))",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 18) (set x (+ x 1))) (+ x 2))",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 19) (set x (+ x 1))) (+ x 1))",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 19) (set x (+ x 1))) (+ x 6))",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 19) (set x (+ x 1))) (+ x 7))",
+  "expected": 26
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 20) (set x (+ x 1))) (+ x 1))",
+  "expected": 21
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 20) (set x (+ x 1))) (+ x 3))",
+  "expected": 23
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 20) (set x (+ x 1))) (+ x 6))",
+  "expected": 26
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 21) (set x (+ x 1))) (+ x 6))",
+  "expected": 27
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 22) (set x (+ x 1))) (+ x 5))",
+  "expected": 27
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 22) (set x (+ x 1))) (+ x 6))",
+  "expected": 28
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 22) (set x (+ x 1))) (+ x 9))",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 23) (set x (+ x 1))) (+ x 1))",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 23) (set x (+ x 1))) (+ x 5))",
+  "expected": 28
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 23) (set x (+ x 1))) (+ x 8))",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 24) (set x (+ x 1))) (+ x 0))",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 25) (set x (+ x 1))) (+ x 7))",
+  "expected": 32
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 26) (set x (+ x 1))) (+ x 5))",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 26) (set x (+ x 1))) (+ x 9))",
+  "expected": 35
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 27) (set x (+ x 1))) (+ x 0))",
+  "expected": 27
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 27) (set x (+ x 1))) (+ x 5))",
+  "expected": 32
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 27) (set x (+ x 1))) (+ x 7))",
+  "expected": 34
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 27) (set x (+ x 1))) (+ x 9))",
+  "expected": 36
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 28) (set x (+ x 1))) (+ x 0))",
+  "expected": 28
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 28) (set x (+ x 1))) (+ x 3))",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 29) (set x (+ x 1))) (+ x 2))",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 29) (set x (+ x 1))) (+ x 6))",
+  "expected": 35
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 29) (set x (+ x 1))) (+ x 8))",
+  "expected": 37
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 30) (set x (+ x 1))) (+ x 0))",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 30) (set x (+ x 1))) (+ x 2))",
+  "expected": 32
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 30) (set x (+ x 1))) (+ x 4))",
+  "expected": 34
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_multiple_evaluators",
+  "src": "(begin (set x 0) (while (< x 30) (set x (+ x 1))) (+ x 9))",
+  "expected": 39
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_rapid_pause_resume",
+  "src": "(begin (set x 0) (while (< x 1000) (set x (+ x 1))) x)",
+  "expected": 1000
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 0)",
+  "expected": 1
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 1)",
+  "expected": 2
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 10)",
+  "expected": 11
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 11)",
+  "expected": 12
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 12)",
+  "expected": 13
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 13)",
+  "expected": 14
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 14)",
+  "expected": 15
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 15)",
+  "expected": 16
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 16)",
+  "expected": 17
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 17)",
+  "expected": 18
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 18)",
+  "expected": 19
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 19)",
+  "expected": 20
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 20)",
+  "expected": 21
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 21)",
+  "expected": 22
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 22)",
+  "expected": 23
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 23)",
+  "expected": 24
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 24)",
+  "expected": 25
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 25)",
+  "expected": 26
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 26)",
+  "expected": 27
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 27)",
+  "expected": 28
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 28)",
+  "expected": 29
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 29)",
+  "expected": 30
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 3)",
+  "expected": 4
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 30)",
+  "expected": 31
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 31)",
+  "expected": 32
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 32)",
+  "expected": 33
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 33)",
+  "expected": 34
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 34)",
+  "expected": 35
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 35)",
+  "expected": 36
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 36)",
+  "expected": 37
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 37)",
+  "expected": 38
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 38)",
+  "expected": 39
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 39)",
+  "expected": 40
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 4)",
+  "expected": 5
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 40)",
+  "expected": 41
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 41)",
+  "expected": 42
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 42)",
+  "expected": 43
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 43)",
+  "expected": 44
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 44)",
+  "expected": 45
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 45)",
+  "expected": 46
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 46)",
+  "expected": 47
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 47)",
+  "expected": 48
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 48)",
+  "expected": 49
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 49)",
+  "expected": 50
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 5)",
+  "expected": 6
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 50)",
+  "expected": 51
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 51)",
+  "expected": 52
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 52)",
+  "expected": 53
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 53)",
+  "expected": 54
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 54)",
+  "expected": 55
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 55)",
+  "expected": 56
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 56)",
+  "expected": 57
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 57)",
+  "expected": 58
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 58)",
+  "expected": 59
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 59)",
+  "expected": 60
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 6)",
+  "expected": 7
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 60)",
+  "expected": 61
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 61)",
+  "expected": 62
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 62)",
+  "expected": 63
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 63)",
+  "expected": 64
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 64)",
+  "expected": 65
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 65)",
+  "expected": 66
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 66)",
+  "expected": 67
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 67)",
+  "expected": 68
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 68)",
+  "expected": 69
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 69)",
+  "expected": 70
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 7)",
+  "expected": 8
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 70)",
+  "expected": 71
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 71)",
+  "expected": 72
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 72)",
+  "expected": 73
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 73)",
+  "expected": 74
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 74)",
+  "expected": 75
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 75)",
+  "expected": 76
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 76)",
+  "expected": 77
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 77)",
+  "expected": 78
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 78)",
+  "expected": 79
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 79)",
+  "expected": 80
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 8)",
+  "expected": 9
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 80)",
+  "expected": 81
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 81)",
+  "expected": 82
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 82)",
+  "expected": 83
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 83)",
+  "expected": 84
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 84)",
+  "expected": 85
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 85)",
+  "expected": 86
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 86)",
+  "expected": 87
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 87)",
+  "expected": 88
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 88)",
+  "expected": 89
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 89)",
+  "expected": 90
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 9)",
+  "expected": 10
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 90)",
+  "expected": 91
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 91)",
+  "expected": 92
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 92)",
+  "expected": 93
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 93)",
+  "expected": 94
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 94)",
+  "expected": 95
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 95)",
+  "expected": 96
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 96)",
+  "expected": 97
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 97)",
+  "expected": 98
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 98)",
+  "expected": 99
+ },
+ {
+  "from": "test_cfos_script.py::test_sync_stress_shared_evaluator_many_threads",
+  "src": "(+ 1 99)",
+  "expected": 100
+ }
+]

@@ -129,6 +129,7 @@ class BaseJobManager(ABC):
         job_completed_event_code: SystemLogEventCode = None,
         job_failed_event_code: SystemLogEventCode = None,
         leader_lease=None,
+        quiet: bool = False,
     ):
         """
         Initialize the job manager.
@@ -143,6 +144,9 @@ class BaseJobManager(ABC):
             job_started_event_code: Custom event code for job start (default: JobStarted)
             job_completed_event_code: Custom event code for job complete (default: JobCompleted)
             job_failed_event_code: Custom event code for job failure (default: JobFailed)
+            quiet: Record only failures. A job that runs every few seconds (the
+                call sweep) would otherwise write two system log rows and two
+                events per run; its successes are logged at debug level.
         """
         if interval_seconds < self.MINIMUM_INTERVAL_SECONDS:
             raise ValueError(
@@ -157,6 +161,7 @@ class BaseJobManager(ABC):
             shutdown_timeout_seconds or self.DEFAULT_SHUTDOWN_TIMEOUT
         )
         self._enabled = enabled
+        self._quiet = quiet
 
         # Cluster leader gate: when set, the job body only executes on the node
         # that currently holds leadership (single-node leases report True).
@@ -538,20 +543,21 @@ class BaseJobManager(ABC):
         error_msg: Optional[str] = None
 
         try:
-            # Log job start
-            await self._log_to_db(
-                self._job_started_event_code,
-                f"{self._job_name.capitalize()} job started (execution_id={execution_id})",
-            )
+            if not self._quiet:
+                # Log job start
+                await self._log_to_db(
+                    self._job_started_event_code,
+                    f"{self._job_name.capitalize()} job started (execution_id={execution_id})",
+                )
 
-            # Emit start event
-            await self._emit_event(
-                EventType.JOB_STARTED,
-                execution_id,
-                start_time,
-                None,  # No end_time for start events
-                {},
-            )
+                # Emit start event
+                await self._emit_event(
+                    EventType.JOB_STARTED,
+                    execution_id,
+                    start_time,
+                    None,  # No end_time for start events
+                    {},
+                )
 
             # Execute the actual job (subclass implementation)
             result_data = await self._execute_job()
@@ -563,17 +569,22 @@ class BaseJobManager(ABC):
             self._total_executions += 1
             self._consecutive_failures = 0
 
-            # Log completion
-            await self._log_to_db(
-                self._job_completed_event_code,
-                f"{self._job_name.capitalize()} job completed in {self._last_duration:.2f}s "
-                f"(execution_id={execution_id})",
-            )
+            if not self._quiet:
+                # Log completion
+                await self._log_to_db(
+                    self._job_completed_event_code,
+                    f"{self._job_name.capitalize()} job completed in {self._last_duration:.2f}s "
+                    f"(execution_id={execution_id})",
+                )
 
-            # Emit success event
-            await self._emit_event(
-                EventType.JOB_COMPLETED, execution_id, start_time, end_time, result_data
-            )
+                # Emit success event
+                await self._emit_event(
+                    EventType.JOB_COMPLETED,
+                    execution_id,
+                    start_time,
+                    end_time,
+                    result_data,
+                )
 
             result = JobExecutionResult(
                 success=True,
@@ -583,7 +594,7 @@ class BaseJobManager(ABC):
                 execution_id=execution_id,
             )
 
-            logger.info(
+            (logger.debug if self._quiet else logger.info)(
                 f"[{self._job_name}:{self._instance_id}] "
                 f"Execution {execution_id} completed in {self._last_duration:.2f}s"
             )

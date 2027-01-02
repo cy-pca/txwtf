@@ -45,7 +45,7 @@ from txwtf.core import fed_auth
 from txwtf.core.codes import SystemLogEventCode
 from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.defaults import DEFAULT_JWT_ALGORITHM
-from txwtf.core.errors import FederationError, TXWTFError
+from txwtf.core.errors import CountryRefusedError, FederationError, TXWTFError
 from txwtf.core.model import AuthorizedSession, User
 
 logger = logging.getLogger(__name__)
@@ -864,6 +864,25 @@ def _register_page(
     return resp
 
 
+async def _country_refused_page(
+    engine: AsyncEngine,
+    params: dict,
+    request: Request,
+    exc: CountryRefusedError,
+    brand: Optional[dict] = None,
+) -> HTMLResponse:
+    """The login form again, saying the country policy refused the sign-in.
+
+    403, like the API's refusal. Only an exempt account can sign in from a
+    refused country, and the page says the same whatever was typed.
+    """
+    resp = await _login_page_for(
+        engine, params, request, error=str(exc._msg), brand=brand
+    )
+    resp.status_code = 403
+    return resp
+
+
 async def _login_page_for(
     engine: AsyncEngine,
     params: dict,
@@ -1441,6 +1460,8 @@ def get_oidc_flow_router(
                     jwt_algorithm,
                     request_compat(request, request.headers.get("user-agent")),
                 )
+            except CountryRefusedError as exc:
+                return await _country_refused_page(engine, params, request, exc, brand)
             except TXWTFError:
                 return await _login_page_for(
                     engine,
@@ -1633,6 +1654,8 @@ def get_oidc_flow_router(
                     jwt_algorithm,
                     request_compat(request, request.headers.get("user-agent")),
                 )
+            except CountryRefusedError as exc:
+                return await _country_refused_page(engine, params, request, exc, brand)
             except TXWTFError:
                 # The core burns the challenge on expiry / too many attempts
                 # and it is single-use, so this page cannot tell "wrong code,

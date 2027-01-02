@@ -311,6 +311,33 @@ Basic user permissions:
 - Market operations (own orders only)
 - Loan operations (as borrower or lender)
 
+### `PermissionGroups.guest`
+The `guests` group, which every guest account is in and nothing else
+([CALLS_AND_GUESTS.md](roadmap/CALLS_AND_GUESTS.md)):
+- Its own record (UserReadSelf), and reading site settings as it is shown
+- DMs it is in, and starting a 1:1 DM (SocialDMSendAsUser, SocialDMReadAsUser,
+  the DM reaction codes, SocialConversationCreateAsUser)
+- Blocking (the SocialFollow*AsUser codes, which blocks are checked with)
+
+It has no user-list, posting, storage, wallet or settings-write codes. Routes
+also refuse a guest session outside the guest route list
+(`txwtf.api.guests.GUEST_ROUTES`) with `GuestNotAllowed`, whatever it holds.
+
+`GuestLoginAsHub` (admin) lets a sublevels hub's service account sign its NMDC
+clients in as guests (`POST /guest/login/hub`). `CallSettingsGet` and
+`CallSettingsSet` (admin) read and change the calls and guest settings
+(`/admin/calls/settings`).
+
+FreeIPA and machines ([FREEIPA.md](FREEIPA.md)):
+
+| Code | Who has it by default | What it allows |
+|---|---|---|
+| `FreeIPAAdmin` | admin | `/admin/freeipa/*`: settings, status, a sync now, group mapping, linking and overriding accounts |
+| `MachineOwn` | nobody: an admin grants it to the groups that may have machines | `POST /machines`, and managing your own machines' grants and enrollment passwords |
+| `MachineAdmin` | admin | Every machine and grant; resetting an enrolled machine |
+| `SSHKeyManageSelf` | `user` | `/user/ssh-keys`: your own SSH public keys |
+| `SSHKeyAdmin` | admin | `/admin/users/{id}/ssh-keys`: any user's keys |
+
 ## Group Admin Functionality
 
 Users can be designated as **group admins** within a group. Group admins can use `*AsGroup` permissions to manage users and resources within their groups.

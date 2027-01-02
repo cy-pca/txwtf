@@ -115,5 +115,45 @@ class E2EEError(TXWTFError):
     """Raised for end-to-end-encryption key-directory failures."""
 
 
+class E2EEDeviceMismatchError(E2EEError):
+    """A ``dr-v2`` send whose keys don't match the recipients' devices.
+
+    ``missing`` lists the ``{user_id, device_id, algorithm}`` that need a key,
+    ``extra`` the ``{user_id, device_id}`` that must not get one.
+    """
+
+    def __init__(self, code, msg, *, missing, extra):
+        super().__init__(code, msg)
+        self.missing = missing
+        self.extra = extra
+
+
+class GuestError(TXWTFError):
+    """Raised for guest-account failures (sign-in, merge, removal)."""
+
+
 class MediaStoreError(TXWTFError):
     """Raised for encrypted media store failures (grants, rotation, access)."""
+
+
+class CountryRefusedError(TXWTFError):
+    """A request or login refused by the country policy.
+
+    ``country`` is the ISO code the client's address resolved to, or ``ZZ``
+    when GeoLite2 could not place it.
+    """
+
+    def __init__(self, country: str, msg: Optional[str] = None):
+        from txwtf.core.codes import ErrorCode
+
+        self.country = country
+        super().__init__(ErrorCode.CountryRefused, msg or refusal_message(country))
+
+
+def refusal_message(country: str) -> str:
+    """The one line a refused client is shown."""
+    if not country or country == "ZZ":
+        return "This server does not accept connections from your location."
+    return "This server does not accept connections from your country ({}).".format(
+        country
+    )

@@ -82,8 +82,11 @@ class TestRetentionCore(unittest.IsolatedAsyncioTestCase):
     async def test_get_retention_setting_default(self):
         """Test getting default retention setting."""
         async with get_session(self.engine) as session:
-            result = await get_retention_setting(session, "request_logs")
+            result = await get_retention_setting(session, "system_logs")
             self.assertEqual(result, DEFAULT_RETENTION_DAYS)
+            # The request log keeps 30 days: the traffic series hold history.
+            result = await get_retention_setting(session, "request_logs")
+            self.assertEqual(result, 30)
 
     async def test_set_and_get_retention_setting(self):
         """Test setting and retrieving a retention setting."""
@@ -140,8 +143,21 @@ class TestRetentionCore(unittest.IsolatedAsyncioTestCase):
             "oidc_refresh_tokens",
             # Device Authorization Grant requests (RFC 8628), ten-minute rows.
             "oidc_device_codes",
+            # Traffic series tiers (docs/roadmap/TRAFFIC_ANALYTICS.md, TA2).
+            "traffic_10s",
+            "traffic_1m",
+            "traffic_1h",
         ]
         self.assertEqual(RETENTION_DATA_TYPES, expected)
+
+    async def test_traffic_tiers_and_request_log_defaults(self):
+        """The traffic tiers' windows, and the request log's 30 days."""
+        self.assertEqual(DATA_TYPE_DEFAULT_DAYS["traffic_10s"], 2)
+        self.assertEqual(DATA_TYPE_DEFAULT_DAYS["traffic_1m"], 31)
+        self.assertEqual(DATA_TYPE_DEFAULT_DAYS["traffic_1h"], 1095)
+        self.assertEqual(DATA_TYPE_DEFAULT_DAYS["request_logs"], 30)
+        for data_type in ("traffic_10s", "traffic_1m", "traffic_1h"):
+            self.assertEqual(DATA_TYPE_TIMESTAMP_FIELD[data_type], "bucket_start")
 
     async def test_oidc_types_have_short_defaults_keyed_off_expiry(self):
         """OIDC rows are dead credentials, not history: prune soon after expiry."""
@@ -596,7 +612,7 @@ class TestRetentionAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 data = response.json()
                 self.assertEqual(data["data_type"], "request_logs")
-                self.assertEqual(data["days"], DEFAULT_RETENTION_DAYS)
+                self.assertEqual(data["days"], 30)
                 self.assertTrue(data["enabled"])
 
     async def test_get_invalid_data_type(self):

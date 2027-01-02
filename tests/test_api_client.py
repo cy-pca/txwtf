@@ -2918,15 +2918,12 @@ class TestTxwtfClient(unittest.IsolatedAsyncioTestCase):
                 # Test public access (no auth)
                 settings = await client.site.get_background_settings()
                 self.assertIn("mode", settings)
-                self.assertIn("webgl_type", settings)
+                self.assertNotIn("webgl_type", settings)
                 self.assertIn("attachment_id", settings)
                 self.assertIn("attachment_fit", settings)
 
                 mode = await client.site.get_background_mode()
                 self.assertEqual(mode, "theme")  # default
-
-                webgl_type = await client.site.get_background_webgl_type()
-                self.assertEqual(webgl_type, "earth")  # default
 
                 attachment_id = await client.site.get_background_attachment_id()
                 self.assertIsNone(attachment_id)  # default
@@ -2951,9 +2948,9 @@ class TestTxwtfClient(unittest.IsolatedAsyncioTestCase):
                 client.set_token(login_resp["token"])
 
                 # Test setting background mode
-                await client.site.set_background_mode("webgl")
+                await client.site.set_background_mode("videos")
                 mode = await client.site.get_background_mode()
-                self.assertEqual(mode, "webgl")
+                self.assertEqual(mode, "videos")
 
                 await client.site.set_background_mode("attachment")
                 mode = await client.site.get_background_mode()
@@ -2962,11 +2959,6 @@ class TestTxwtfClient(unittest.IsolatedAsyncioTestCase):
                 await client.site.set_background_mode("theme")
                 mode = await client.site.get_background_mode()
                 self.assertEqual(mode, "theme")
-
-                # Test setting WebGL type
-                await client.site.set_background_webgl_type("earth")
-                webgl_type = await client.site.get_background_webgl_type()
-                self.assertEqual(webgl_type, "earth")
 
                 # Test setting attachment ID
                 await client.site.set_background_attachment_id(123)
@@ -2992,9 +2984,9 @@ class TestTxwtfClient(unittest.IsolatedAsyncioTestCase):
                     await client.site.set_background_mode("invalid")
                 self.assertEqual(context.exception.response.status_code, 400)
 
-                # Test invalid WebGL type returns error
+                # The retired WebGL mode is refused like any unknown mode
                 with self.assertRaises(httpx.HTTPStatusError) as context:
-                    await client.site.set_background_webgl_type("invalid")
+                    await client.site.set_background_mode("webgl")
                 self.assertEqual(context.exception.response.status_code, 400)
 
                 # Test invalid fit returns error

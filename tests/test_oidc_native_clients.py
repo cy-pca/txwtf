@@ -716,11 +716,20 @@ class APISessionExchangeTest(NativeClientTestBase):
             resp = await self._exchange(ac, tokens["access_token"])
             self.assertEqual(resp.status_code, 200, resp.text)
             body = resp.json()
-            # Exactly the LoginResponse a password login returns.
+            # Exactly the LoginResponse a password login returns. guest_merge
+            # is null unless the body sent a live guest's guest_token.
             self.assertEqual(
                 set(body),
-                {"user", "expires", "token", "session_uuid", "force_password_change"},
+                {
+                    "user",
+                    "expires",
+                    "token",
+                    "session_uuid",
+                    "force_password_change",
+                    "guest_merge",
+                },
             )
+            self.assertIsNone(body["guest_merge"])
             self.assertEqual(body["user"]["id"], user_id)
             # The application is never handed the password hash, and the
             # stored one is untouched.

@@ -8,6 +8,8 @@ in the query string, ``?exp=<unix time>&sig=<hmac>``, bound to its storage key.
 The API hands such URLs only to callers it has already authorized for the
 file (the owner, a DM participant, a viewer of the post it is attached to),
 and the ``/uploads`` mount refuses a private file without a valid signature.
+The id-addressed ``/social/files/<id>/content`` endpoint accepts the same
+signature, for private files on backends whose own URLs would be public.
 
 Expiry times are rounded up to the next ``_EXPIRY_BUCKET_SECONDS`` so the same
 file gets the same URL for a while and the browser cache keeps working.
@@ -73,19 +75,32 @@ def signature_valid(
 
 
 def upload_url_for(
-    url: Optional[str], storage_key: Optional[str], is_private: bool
+    url: Optional[str],
+    storage_key: Optional[str],
+    is_private: bool,
+    file_id: Optional[int] = None,
 ) -> Optional[str]:
     """The URL a client should use for a stored file.
 
     Signs it when the file is private and the URL is a local path (the
-    ``/uploads`` mount). Absolute URLs (S3 presigned or public prefixes) and
-    URLs that already carry a query string are returned unchanged.
+    ``/uploads`` mount). URLs that already carry a query string (S3
+    presigned) are returned unchanged.
+
+    A private file's absolute URL without a query (an S3 or SFTP public
+    prefix) would let anyone fetch it, for good, so it is never handed out.
+    Such a file is served by the app instead, from its id-addressed
+    ``/social/files/<id>/content`` with the same signature (None when
+    ``file_id`` is not given).
     """
     if not url or not is_private or not storage_key:
         return url
-    if not url.startswith("/") or "?" in url:
+    if "?" in url:
         return url
     query = sign_storage_key(storage_key)
+    if not url.startswith("/"):
+        if file_id is None:
+            return None
+        url = "/social/files/{}/content".format(file_id)
     if query is None:
         return url
     return "{}?{}".format(url, query)

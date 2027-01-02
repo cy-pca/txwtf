@@ -19,7 +19,7 @@ from unittest import mock
 
 import jwt as pyjwt
 
-from tests.utils import reset_test_database
+from tests.utils import ensure_users, reset_test_database
 from txwtf.core import oidc_flow
 from txwtf.core.db import get_engine, get_session
 
@@ -87,6 +87,9 @@ class TestBackchannelLogout(unittest.IsolatedAsyncioTestCase):
             use_null_pool=True,
         )
         self.addAsyncCleanup(self._engine.dispose)
+        # The users the tests issue tokens for (oidc_token.user_id is a
+        # foreign key that PostgreSQL and MySQL enforce).
+        await ensure_users(self._engine, 99, 1234)
 
     async def _client(self, name="rp", backchannel=_BC):
         async with get_session(self._engine) as session:

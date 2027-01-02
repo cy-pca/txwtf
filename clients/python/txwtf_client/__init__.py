@@ -19,9 +19,11 @@ from txwtf_client.client import (
     AuthAPI,
     BankAPI,
     BillingAPI,
+    CallsAPI,
     E2EEAPI,
     EmailAPI,
     GroupAPI,
+    GuestAPI,
     InfoSchema,
     InviteAPI,
     LoanAPI,
@@ -38,6 +40,7 @@ from txwtf_client.client import (
     SiteAPI,
     SocialAPI,
     StatsAPI,
+    TrafficAPI,
     StreamAPI,
     SystemLogEntry,
     SystemLogResponse,
@@ -47,7 +50,7 @@ from txwtf_client.client import (
     WebSocketClient,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.7.5"
 
 __all__ = [
     "DEFAULT_TIMEOUT",
@@ -58,9 +61,11 @@ __all__ = [
     "AuthAPI",
     "BankAPI",
     "BillingAPI",
+    "CallsAPI",
     "E2EEAPI",
     "EmailAPI",
     "GroupAPI",
+    "GuestAPI",
     "InfoSchema",
     "InviteAPI",
     "LoanAPI",
@@ -77,6 +82,7 @@ __all__ = [
     "SiteAPI",
     "SocialAPI",
     "StatsAPI",
+    "TrafficAPI",
     "StreamAPI",
     "SystemLogEntry",
     "SystemLogResponse",

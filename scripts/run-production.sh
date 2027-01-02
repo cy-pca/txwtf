@@ -477,8 +477,46 @@ COPY clients/python ./clients/python
 RUN poetry install --no-interaction --no-ansi --no-root --only main \
     --extras "postgres s3 mail geo perf"
 
+# The web app, txwtf-spa, from cvcpkg.org (cy-pca/txwtf-spa;
+# docs/roadmap/SPA_SPLIT.md): the release deploy/txwtf-spa.version pins, or
+# TXWTF_SPA_VERSION when given. This repository no longer carries the web app.
+ARG TXWTF_SPA_VERSION=
+# The cvcpkg CLI, pinned as .github/workflows/cvcpkg-publish.yml pins it.
+ARG CVCPKG_SHA=77eeb5033af0ecb718146ff43d9d0e4c4ca7515d
+COPY deploy/txwtf-spa.version /tmp/txwtf-spa.version
+RUN spa="${TXWTF_SPA_VERSION:-$(tr -d '[:space:]' < /tmp/txwtf-spa.version)}" && \
+    test -n "$spa" && \
+    apt-get update && apt-get install -y --no-install-recommends git && \
+    python3 -m venv /tmp/cvcpkg && \
+    /tmp/cvcpkg/bin/pip install --quiet "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" && \
+    /tmp/cvcpkg/bin/cvcpkg install "cy-pca/txwtf-spa==${spa}" --prefix /tmp/txwtf-spa && \
+    mkdir -p /opt/txwtf-spa && \
+    cp -a /tmp/txwtf-spa/share/txwtf-spa/web /opt/txwtf-spa/web && \
+    test -f /opt/txwtf-spa/web/index.html && \
+    printf '%s\n' "$spa" > /opt/txwtf-spa/VERSION && \
+    rm -rf /tmp/cvcpkg /tmp/txwtf-spa /tmp/txwtf-spa.version /var/lib/apt/lists/*
+
+# pycvc, libcvc's Python bindings (docs/roadmap/LIBCVC_INTEGRATION.md, LC0):
+# from cvcpkg.org at deploy/libcvc.pins' versions into /opt/cvc, with a .pth
+# that puts it beside this image's Python (scripts/cvcpkg-pycvc.sh).
+# The image grows by its closure (about 900 MB: CPython, numpy, libcvc and
+# their libraries).
+COPY deploy/libcvc.pins /tmp/pycvc/deploy/libcvc.pins
+COPY scripts/cvcpkg-pycvc.sh /tmp/pycvc/scripts/cvcpkg-pycvc.sh
+RUN python3 -m venv /tmp/cvcpkg && \
+    /tmp/cvcpkg/bin/pip install --quiet "cvcpkg @ git+https://github.com/cy-pca/cvcpkg@${CVCPKG_SHA}" && \
+    CVCPKG=/tmp/cvcpkg/bin/cvcpkg /tmp/pycvc/scripts/cvcpkg-pycvc.sh /opt/cvc "$(command -v python3)" && \
+    rm -rf /tmp/cvcpkg /tmp/pycvc
+
 # Production stage
 FROM python:3.12-slim
+
+# Release tag this image was built from (override at build time via --build-arg)
+ARG TXWTF_RELEASE=unknown
+ENV TXWTF_RELEASE=${TXWTF_RELEASE}
+LABEL org.opencontainers.image.title="txwtf-backend" \
+      org.opencontainers.image.source="https://github.com/cy-pca/txwtf" \
+      org.opencontainers.image.version="${TXWTF_RELEASE}"
 
 WORKDIR /app
 
@@ -492,6 +530,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy installed packages from builder
 COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
+# The web app (/opt/txwtf-spa/VERSION says which txwtf-spa release).
+COPY --from=builder /opt/txwtf-spa /opt/txwtf-spa
+# pycvc and its closure; site-packages above holds the .pth that points here.
+COPY --from=builder /opt/cvc /opt/cvc
 
 # Copy application code
 COPY --chown=txwtf:txwtf . .
@@ -523,6 +565,10 @@ COPY --chown=txwtf:txwtf <<'ENTRYPOINT_SCRIPT' /app/docker-entrypoint.sh
 set -e
 
 CMD_ARGS="--host 0.0.0.0 --port 8086"
+
+# Serve the txwtf-spa this image was built with, unless TXWTF_WEB_DIR says
+# otherwise.
+export TXWTF_WEB_DIR="${TXWTF_WEB_DIR:-/opt/txwtf-spa/web}"
 
 if [ "${TXWTF_INIT_DB}" = "true" ]; then
     echo "Database initialization enabled (TXWTF_INIT_DB=true)"
@@ -685,6 +731,15 @@ backup_database() {
     log_info "To restore, use: $(basename "$0") --restore ${backup_file}.gz"
 }
 
+# Print a database backup's SQL, decompressing a .gz one
+read_backup() {
+    if [[ "$1" == *.gz ]]; then
+        gunzip -c -- "$1"
+    else
+        cat -- "$1"
+    fi
+}
+
 # Restore database from backup
 restore_database() {
     local backup_file="$1"
@@ -702,31 +757,73 @@ restore_database() {
         exit 1
     fi
     
+    # Read the whole backup before anything changes. A truncated one would
+    # load part of the data and commit it (psql ends a COPY at the end of its
+    # input). A plain pg_dump writes this line last, followed only by
+    # \unrestrict from pg_dump 16.10 and 17.6 on, and gunzip fails on a
+    # truncated .gz.
+    log_info "Checking the backup..."
+    local backup_tail
+    if ! backup_tail=$(set -o pipefail; read_backup "$backup_file" | tail -n 5) \
+        || ! grep -qx -- '-- PostgreSQL database dump complete' <<< "$backup_tail"; then
+        log_error "Not a complete pg_dump backup (plain SQL, as --backup writes): $backup_file"
+        exit 1
+    fi
+
     log_warn "This will REPLACE ALL DATA in the database!"
     read -p "Are you sure you want to restore from $backup_file? (yes/no): " confirm
-    
+
     if [ "$confirm" != "yes" ]; then
         log_info "Restore cancelled"
         exit 0
     fi
-    
+
     # Source env file for credentials
     source "$ENV_FILE" 2>/dev/null || true
-    
+
     log_info "Restoring database from: $backup_file"
-    
-    # Decompress and restore
-    if [[ "$backup_file" == *.gz ]]; then
-        gunzip -c "$backup_file" | docker exec -i txwtf-prod-postgres psql \
-            -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}"
-    else
-        docker exec -i txwtf-prod-postgres psql \
-            -U "${POSTGRES_USER:-txwtf}" \
-            -d "${POSTGRES_DB:-txwtf}" < "$backup_file"
+
+    # Stop the backend for the restore. Left running, it would read and write
+    # a half-restored database, and keep serving the settings it held before
+    # (txwtf/core/settings.py) until its next reconcile.
+    local backend_was_running=false
+    if [ "$(docker inspect -f '{{.State.Running}}' txwtf-prod-backend 2>/dev/null)" = "true" ]; then
+        backend_was_running=true
+        log_info "Stopping the backend for the restore..."
+        $DOCKER_COMPOSE -f "$COMPOSE_FILE" --env-file "$ENV_FILE" stop backend
     fi
-    
+
+    # Empty the public schema, then load the backup, all in one transaction,
+    # as deploy-production.sh --restore-db does (its comment says why).
+    # Keeping psql's status: set -e would exit here.
+    local status=0
+    read_backup "$backup_file" | docker exec -i txwtf-prod-postgres psql \
+        -X --quiet --output=/dev/null --single-transaction -v ON_ERROR_STOP=1 \
+        -U "${POSTGRES_USER:-txwtf}" \
+        -d "${POSTGRES_DB:-txwtf}" \
+        -c "SET lock_timeout = '1min'" \
+        -c 'SET client_min_messages = warning' \
+        -c 'DROP SCHEMA public CASCADE' \
+        -c 'CREATE SCHEMA public AUTHORIZATION pg_database_owner' \
+        -c 'GRANT USAGE ON SCHEMA public TO PUBLIC' \
+        -c "COMMENT ON SCHEMA public IS 'standard public schema'" \
+        -f - || status=$?
+
+    if [ "$status" -ne 0 ]; then
+        log_error "Database restore failed; it ran as one transaction, so the database is unchanged"
+        if [ "$backend_was_running" = true ]; then
+            log_warn "The backend is still stopped; check the database, then: $DOCKER_COMPOSE -f $COMPOSE_FILE --env-file $ENV_FILE up -d backend"
+        fi
+        exit 1
+    fi
+
     log_success "Database restored from: $backup_file"
+
+    if [ "$backend_was_running" = true ]; then
+        log_info "Starting the backend again..."
+        $DOCKER_COMPOSE -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d backend
+        log_info "View logs with: $(basename "$0") --logs backend"
+    fi
 }
 
 # Reset database (dangerous!)

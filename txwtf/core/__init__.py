@@ -87,12 +87,10 @@ from txwtf.core.defaults import (
     DEFAULT_ADMIN_GROUP_DESCRIPTION,
     SYSTEM_TIMEZONE,
     BACKGROUND_MODE,
-    BACKGROUND_WEBGL_TYPE,
     BACKGROUND_ATTACHMENT_FIT,
     BACKGROUND_VIDEOS_FIT,
     BACKGROUND_VIDEOS_CYCLE,
     VALID_BACKGROUND_MODES,
-    VALID_BACKGROUND_WEBGL_TYPES,
     VALID_BACKGROUND_ATTACHMENT_FITS,
     USER_AWAY_TIMEOUT_MINUTES,
     USER_STATUS_CHECK_INTERVAL_SECONDS,
@@ -111,6 +109,8 @@ from txwtf.core.errors import (
     TXWTFError,
     DatabaseError,
 )
+from txwtf.core import country_policy
+from txwtf.core import settings, settings_schema
 from txwtf.core.events import (
     get_event_bus,
     emit_user_event,
@@ -350,19 +350,25 @@ async def create_system_object(
 
 def remote_addr(request):
     """
-    Get the client address through the proxy if it exists.
+    The client's address, resolved the way the rate limiter, the request log
+    and the country policy resolve it
+    (:func:`txwtf.core.ratelimit.client_identity`).
 
-    X-Forwarded-For can contain multiple comma-separated IPs:
-    "client_ip, proxy1_ip, proxy2_ip"
-    We extract only the first IP (the original client).
+    ``X-Forwarded-For`` is believed only when the immediate peer is a trusted
+    proxy (``TXWTF_TRUSTED_PROXIES``, default loopback and private ranges); the
+    chain is then walked right-to-left to the first address that is not a
+    trusted proxy. From any other peer the header is ignored and the socket
+    address is used. Returns None when there is no address at all.
     """
-    addr = request.headers.get(
-        "X-Forwarded-For", request.headers.get("X-Real-IP", request.remote_addr)
-    )
-    # Handle comma-separated values from X-Forwarded-For
-    if addr and "," in addr:
-        addr = addr.split(",")[0].strip()
-    return addr
+    from txwtf.core.ratelimit import client_identity
+
+    peer = getattr(request, "remote_addr", None)
+    if peer is None:
+        client = getattr(request, "client", None)
+        peer = getattr(client, "host", None)
+    headers = getattr(request, "headers", None) or {}
+    addr = client_identity(peer, headers.get("X-Forwarded-For"))
+    return None if addr == "unknown" else addr
 
 
 def request_compat(request, user_agent):
@@ -415,292 +421,102 @@ def valid_identifier(value):
     return re.match(ident_re, value) is not None
 
 
-# Settings that hold a SECRET (private keys or credentials). Only these
-# unowned/system settings are restricted to the top-tier SettingRead/Has/List
-# -- restricting ALL unowned settings broke legitimate readers (e.g. federated
-# search reading non-secret federation config).
+# Secret settings (credentials and keys): txwtf.core.settings_schema keeps the
+# list and the markers. Only the top-tier SettingRead reads them, and since LC2
+# they never enter the in-memory settings tree. Add a new credential setting to
+# settings_schema.SECRET_PATHS.
+_SECRET_SETTING_PATHS = settings_schema.SECRET_PATHS
+_SECRET_SETTING_MARKERS = settings_schema.SECRET_MARKERS
+_is_secret_setting_var = settings_schema.is_secret_var
+
+
+# ======================================
+# Settings: shims over txwtf.core.settings (LC2)
+# ======================================
 #
-# Every credential the code itself stores is flagged explicitly here by its
-# full dotted path; add new ones when you add a credential setting.
-_SECRET_SETTING_PATHS = frozenset(
-    {
-        "email.smtp.password",
-        "email.imap.password",
-        "square.access_token",
-        "square.webhook_signature_key",
-        "miab.admin_password",
-        "miab.encryption_key",
-    }
-)
-
-# As a backstop, a var whose own name contains one of these is treated as
-# secret wherever it sits in the tree. "passwd" is deliberately absent: the
-# passwd_* settings are the password POLICY, not passwords.
-_SECRET_SETTING_MARKERS = (
-    "private_pem",
-    "private_key",
-    "signing_private",
-    "_pem",
-    "password",
-    "client_secret",
-    "secret_key",
-    "access_key_secret",
-    "access_token",
-    "refresh_token",
-    "api_key",
-    "signature_key",
-    "encryption_key",
-)
+# Settings live in state_node and are read from memory
+# (docs/roadmap/LIBCVC_INTEGRATION.md section 3). These keep the old functions'
+# signatures and behaviour for their callers: the permission tiers, the errors,
+# and each setting's text as its readers parse it. What changed:
+#
+# - a read never writes or commits: a default is returned, not stored;
+# - set_setting writes in the caller's transaction and commits only with
+#   do_commit (the old read-before-write committed regardless);
+# - a value that isn't its setting's type is refused (SettingsError,
+#   InvalidInput), and booleans are stored as true/false;
+# - parent_id is a parent's path: a record's ``id`` is its path.
 
 
-def _is_secret_setting_var(var: Optional[str], parents: Sequence[str] = ()) -> bool:
-    """Whether a setting holds a secret (signing keys / credentials).
+def _setting_path(args: Sequence[str], parent_id: Optional[Any] = None) -> str:
+    """The path of a setting named by ``args`` under ``parent_id``, each segment
+    checked as before (``valid_identifier``)."""
+    for var in args:
+        if not isinstance(var, str) or not valid_identifier(var):
+            raise SettingsError(
+                ErrorCode.InvalidIdentifier, "Invalid identifier " + str(var)
+            )
+    segs = list(args)
+    if parent_id is not None:
+        segs = str(parent_id).split(".") + segs
+    return settings_schema.legacy_path(segs)
 
-    ``var`` is the setting's own name and ``parents`` the names above it, so
-    ``("email", "smtp")`` and ``"password"`` is ``email.smtp.password``.
 
-    Secret system settings must never be exposed through the owner/group
-    settings tiers -- only the top-tier ``SettingRead``. Non-secret system
-    settings remain readable at the lower tiers as before.
-    """
-    if not var:
-        return False
-    v = var.lower()
-    if any(marker in v for marker in _SECRET_SETTING_MARKERS):
-        return True
-    path = ".".join([str(p).lower() for p in parents] + [v])
-    return path in _SECRET_SETTING_PATHS
+def _shown(args: Sequence[str], parent_id: Optional[Any]) -> str:
+    name = ".".join(args)
+    return f"{parent_id}:{name}" if parent_id is not None else name
 
 
 async def get_setting_record(
     session: AsyncSession,
     *args,
-    parent_id: Optional[int] = None,
+    parent_id: Optional[Any] = None,
     create: Optional[bool] = False,
     default: Optional[Any] = None,
     now: Optional[datetime] = None,
     check_ownership: Optional[bool] = True,
-) -> GlobalSettings:
+) -> settings.SettingRecord:
     """
-    Get a setting record from the database.
+    Get a setting's record (``.val`` is its text).
 
-    Permission logic:
+    Permission logic (with ``check_ownership``, the default):
     - SettingRead: Can read any setting (admin)
     - SettingReadAsOwner: Can read settings owned by current user
     - SettingReadAsGroup: Can read settings owned by users in groups where current user is admin
+
+    Internal reads pass ``check_ownership=False``. A missing setting raises
+    SettingDoesntExist, or with ``create`` is ``str(default)`` (not stored).
     """
-    session_user_id = get_session_user(session)
-
-    # Check permissions
-    can_read_all = False
-    can_read_owner = False
-    can_read_group = False
-
-    # Permission enforcement applies to CALLER-FACING reads (check_ownership=
-    # True, the default). Internal/system reads pass check_ownership=False to
-    # read non-secret global config regardless of the session's settings
-    # permissions (federation/site config, etc.); those callers use fixed var
-    # names, never user-controlled input. (Without this gate the fail-closed
-    # authz denies internal config reads under low-privilege sessions.)
-    if check_ownership:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingRead)
-            can_read_all = True
-        except PermissionError:
-            pass
-
-        if not can_read_all:
-            try:
-                await authorize_database_session(
-                    session, PermissionCode.SettingReadAsOwner
-                )
-                can_read_owner = True
-            except PermissionError:
-                pass
-
-        if not can_read_all:
-            try:
-                await authorize_database_session(
-                    session, PermissionCode.SettingReadAsGroup
-                )
-                can_read_group = True
-            except PermissionError:
-                pass
-
-        if not can_read_all and not can_read_owner and not can_read_group:
-            raise PermissionError(
-                ErrorCode.AccessDenied, "No permission to read settings"
-            )
-
-    if now is None:
-        now = datetime.now(timezone.utc)
-
-    setting = None
-    for idx, var in enumerate(args):
-        if not valid_identifier(var):
-            raise SettingsError(
-                ErrorCode.InvalidIdentifier, "Invalid identifier " + var
-            )
-        val = None
-        if idx == len(args) - 1:
-            # Convert default value to string since GlobalSettings.val is VARCHAR
-            val = str(default) if default is not None else None
-
-        statement = select(GlobalSettings).where(
-            GlobalSettings.var == var, GlobalSettings.parent_id == parent_id
-        )
-        results = await session.exec(statement)
-        setting = None
-        try:
-            setting = results.one()
-        except NoResultFound:
-            pass
-
-        # Check ownership permissions on the setting
-        if setting is not None and check_ownership and not can_read_all:
-            if can_read_owner and setting.user_id == session_user_id:
-                pass  # Can read own settings
-            elif (
-                can_read_group
-                and setting.user_id is not None
-                and await _is_user_group_admin_of(
-                    session, session_user_id, setting.user_id
-                )
-            ):
-                pass  # Can read settings from users in groups where current user is admin
-            elif setting.user_id is None:
-                # SECURITY: SECRET system settings (federation/OIDC private
-                # keys, SMTP credentials) require the TOP-tier SettingRead
-                # permission — the owner/group tiers must NOT read them.
-                # Non-secret system settings stay readable at the lower tiers
-                # (restricting all of them broke legitimate readers).
-                if _is_secret_setting_var(setting.var, args[:idx]):
-                    raise PermissionError(
-                        ErrorCode.AccessDenied, "No permission to read this setting"
-                    )
-                # non-secret unowned setting -> readable at owner/group tier
-            elif can_read_owner or can_read_group:
-                raise PermissionError(
-                    ErrorCode.AccessDenied, "No permission to read this setting"
-                )
-
-        if setting is not None:
-            setting.accessed_time = now
-        if setting is None and create:
-            # Lazy-default materialization: this is a system/global
-            # setting (user wrote no value, we're filling in the default),
-            # so it must NOT be owned by the requesting user. Stamping it
-            # with the caller's user_id would make subsequent callers
-            # unable to read it under SettingReadAsOwner.
-            setting = await create_system_object(
-                session,
-                GlobalSettings,
-                var=var,
-                val=val,
-                parent_id=parent_id,
-                user_id=None,
-                created_time=now,
-                modified_time=now,
-                accessed_time=now,
-            )
-        if create or setting is not None:
-            await session.commit()
-        if setting is None and not create:
-            parent_id_str = ""
-            if parent_id is not None:
-                parent_id_str = "{}:".format(parent_id)
-            raise SettingsError(
-                ErrorCode.SettingDoesntExist,
-                "{}{}".format(parent_id_str, ".".join(args[: idx + 1])),
-            )
-        parent_id = setting.id
-
-    return setting
+    path = _setting_path(args, parent_id)
+    return await settings.legacy_get(
+        session,
+        path,
+        shown=_shown(args, parent_id),
+        default=default,
+        create=bool(create),
+        check=bool(check_ownership),
+    )
 
 
 async def has_setting(
-    session: AsyncSession, *args, parent_id: Optional[int] = None
+    session: AsyncSession, *args, parent_id: Optional[Any] = None
 ) -> bool:
     """
-    Returns whether args with parent id points to an existing record.
+    Returns whether args with parent id points to an existing setting.
 
     Permission logic:
     - SettingHas: Can check any setting (admin)
     - SettingHasAsOwner: Can check settings owned by current user
     - SettingHasAsGroup: Can check settings owned by users in groups where current user is admin
     """
-    session_user_id = get_session_user(session)
-
-    # Check permissions
-    can_check_all = False
-    can_check_owner = False
-    can_check_group = False
-
     try:
-        await authorize_database_session(session, PermissionCode.SettingHas)
-        can_check_all = True
-    except PermissionError:
-        pass
-
-    if not can_check_all:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingHasAsOwner)
-            can_check_owner = True
-        except PermissionError:
-            pass
-
-    if not can_check_all:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingHasAsGroup)
-            can_check_group = True
-        except PermissionError:
-            pass
-
-    if not can_check_all and not can_check_owner and not can_check_group:
-        raise PermissionError(ErrorCode.AccessDenied, "No permission to check settings")
-
-    for idx, var in enumerate(args):
-        statement = select(GlobalSettings).where(
-            GlobalSettings.var == var, GlobalSettings.parent_id == parent_id
-        )
-        results = await session.exec(statement)
-        setting = None
-        try:
-            setting = results.one()
-        except NoResultFound:
-            pass
-
-        if setting is None:
-            return False
-
-        # Check ownership permissions
-        if not can_check_all:
-            if setting.user_id is None:
-                # SECURITY: hide SECRET system settings (keys/creds) from the
-                # owner/group tiers. Non-secret system settings remain visible.
-                if _is_secret_setting_var(setting.var, args[:idx]):
-                    return False
-                # non-secret unowned -> present at owner/group tier
-            elif can_check_owner and setting.user_id == session_user_id:
-                pass  # Can check own settings
-            elif (
-                can_check_group
-                and setting.user_id is not None
-                and await _is_user_group_admin_of(
-                    session, session_user_id, setting.user_id
-                )
-            ):
-                pass  # Can check settings from users in groups where current user is admin
-            elif can_check_owner or can_check_group:
-                # Setting exists but user doesn't have permission to see it
-                return False
-
-        parent_id = setting.id
-    return True
+        path = _setting_path(args, parent_id)
+    except SettingsError:
+        return False
+    return await settings.legacy_has(session, path)
 
 
 async def list_setting(
-    session: AsyncSession, *args, parent_id: Optional[int] = None
+    session: AsyncSession, *args, parent_id: Optional[Any] = None
 ) -> List[str]:
     """
     Returns a list of child vars for this setting.
@@ -710,207 +526,46 @@ async def list_setting(
     - SettingListAsOwner: Can list children of settings owned by current user
     - SettingListAsGroup: Can list children of settings owned by users in groups where current user is admin
     """
-    session_user_id = get_session_user(session)
-
-    # Check permissions
-    can_list_all = False
-    can_list_owner = False
-    can_list_group = False
-
-    try:
-        await authorize_database_session(session, PermissionCode.SettingList)
-        can_list_all = True
-    except PermissionError:
-        pass
-
-    if not can_list_all:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingListAsOwner)
-            can_list_owner = True
-        except PermissionError:
-            pass
-
-    if not can_list_all:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingListAsGroup)
-            can_list_group = True
-        except PermissionError:
-            pass
-
-    if not can_list_all and not can_list_owner and not can_list_group:
-        raise PermissionError(ErrorCode.AccessDenied, "No permission to list settings")
-
-    retval = []
-    # Use check_ownership=False since we'll filter ourselves based on permissions
-    setting = await get_setting_record(
-        session, *args, parent_id=parent_id, check_ownership=False
-    )
-    if setting is None:
-        return retval
-
-    statement = select(GlobalSettings).where(GlobalSettings.parent_id == setting.id)
-    results = await session.exec(statement)
-    children = None
-    try:
-        children = results.all()
-    except NoResultFound:
-        pass
-
-    if children is not None:
-        for child in children:
-            # Filter based on ownership permissions
-            if not can_list_all:
-                if child.user_id is None:
-                    # SECURITY: exclude SECRET system settings (keys/creds)
-                    # from owner/group-tier listings; non-secret system
-                    # settings are listed as before.
-                    if not _is_secret_setting_var(child.var, args):
-                        retval.append(child.var)
-                elif can_list_owner and child.user_id == session_user_id:
-                    retval.append(child.var)
-                elif (
-                    can_list_group
-                    and child.user_id is not None
-                    and await _is_user_group_admin_of(
-                        session, session_user_id, child.user_id
-                    )
-                ):
-                    retval.append(child.var)
-                # If neither, don't include this child
-            else:
-                retval.append(child.var)
-    return retval
+    path = _setting_path(args, parent_id)
+    return await settings.legacy_list(session, path, shown=_shown(args, parent_id))
 
 
 async def set_setting(
     session: AsyncSession,
     *args,
-    parent_id: Optional[int] = None,
+    parent_id: Optional[Any] = None,
     now: Optional[datetime] = None,
     do_commit: Optional[bool] = True,
-) -> GlobalSettings:
+) -> settings.SettingRecord:
     """
-    Sets a setting to the global settings table.
+    Sets a setting: ``set_setting(session, *path, value)``.
 
     Permission logic:
     - SettingSet: Can set any setting (admin)
     - SettingsSetAsOwner: Can create new settings or set settings owned by current user
     - SettingsSetAsGroup: Can create new settings or set settings owned by users in groups where current user is admin
+
+    The write is in the caller's transaction, committed with ``do_commit``.
     """
-    session_user_id = get_session_user(session)
-
-    # Check permissions
-    can_set_all = False
-    can_set_owner = False
-    can_set_group = False
-
-    try:
-        await authorize_database_session(session, PermissionCode.SettingSet)
-        can_set_all = True
-    except PermissionError:
-        pass
-
-    if not can_set_all:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingsSetAsOwner)
-            can_set_owner = True
-        except PermissionError:
-            pass
-
-    if not can_set_all:
-        try:
-            await authorize_database_session(session, PermissionCode.SettingsSetAsGroup)
-            can_set_group = True
-        except PermissionError:
-            pass
-
-    if not can_set_all and not can_set_owner and not can_set_group:
-        raise PermissionError(ErrorCode.AccessDenied, "No permission to set settings")
-
-    var = args[:-1]
-    value = str(args[-1])
-
-    # First check if the setting exists to determine if this is create or update
-    existing_setting = None
-    try:
-        existing_setting = await get_setting_record(
-            session, *var, parent_id=parent_id, create=False, check_ownership=False
-        )
-    except SettingsError:
-        pass  # Setting doesn't exist, will be created
-
-    # Check ownership permissions for existing settings
-    if existing_setting is not None and not can_set_all:
-        if can_set_owner and existing_setting.user_id == session_user_id:
-            pass  # Can set own settings
-        elif (
-            can_set_group
-            and existing_setting.user_id is not None
-            and await _is_user_group_admin_of(
-                session, session_user_id, existing_setting.user_id
-            )
-        ):
-            pass  # Can set settings from users in groups where current user is admin
-        elif can_set_owner or can_set_group:
-            raise PermissionError(
-                ErrorCode.AccessDenied, "No permission to modify this setting"
-            )
-
-    # Now get or create the setting
-    setting = await get_setting_record(
-        session,
-        *var,
-        parent_id=parent_id,
-        create=True,
-        default=value,
-        now=now,
-        check_ownership=False,  # We already checked ownership above
+    path = _setting_path(args[:-1], parent_id)
+    return await settings.legacy_set(
+        session, path, args[-1], check=True, commit=bool(do_commit)
     )
-
-    # SECURITY (settings tiers): stamp a setting NEWLY created by a non-admin
-    # (owner/group tier) caller as owned by that caller. Reads restrict
-    # system/unowned settings (user_id IS NULL) to the top-tier SettingRead, so
-    # without this an owner-tier user could never read back a setting they just
-    # created. Admin/system callers (can_set_all) leave user_id=None, keeping
-    # system settings (e.g. federation/OIDC keys, SMTP creds) unowned and thus
-    # readable only via the top tier.
-    dirty = False
-    if (
-        setting is not None
-        and existing_setting is None
-        and not can_set_all
-        and setting.user_id is None
-        and session_user_id
-    ):
-        setting.user_id = session_user_id
-        dirty = True
-
-    if setting is not None and setting.val != value:
-        setting.val = value
-        setting.modified_time = datetime.now(timezone.utc)
-        dirty = True
-
-    if setting is not None and dirty and do_commit:
-        await session.commit()
-    return setting
 
 
 async def get_setting(
     session: AsyncSession,
     *args,
     default: Optional[Any] = None,
-    parent_id: Optional[int] = None,
+    parent_id: Optional[Any] = None,
     check_ownership: bool = True,
 ) -> str:
-    create = False
-    if default is not None:
-        create = True
     setting = await get_setting_record(
         session,
         *args,
         parent_id=parent_id,
         default=default,
-        create=create,
+        create=default is not None,
         check_ownership=check_ownership,
     )
     if setting is not None:
@@ -1618,16 +1273,21 @@ async def get_background_mode(
 ) -> str:
     """Get the background mode setting.
 
-    Returns one of: 'webgl', 'attachment', or 'theme'.
+    Returns one of: 'attachment', 'videos', or 'theme'. A stored mode that
+    isn't one of these (the retired 'webgl', or anything the generic setting
+    endpoint wrote) reads as the default, so clients never see it.
     """
-    return str(await get_setting(session, "background", "mode", default=default))
+    mode = await get_setting(session, "background", "mode", default=default)
+    if mode in VALID_BACKGROUND_MODES:
+        return mode
+    return default if default in VALID_BACKGROUND_MODES else BACKGROUND_MODE
 
 
 async def set_background_mode(session: AsyncSession, mode: str, do_commit: bool = True):
     """Set the background mode.
 
     Args:
-        mode: One of 'webgl', 'attachment', or 'theme'
+        mode: One of 'attachment', 'videos', or 'theme'
 
     Raises:
         ValueError: If mode is not valid
@@ -1639,37 +1299,6 @@ async def set_background_mode(session: AsyncSession, mode: str, do_commit: bool 
         )
     await authorize_database_session(session, PermissionCode.SiteSettingSet)
     return await set_setting(session, "background", "mode", mode, do_commit=do_commit)
-
-
-async def get_background_webgl_type(
-    session: AsyncSession, default: Optional[str] = BACKGROUND_WEBGL_TYPE
-) -> str:
-    """Get the WebGL background type (e.g., 'earth')."""
-    return str(
-        await get_setting(session, "background", "webgl", "type", default=default)
-    )
-
-
-async def set_background_webgl_type(
-    session: AsyncSession, webgl_type: str, do_commit: bool = True
-):
-    """Set the WebGL background type.
-
-    Args:
-        webgl_type: The WebGL background type (e.g., 'earth')
-
-    Raises:
-        ValueError: If type is not valid
-    """
-    if webgl_type not in VALID_BACKGROUND_WEBGL_TYPES:
-        raise ValueError(
-            f"Invalid WebGL background type: {webgl_type}. "
-            f"Must be one of: {', '.join(VALID_BACKGROUND_WEBGL_TYPES)}"
-        )
-    await authorize_database_session(session, PermissionCode.SiteSettingSet)
-    return await set_setting(
-        session, "background", "webgl", "type", webgl_type, do_commit=do_commit
-    )
 
 
 async def get_background_attachment_id(
@@ -1876,11 +1505,10 @@ async def get_background_settings(session: AsyncSession) -> Dict[str, Any]:
     """Get all background settings as a dictionary.
 
     Returns:
-        Dictionary with keys: mode, webgl_type, attachment_id, attachment_fit,
+        Dictionary with keys: mode, attachment_id, attachment_fit,
         video_ids, videos_fit, videos_cycle
     """
     mode = await get_background_mode(session)
-    webgl_type = await get_background_webgl_type(session)
     attachment_id = await get_background_attachment_id(session)
     attachment_fit = await get_background_attachment_fit(session)
     video_ids = await get_background_videos_ids(session)
@@ -1889,7 +1517,6 @@ async def get_background_settings(session: AsyncSession) -> Dict[str, Any]:
 
     return {
         "mode": mode,
-        "webgl_type": webgl_type,
         "attachment_id": attachment_id,
         "attachment_fit": attachment_fit,
         "video_ids": video_ids,
@@ -1906,7 +1533,7 @@ async def get_background_settings(session: AsyncSession) -> Dict[str, Any]:
 async def get_user_preference(
     session: AsyncSession, user_id: int, key: str, default: Optional[str] = None
 ) -> Optional[str]:
-    """Get a user preference value.
+    """Get a user preference value (``users.<user_id>.prefs.<key>``).
 
     Args:
         session: Database session
@@ -1917,20 +1544,12 @@ async def get_user_preference(
     Returns:
         The preference value, or default if not set
     """
-    statement = select(UserPreference).where(
-        UserPreference.user_id == user_id, UserPreference.key == key
-    )
-    results = await session.exec(statement)
-    try:
-        pref = results.one()
-        return pref.value
-    except NoResultFound:
-        return default
+    return await settings.get_preference(session, user_id, key, default)
 
 
 async def set_user_preference(
     session: AsyncSession, user_id: int, key: str, value: str, do_commit: bool = True
-) -> UserPreference:
+) -> settings.PreferenceRecord:
     """Set a user preference value.
 
     Args:
@@ -1941,7 +1560,7 @@ async def set_user_preference(
         do_commit: Whether to commit the transaction
 
     Returns:
-        The created or updated UserPreference record
+        The preference as written
     """
     session_user_id = get_session_user(session)
 
@@ -1949,28 +1568,7 @@ async def set_user_preference(
     if session_user_id != user_id:
         await authorize_database_session(session, PermissionCode.SettingSet)
 
-    statement = select(UserPreference).where(
-        UserPreference.user_id == user_id, UserPreference.key == key
-    )
-    results = await session.exec(statement)
-    try:
-        pref = results.one()
-        pref.value = value
-        pref.modified_time = datetime.now(timezone.utc)
-    except NoResultFound:
-        pref = UserPreference(
-            user_id=user_id,
-            key=key,
-            value=value,
-            created_time=datetime.now(timezone.utc),
-        )
-        session.add(pref)
-
-    if do_commit:
-        await session.commit()
-        await session.refresh(pref)
-
-    return pref
+    return await settings.set_preference(session, user_id, key, value, commit=do_commit)
 
 
 async def delete_user_preference(
@@ -1993,18 +1591,7 @@ async def delete_user_preference(
     if session_user_id != user_id:
         await authorize_database_session(session, PermissionCode.SettingSet)
 
-    statement = select(UserPreference).where(
-        UserPreference.user_id == user_id, UserPreference.key == key
-    )
-    results = await session.exec(statement)
-    try:
-        pref = results.one()
-        await session.delete(pref)
-        if do_commit:
-            await session.commit()
-        return True
-    except NoResultFound:
-        return False
+    return await settings.delete_preference(session, user_id, key, commit=do_commit)
 
 
 async def get_all_user_preferences(
@@ -2019,10 +1606,7 @@ async def get_all_user_preferences(
     Returns:
         Dictionary of preference key -> value
     """
-    statement = select(UserPreference).where(UserPreference.user_id == user_id)
-    results = await session.exec(statement)
-    prefs = results.all()
-    return {p.key: p.value for p in prefs}
+    return await settings.all_preferences(session, user_id)
 
 
 async def get_effective_setting(
@@ -2326,7 +1910,7 @@ async def authorized_session_verify(
 ):
     """
     Raises an exception if there is a problem with the
-    session or if it has been deactivated.
+    session or if it has been deactivated. Returns the session's user.
     """
     logger.debug(f"Verifying session {session_uuid}")
     statement = select(AuthorizedSession).where(AuthorizedSession.uuid == session_uuid)
@@ -2357,6 +1941,7 @@ async def authorized_session_verify(
         if error._code in (ErrorCode.InvalidSession, ErrorCode.ExpiredSession):
             logger.warning("Session %s refused: %s", session_uuid, error._msg)
         raise error
+    return user
 
 
 def _authorized_session_refusal(
@@ -2786,12 +2371,16 @@ async def get_system_log(
     limit: int = 50,
     offset: int = 0,
     order_desc: bool = True,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
 ) -> Tuple[List[SystemLog], int]:
     """
     Get system log entries with pagination support.
 
     If user_id is specified, returns only log entries for that user.
     If event_code is specified, filters by event code.
+    start_time and end_time bound event_time (start inclusive, end exclusive);
+    clients should send a window, since the log can hold millions of rows.
 
     Returns a tuple of (log_entries, total_count).
 
@@ -2840,16 +2429,25 @@ async def get_system_log(
 
     if event_code is not None:
         statement = statement.where(SystemLog.event_code == event_code)
+    if start_time is not None:
+        statement = statement.where(SystemLog.event_time >= start_time)
+    if end_time is not None:
+        statement = statement.where(SystemLog.event_time < end_time)
 
-    # Get total count first (before pagination)
-    count_statement = select(SystemLog)
+    # Get total count first (before pagination). Counted in the database: the
+    # log has millions of rows, and loading them to count them exhausted the
+    # backend's memory and stalled the whole site (tx.wtf, 2026-12-09).
+    count_statement = select(func.count(SystemLog.id))
     if user_id is not None:
         count_statement = count_statement.where(SystemLog.user_id == user_id)
     if event_code is not None:
         count_statement = count_statement.where(SystemLog.event_code == event_code)
+    if start_time is not None:
+        count_statement = count_statement.where(SystemLog.event_time >= start_time)
+    if end_time is not None:
+        count_statement = count_statement.where(SystemLog.event_time < end_time)
 
-    count_results = await session.exec(count_statement)
-    total_count = len(count_results.all())
+    total_count = (await session.exec(count_statement)).one()
 
     # Apply ordering
     if order_desc:
@@ -2941,11 +2539,13 @@ async def backfill_users_into_default_group(
     default_group = await get_default_user_group(session)
     group = await get_group(session, group_name=default_group)
 
-    # Users with no GroupAssociation rows at all.
+    # Users with no GroupAssociation rows at all. Never a guest: one an admin
+    # took out of the guests group must not gain the user permissions.
     stmt = (
         select(User.id)
         .outerjoin(GroupAssociation, User.id == GroupAssociation.user_id)
         .where(GroupAssociation.id.is_(None))
+        .where(User.is_guest == False)  # noqa: E712
     )
     result = await session.execute(stmt)
     user_ids = [row[0] for row in result.all()]
@@ -3044,6 +2644,12 @@ async def register_user(
     if not valid_identifier(username):
         raise RegistrationError(
             ErrorCode.InvalidIdentifier, "Invalid identifier " + username
+        )
+    # guest-... names belong to guest accounts (txwtf.core.guests), so an
+    # account can't pass for a guest or take a name a guest will need.
+    if username.lower().startswith("guest-"):
+        raise RegistrationError(
+            ErrorCode.InvalidIdentifier, "Usernames starting guest- are reserved"
         )
 
     # if this returns a user, then the username already exists in database
@@ -3694,6 +3300,16 @@ async def compute_user_status(
     if not await has_active_sessions(session, user.id):
         return UserStatus.OFFLINE.value
 
+    # In a call, with the in_call setting "busy": busy while it lasts, unless
+    # the user set invisible or dnd (CALLS_AND_GUESTS.md section 3).
+    try:
+        from txwtf.core.call_presence import shows_busy
+
+        if await shows_busy(session, user):
+            return UserStatus.BUSY.value
+    except Exception:
+        logger.exception("Could not check call presence for user %s", user.id)
+
     # Check for AWAY based on last activity
     away_timeout = await get_away_timeout_minutes(session)
     if user.last_activity:
@@ -3920,7 +3536,21 @@ async def execute_login(
     # by its home instance (see txwtf.core.fed_auth). Refused explicitly rather
     # than relying on the placeholder hash never matching -- a future change to
     # how shadow accounts are seeded must not quietly become a login bypass.
-    if user is None or not password_ok or user.home_domain:
+    # Country policy (TRAFFIC_ANALYTICS.md, section 7). From a refused
+    # country the password is checked as above, but only an exempt account
+    # goes on; every other attempt gets the country refusal, right password
+    # or not, so the refusal says nothing about the account. Exemption is
+    # looked up whatever the password, so its cost is no oracle either.
+    if country_policy.pending_refusal(request) is not None:
+        await country_policy.check_login(
+            session, request, user.id if user is not None else None
+        )
+        if user is None or not password_ok or user.home_domain or user.is_guest:
+            country_policy.refuse(request)
+
+    # A guest (txwtf.core.guests) has no password either: it signs in with
+    # its device key, at /guest/login.
+    if user is None or not password_ok or user.home_domain or user.is_guest:
         raise LoginError(ErrorCode.InvalidCredentials, "Access denied!")
 
     # Opt-in email second factor (#16). The password is correct, but the
@@ -4114,7 +3744,10 @@ async def verify_login_2fa(
     )
     verification = (await session.exec(v_stmt)).first()
     if verification is None:
+        country_policy.refuse(request)
         raise LoginError(ErrorCode.InvalidInput, _LOGIN_2FA_REJECT_MSG)
+    # From a refused country, only an exempt account's code is checked.
+    await country_policy.check_login(session, request, verification.user_id)
 
     async def _burn() -> None:
         verification.verified = True
@@ -4207,9 +3840,15 @@ async def execute_oidc_login(
     """
     from txwtf.core import oidc_flow
 
-    _record, client, user = await oidc_flow.resolve_api_session_grant(
-        session, access_token
-    )
+    try:
+        _record, client, user = await oidc_flow.resolve_api_session_grant(
+            session, access_token
+        )
+    except oidc_flow.OIDCFlowError:
+        # From a refused country a bad token gets the same refusal as a good
+        # one for an account that isn't exempt.
+        country_policy.refuse(request)
+        raise
     cap = timedelta(seconds=oidc_flow.REFRESH_TOKEN_TTL_SECONDS)
     if expire_delta is None or expire_delta <= timedelta(0):
         expire_delta = timedelta(hours=1)
@@ -4242,6 +3881,10 @@ async def _complete_login(
     execute_oidc_login so the second factor and the OIDC exchange have exactly
     the same side effects as a plain login.
     """
+    # Every login ends here, so this is where the country policy's login rule
+    # holds whatever the way in: no session for an account that isn't exempt.
+    await country_policy.check_login(session, request, user.id)
+
     token_payload = await authorized_session_launch(
         session,
         user.id,
@@ -4568,7 +4211,8 @@ async def get_users_paginated(
 
     # Build the base query
     statement = select(User)
-    count_statement = select(User)
+    # Counted in the database, not by loading every matching user.
+    count_statement = select(func.count(User.id))
 
     # Apply group-based filtering if needed
     if allowed_user_ids is not None:
@@ -4622,8 +4266,7 @@ async def get_users_paginated(
         count_statement = count_statement.where(User.is_monetized == is_monetized)
 
     # Get total count (before pagination)
-    count_results = await session.exec(count_statement)
-    total_count = len(count_results.all())
+    total_count = (await session.exec(count_statement)).one()
 
     # Apply ordering
     order_column = User.id
@@ -6962,11 +6605,11 @@ async def create_default_global_avatar(
     from pathlib import Path
 
     package_root = Path(__file__).resolve().parent.parent
-    static_dir = package_root / "static"
+    assets_dir = package_root / "assets"
     logo_candidates = [
-        static_dir / "img" / "atxcf_logo_small.jpg",
-        static_dir / "img" / "cropped-atxcf_logo_small-32x32.jpg",
-        static_dir / "img" / "20200126_atxcf_bg_sq-1.png",
+        assets_dir / "img" / "atxcf_logo_small.jpg",
+        assets_dir / "img" / "cropped-atxcf_logo_small-32x32.jpg",
+        assets_dir / "img" / "20200126_atxcf_bg_sq-1.png",
     ]
 
     logo_path = None

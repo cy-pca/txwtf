@@ -38,12 +38,14 @@ from txwtf.core.model import (
     ConversationParticipant,
     Currency,
     DirectMessage,
+    DMUnlock,
     Emoji,
     Follow,
     Group,
     GroupAssociation,
     Post,
     PostLink,
+    PostUnlock,
     PostVisibility,
     ShortenedUrl,
     Tag,
@@ -183,6 +185,27 @@ def _post_access(actor: SearchActor):
     return or_(*clauses)
 
 
+def _post_unlocked(actor: SearchActor):
+    """Return the clause for posts whose text the actor may read: free posts,
+    and paid posts the actor wrote or has unlocked (the paid-content lock)."""
+    free = Post.is_paid_content == False  # noqa: E712
+    if not actor.is_authenticated:
+        return free
+    bought = select(PostUnlock.post_id).where(PostUnlock.user_id == actor.user_id)
+    return or_(free, Post.user_id == actor.user_id, col(Post.id).in_(bought))
+
+
+def _dm_unlocked(actor: SearchActor):
+    """Return the clause for direct messages whose text the actor may read:
+    free messages, and paid ones the actor sent or has unlocked."""
+    bought = select(DMUnlock.direct_message_id).where(DMUnlock.user_id == actor.user_id)
+    return or_(
+        DirectMessage.is_paid_content == False,  # noqa: E712
+        DirectMessage.sender_id == actor.user_id,
+        col(DirectMessage.id).in_(bought),
+    )
+
+
 def _file_access(actor: SearchActor):
     """Return the access clause for files the actor may see."""
     clauses = [
@@ -223,6 +246,7 @@ async def _search_posts(
     conds = [
         Post.deleted == False,  # noqa: E712
         _post_access(actor),
+        _post_unlocked(actor),
         col(Post.content).ilike(pat, escape="\\"),
     ]
     if filters.visibility:
@@ -455,7 +479,8 @@ def _link_access(actor: SearchActor):
     * it is attached (via ``PostLink``) to at least one post the actor may see
       -- i.e. a public/unlisted post, the actor's own post, a followers-only
       post from someone the actor follows, or a group post in the actor's
-      groups (the same clause used for post search).
+      groups (the same clause used for post search) -- and may read, so a
+      locked paid post's links stay hidden like its link previews.
 
     Links that only ever appeared in DMs are never ``ShortenedUrl`` rows tied to
     a visible post, so they are excluded for everyone but their creator. This
@@ -465,7 +490,11 @@ def _link_access(actor: SearchActor):
     visible_via_post = (
         select(PostLink.shortened_url_id)
         .join(Post, col(Post.id) == PostLink.post_id)
-        .where(Post.deleted == False, _post_access(actor))  # noqa: E712
+        .where(
+            Post.deleted == False,  # noqa: E712
+            _post_access(actor),
+            _post_unlocked(actor),
+        )
     )
     clauses = [col(ShortenedUrl.id).in_(visible_via_post)]
     if actor.user_id is not None:
@@ -570,6 +599,7 @@ async def _search_dms(
         col(DirectMessage.conversation_id).in_(my_convos),
         ~col(DirectMessage.conversation_id).in_(encrypted_convos),
         DirectMessage.deleted == False,  # noqa: E712
+        _dm_unlocked(actor),
         col(DirectMessage.content).ilike(pat, escape="\\"),
     ]
     if filters.mine and actor.user_id is not None:

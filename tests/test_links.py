@@ -10,6 +10,7 @@ Tests cover:
 - Post link processing
 """
 
+import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 from contextlib import asynccontextmanager
@@ -17,10 +18,12 @@ from contextlib import asynccontextmanager
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from fastapi import FastAPI
+from sqlmodel import select
 
 from txwtf.api import create_app
 from txwtf.core.db import get_session
 from txwtf.core import gen_user, register_user
+from txwtf.core.model import LinkClick
 from txwtf.core.links import (
     generate_short_code,
     extract_domain,
@@ -259,6 +262,47 @@ class TestLinkAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 data = response.json()
                 self.assertEqual(data["link"]["id"], link_id)
+
+    async def test_click_records_client_address(self):
+        """A short-link click records the client's address: X-Forwarded-For
+        when the peer is a trusted proxy, the socket peer otherwise."""
+        async with LifespanManager(
+            self._app, startup_timeout=30, shutdown_timeout=60
+        ) as manager:
+            user, token, _ = await self._register_and_login(manager)
+
+            async with get_client(
+                manager.app, {"Authorization": f"Bearer {token}"}
+            ) as ac:
+                response = await ac.post(
+                    "/social/links", json={"url": "https://example.com/clicked"}
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                link_id = response.json()["id"]
+                short_code = response.json()["short_code"]
+
+            async def click(peer):
+                async with AsyncClient(
+                    transport=ASGITransport(app=manager.app, client=(peer, 40000)),
+                    base_url="http://localhost",
+                    headers={"X-Forwarded-For": "203.0.113.7"},
+                ) as ac:
+                    response = await ac.get(f"/l/{short_code}", follow_redirects=False)
+                    self.assertEqual(response.status_code, 302, response.text)
+
+            with patch.dict(os.environ, {"TXWTF_TRUSTED_PROXIES": "127.0.0.0/8"}):
+                await click("127.0.0.1")  # behind the local reverse proxy
+                await click("198.51.100.20")  # direct: the header is ignored
+
+            async with get_session(self._app._engine) as session:
+                addrs = (
+                    await session.exec(
+                        select(LinkClick.remote_addr)
+                        .where(LinkClick.shortened_url_id == link_id)
+                        .order_by(LinkClick.id)
+                    )
+                ).all()
+            self.assertEqual(list(addrs), ["203.0.113.7", "198.51.100.20"])
 
     async def test_delete_link(self):
         """Test deleting a shortened link."""

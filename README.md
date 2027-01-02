@@ -16,7 +16,7 @@ Any instance can federate with any other over a signed, trust-gated protocol.
 
 TX.WTF is a FastAPI application that runs on PostgreSQL (or SQLite) and Valkey.
 Releases are built and shipped as [cvcpkg](https://github.com/cy-pca/cvcpkg)
-packages. The current version is 0.5.0.
+packages. The current version is 0.7.5.
 
 ## Features
 
@@ -71,8 +71,8 @@ cvcpkg changes three things about working on txwtf:
 To install a release, you need linux-x86_64 and the cvcpkg CLI (no token):
 
 ```bash
-cvcpkg install cy-pca/txwtf-cp312==0.5.0 --org cy-pca --prefix ./txwtf-0.5.0
-./txwtf-0.5.0/bin/python3.12 -I -m txwtf version
+cvcpkg install cy-pca/txwtf-cp312==0.7.5 --org cy-pca --prefix ./txwtf-0.7.5
+./txwtf-0.7.5/bin/python3.12 -I -m txwtf version
 ```
 
 [docs/CVCPKG.md](docs/CVCPKG.md) explains how to add a dependency, cut a release
@@ -95,7 +95,7 @@ and move the cvcpkg pin.
 | `migrations/` | Alembic migrations |
 | `recipes/` | cvcpkg recipes for `txwtf-cp312` and `txwtf-client-cp3*` |
 | `deploy/systemd/` | systemd unit templates and deploy scripts, shipped in the package |
-| `tests/`, `frontend/` | pytest suites; Jest and Playwright frontend tests |
+| `tests/` | pytest suites (the web app and its tests: cy-pca/txwtf-spa) |
 | `scripts/` | Test, deploy and maintenance scripts, including `cvcpkg_pins.py` |
 | `docs/` | Documentation, indexed in [docs/README.md](docs/README.md) |
 

@@ -24,6 +24,7 @@ import os
 import unittest
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
@@ -39,12 +40,14 @@ from txwtf.core.model import (
     ConversationParticipant,
     Currency,
     DirectMessage,
+    DMUnlock,
     Emoji,
     Follow,
     Group,
     GroupAssociation,
     Post,
     PostLink,
+    PostUnlock,
     PostVisibility,
     ShortenedUrl,
     Tag,
@@ -963,6 +966,125 @@ class TestSearchScopeParsing(_SeededSearchTest):
         contents = self._post_contents(resp)
         self.assertTrue(any("just bought some" in s for s in contents))
         self.assertTrue(any("secret bitcoin stash" in s for s in contents))
+
+
+class TestSearchPaidContentLock(_SeededSearchTest):
+    """Search follows the paid-content lock: a paid post's text, the links
+    attached to it and a paid DM's text match only for the author or sender
+    and for viewers who have unlocked them."""
+
+    async def _seed_paid(self):
+        await self._seed()
+        async with get_session(self._db_engine) as session:
+            free = Post(
+                user_id=self.a_id,
+                content="free satoshi notes",
+                visibility=PostVisibility.PUBLIC,
+            )
+            paid = Post(
+                user_id=self.a_id,
+                content="paid satoshi recipe",
+                visibility=PostVisibility.PUBLIC,
+                is_paid_content=True,
+                price_scrip=Decimal("100"),
+            )
+            link = ShortenedUrl(
+                short_code="sat1",
+                original_url="https://example.com/satoshi",
+                domain="example.com",
+                og_title="Satoshi whitepaper",
+                og_description="The satoshi paper.",
+                user_id=self.a_id,
+                enabled=True,
+            )
+            dm = DirectMessage(
+                conversation_id=self.convo_id,
+                sender_id=self.a_id,
+                content="paid satoshi dm",
+                is_paid_content=True,
+                price_scrip=Decimal("5"),
+            )
+            for row in (free, paid, link, dm):
+                session.add(row)
+            await session.commit()
+            for row in (free, paid, link, dm):
+                await session.refresh(row)
+            session.add(PostLink(post_id=paid.id, shortened_url_id=link.id))
+            await session.commit()
+            self.free_id, self.paid_id, self.dm_id = free.id, paid.id, dm.id
+
+    async def _unlock(self, user_id):
+        """Record that ``user_id`` paid for the post and the DM."""
+        async with get_session(self._db_engine) as session:
+            session.add(PostUnlock(user_id=user_id, post_id=self.paid_id))
+            session.add(DMUnlock(user_id=user_id, direct_message_id=self.dm_id))
+            await session.commit()
+
+    def _assert_posts(self, resp, paid_visible):
+        posts = resp["results"]["posts"]
+        ids = {i["id"] for i in posts["items"]}
+        self.assertIn(self.free_id, ids)
+        self.assertEqual(self.paid_id in ids, paid_visible)
+        self.assertEqual(posts["total"], 2 if paid_visible else 1)
+        if not paid_visible:
+            self.assertNotIn("paid satoshi recipe", self._post_contents(resp))
+
+    async def test_paid_post_matches_only_for_author_and_buyers(self):
+        await self._seed_paid()
+        # c_id (C) follows A but has not paid; b_id (B) pays below.
+        self._assert_posts(
+            await self._search(q="satoshi", categories="posts"), paid_visible=False
+        )
+        for token in (self.b_token, self.c_token):
+            self._assert_posts(
+                await self._search(token=token, q="satoshi", categories="posts"),
+                paid_visible=False,
+            )
+        self._assert_posts(
+            await self._search(token=self.a_token, q="satoshi", categories="posts"),
+            paid_visible=True,
+        )
+
+        await self._unlock(self.b_id)
+        self._assert_posts(
+            await self._search(token=self.b_token, q="satoshi", categories="posts"),
+            paid_visible=True,
+        )
+        self._assert_posts(
+            await self._search(token=self.c_token, q="satoshi", categories="posts"),
+            paid_visible=False,
+        )
+
+    async def test_links_on_a_paid_post_follow_the_lock(self):
+        await self._seed_paid()
+        q = {"q": "satoshi", "categories": "links"}
+        for token in (self.b_token, self.c_token):
+            resp = await self._search(token=token, **q)
+            self.assertNotIn("Satoshi whitepaper", self._titles(resp, "links"))
+        # The author created the link and sees it either way.
+        resp = await self._search(token=self.a_token, **q)
+        self.assertIn("Satoshi whitepaper", self._titles(resp, "links"))
+
+        await self._unlock(self.b_id)
+        resp = await self._search(token=self.b_token, **q)
+        self.assertIn("Satoshi whitepaper", self._titles(resp, "links"))
+        resp = await self._search(token=self.c_token, **q)
+        self.assertNotIn("Satoshi whitepaper", self._titles(resp, "links"))
+
+    async def test_paid_dm_matches_only_for_sender_and_buyers(self):
+        await self._seed_paid()
+
+        def dm_ids(resp):
+            return {i["id"] for i in resp["results"]["dms"]["items"]}
+
+        q = {"q": "satoshi", "categories": "dms"}
+        self.assertNotIn(
+            self.dm_id, dm_ids(await self._search(token=self.b_token, **q))
+        )
+        self.assertIn(self.dm_id, dm_ids(await self._search(token=self.a_token, **q)))
+
+        await self._unlock(self.b_id)
+        self.assertIn(self.dm_id, dm_ids(await self._search(token=self.b_token, **q)))
 
 
 class TestSearchFederation(_SearchDBTest):

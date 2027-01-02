@@ -38,10 +38,12 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from txwtf.api.blob_response import blob_response
 from txwtf.core.db import get_session, SYSTEM_USER_ID
 from txwtf.core.model import PostVisibility
 from txwtf.core.model import PostGoneReason
 from txwtf.core import social
+from txwtf.core import dm_bridge
 from txwtf.core import links
 from txwtf.core import emoji_images
 from txwtf.core.storage import get_storage_backend, StoredFile
@@ -354,6 +356,20 @@ class ConversationResponse(BaseModel):
     # Opt-in end-to-end encryption: once true, the conversation carries only
     # opaque ciphertext (see docs/ENCRYPTED_MESSAGING.md).
     is_encrypted: bool = False
+    # The caller's own read state, in GET /social/dm/conversations only (None
+    # elsewhere): messages from others since it last read the conversation,
+    # and when that was (POST .../read clears the one and sets the other).
+    # Never another participant's.
+    unread_count: Optional[int] = None
+    last_read_at: Optional[datetime] = None
+    # Whether it reaches a Direct Connect hub (txwtf.core.dm_bridge): marked by
+    # a participant, or with an active hub guest. A bridged conversation can't
+    # be end-to-end encrypted.
+    bridged: bool = False
+    # Whether it can be encrypted now: not yet encrypted, not bridged, and no
+    # active guest (guests have no /e2ee routes). A client shows its lock
+    # button by this, and its own words for ``bridged``.
+    can_encrypt: bool = False
 
 
 class GroupParticipantResponse(BaseModel):
@@ -518,6 +534,37 @@ class TimelineResponse(BaseModel):
     feed_mode: Optional[str] = None
     tag: Optional[TagResponse] = None
     pinned_post: Optional[PostResponse] = None
+
+
+class FederatedPostResponse(BaseModel):
+    """A public post received from a peer domain (federated timeline).
+
+    Remote posts are not local ``Post`` rows: they have no local id and take
+    no local reactions or replies. ``content_html`` is rendered here from the
+    plain ``content``; the peer's own HTML is never served.
+    """
+
+    object_id: str
+    origin_domain: str
+    actor: Optional[str] = None
+    author_username: Optional[str] = None
+    content: str
+    content_html: str
+    created_at: Optional[datetime] = None
+    received_at: Optional[datetime] = None
+    edited_at: Optional[str] = None
+    is_reply: bool = False
+    remote_post_id: Optional[int] = None
+    remote_reply_to_id: Optional[int] = None
+    url: Optional[str] = None
+
+
+class FederatedTimelineResponse(BaseModel):
+    """Paginated federated timeline. Pass ``next_cursor`` as ``cursor``."""
+
+    posts: List[FederatedPostResponse]
+    has_more: bool
+    next_cursor: Optional[str] = None
 
 
 class PostViewBatchRequest(BaseModel):
@@ -704,7 +751,9 @@ def _client_url(user_file: "UserFile", url: Optional[str]) -> Optional[str]:
     txwtf.core.upload_access)."""
     from txwtf.core.upload_access import upload_url_for
 
-    return upload_url_for(url, user_file.storage_key, user_file.is_private)
+    return upload_url_for(
+        url, user_file.storage_key, user_file.is_private, file_id=user_file.id
+    )
 
 
 def _build_file_response(
@@ -1047,6 +1096,20 @@ async def build_link_previews(session, post_id: int) -> Optional[List[Dict[str, 
     return link_previews if link_previews else None
 
 
+async def _link_previews_for(
+    session, post, viewer_id: Optional[int]
+) -> Optional[List[Dict[str, Any]]]:
+    """Link previews for ``post`` as ``viewer_id`` sees it.
+
+    Previews carry the URLs and OG metadata of links in the post text, so they
+    follow the paid-content lock like attachments do: ``None`` while the post
+    is locked for this viewer.
+    """
+    if not (await _lock_view(session, post, viewer_id))[2]:
+        return None
+    return await build_link_previews(session, post.id)
+
+
 async def build_reposted_post(
     session, original_post, viewer_id: Optional[int] = None
 ) -> Optional[Dict[str, Any]]:
@@ -1162,6 +1225,18 @@ def create_social_router(
         login_hero_file_url: Optional[str] = None
         login_hero_url: Optional[str] = None
         default_theme: Optional[str] = None
+        # As GET /calls/config: {enabled, allow_anonymous, relay_url,
+        # max_members} (CALLS_AND_GUESTS.md).
+        calls: Optional[Dict[str, Any]] = None
+
+    async def _calls_config(session) -> Dict[str, Any]:
+        from txwtf.core.calls import call_settings
+
+        settings = await call_settings(session)
+        return {
+            k: settings[k]
+            for k in ("enabled", "allow_anonymous", "relay_url", "max_members")
+        }
 
     @router.get(
         "/site-info",
@@ -1171,8 +1246,32 @@ def create_social_router(
     )
     async def get_site_info() -> SiteInfoResponse:
         """Get public site information."""
+        from sqlmodel import select
+
         from txwtf.core.model import UserFile
         from txwtf.core.storage import get_storage_backend
+
+        async def _file_url(session, file_id: Optional[int], setting: str):
+            """The URL of a site image setting's UserFile, or None."""
+            if file_id is None:
+                return None
+            stmt = select(UserFile).where(
+                UserFile.id == file_id,
+                UserFile.deleted == False,
+            )
+            user_file = (await session.exec(stmt)).first()
+            if user_file is None:
+                return None
+            # A storage backend that can't give a URL leaves the field null
+            # rather than failing the public endpoint, but says why.
+            try:
+                return await get_storage_backend().get_url(user_file.storage_key)
+            except Exception as e:
+                logger.warning(
+                    f"site-info: no URL for {setting} {file_id} "
+                    f"({type(e).__name__}: {e})"
+                )
+                return None
 
         async with map_txwtf_errors():
             # Use the root/system session to guarantee settings read permissions even before
@@ -1189,55 +1288,15 @@ def create_social_router(
                 default_theme = await get_site_default_theme(session)
 
                 # Resolve file URLs for logo attachments
-                logo_file_url = None
-                logo_small_file_url = None
-                login_hero_file_url = None
-
-                if logo_file_id is not None:
-                    try:
-                        stmt = select(UserFile).where(
-                            UserFile.id == logo_file_id,
-                            UserFile.deleted == False,
-                        )
-                        result = await session.exec(stmt)
-                        user_file = result.first()
-                        if user_file is not None:
-                            storage = get_storage_backend()
-                            logo_file_url = await storage.get_url(user_file.storage_key)
-                    except Exception:
-                        pass
-
-                if logo_small_file_id is not None:
-                    try:
-                        stmt = select(UserFile).where(
-                            UserFile.id == logo_small_file_id,
-                            UserFile.deleted == False,
-                        )
-                        result = await session.exec(stmt)
-                        user_file = result.first()
-                        if user_file is not None:
-                            storage = get_storage_backend()
-                            logo_small_file_url = await storage.get_url(
-                                user_file.storage_key
-                            )
-                    except Exception:
-                        pass
-
-                if login_hero_file_id is not None:
-                    try:
-                        stmt = select(UserFile).where(
-                            UserFile.id == login_hero_file_id,
-                            UserFile.deleted == False,
-                        )
-                        result = await session.exec(stmt)
-                        user_file = result.first()
-                        if user_file is not None:
-                            storage = get_storage_backend()
-                            login_hero_file_url = await storage.get_url(
-                                user_file.storage_key
-                            )
-                    except Exception:
-                        pass
+                logo_file_url = await _file_url(
+                    session, logo_file_id, "site_logo_file_id"
+                )
+                logo_small_file_url = await _file_url(
+                    session, logo_small_file_id, "site_logo_small_file_id"
+                )
+                login_hero_file_url = await _file_url(
+                    session, login_hero_file_id, "login_hero_file_id"
+                )
 
                 return SiteInfoResponse(
                     title=title,
@@ -1253,6 +1312,7 @@ def create_social_router(
                     login_hero_file_url=login_hero_file_url,
                     login_hero_url=login_hero_url,
                     default_theme=default_theme,
+                    calls=await _calls_config(session),
                 )
 
     @router.get(
@@ -1269,9 +1329,9 @@ def create_social_router(
         """Get public timeline without authentication."""
         feed_mode = social.normalize_feed_mode(mode)
         async with map_txwtf_errors():
-            async with get_session(
-                engine, user_id=1
-            ) as session:  # Use system user for public access
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 posts = await social.get_public_timeline(
                     session=session,
                     limit=limit + 1,
@@ -1287,7 +1347,7 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(session, post, None)
 
                     response_posts.append(
                         PostResponse(
@@ -1349,13 +1409,16 @@ def create_social_router(
     ) -> TimelineResponse:
         """Get posts by hashtag without authentication."""
         async with map_txwtf_errors():
-            async with get_session(engine, user_id=1) as session:
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 posts, total = await social.get_hashtag_timeline(
                     session=session,
                     tag_name=hashtag,
                     viewer_user_id=None,  # No authenticated user
                     limit=limit,
                     offset=offset,
+                    public_only=True,
                 )
 
                 # Get tag info
@@ -1367,14 +1430,14 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(session, post, None)
 
                     response_posts.append(
                         PostResponse(
                             id=post.id,
                             user_id=post.user_id,
-                            content=post.content,
-                            content_html=post.content_html,
+                            content=(_lv := await _lock_view(session, post, None))[0],
+                            content_html=_lv[1],
                             visibility=post.visibility.value,
                             reply_to_id=post.reply_to_id,
                             repost_id=post.repost_id,
@@ -1385,8 +1448,15 @@ def create_social_router(
                             view_count=post.view_count,
                             created_at=post.created_at,
                             updated_at=post.updated_at,
+                            is_paid_content=post.is_paid_content,
+                            price_scrip=(
+                                str(post.price_scrip)
+                                if post.price_scrip is not None
+                                else None
+                            ),
+                            is_locked=_lv[3],
                             author=author,
-                            attachments=attachments,
+                            attachments=(attachments if _lv[2] else None),
                             link_previews=link_previews,
                         )
                     )
@@ -1441,9 +1511,9 @@ def create_social_router(
     ) -> PostResponse:
         """Get a public post without authentication."""
         async with map_txwtf_errors():
-            async with get_session(
-                engine, user_id=1
-            ) as session:  # Use system user for public access
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 post = await social.get_post(
                     session=session,
                     post_id=post_id,
@@ -1460,7 +1530,7 @@ def create_social_router(
 
                 author = await social._get_user_brief(session, post.user_id)
                 attachments = await social.get_post_attachments(session, post.id)
-                link_previews = await build_link_previews(session, post.id)
+                link_previews = await _link_previews_for(session, post, None)
 
                 # If this post is a repost, get the original post data
                 reposted_post = None
@@ -1518,9 +1588,9 @@ def create_social_router(
     ) -> RepliesResponse:
         """Get replies to a public post without authentication."""
         async with map_txwtf_errors():
-            async with get_session(
-                engine, user_id=1
-            ) as session:  # Use system user for public access
+            # No caller: open as the system principal and query as an
+            # anonymous viewer, so only public posts come back.
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
                 # First check if the parent post is public
                 parent_post = await social.get_post(session, post_id)
                 if parent_post is None:
@@ -1534,7 +1604,7 @@ def create_social_router(
                 replies = await social.get_direct_replies(
                     session=session,
                     post_id=post_id,
-                    viewer_user_id=1,  # System user
+                    viewer_user_id=None,  # Anonymous viewer
                     limit=limit,
                     offset=offset,
                 )
@@ -1547,7 +1617,7 @@ def create_social_router(
 
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(session, post, None)
 
                     response.append(
                         PostResponse(
@@ -1910,7 +1980,7 @@ def create_social_router(
                     reactions_summary=reactions,
                     attachments=(attachments if _lv[2] else None),
                     reposted_post=reposted_post,
-                    link_previews=link_previews if link_previews else None,
+                    link_previews=(link_previews or None) if _lv[2] else None,
                 )
 
     @router.post(
@@ -2135,13 +2205,19 @@ def create_social_router(
                 response = []
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
                     response.append(
                         PostResponse(
                             id=post.id,
                             user_id=post.user_id,
-                            content=post.content,
-                            content_html=post.content_html,
+                            content=(
+                                _lv := await _lock_view(
+                                    session, post, token_payload["user_id"]
+                                )
+                            )[0],
+                            content_html=_lv[1],
                             visibility=post.visibility.value,
                             reply_to_id=post.reply_to_id,
                             repost_id=post.repost_id,
@@ -2152,6 +2228,13 @@ def create_social_router(
                             view_count=post.view_count,
                             created_at=post.created_at,
                             updated_at=post.updated_at,
+                            is_paid_content=post.is_paid_content,
+                            price_scrip=(
+                                str(post.price_scrip)
+                                if post.price_scrip is not None
+                                else None
+                            ),
+                            is_locked=_lv[3],
                             author=author,
                             link_previews=link_previews,
                         )
@@ -2193,7 +2276,9 @@ def create_social_router(
                         session, token_payload["user_id"], post.id
                     )
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     response.append(
                         PostResponse(
@@ -2790,7 +2875,9 @@ def create_social_router(
                         else None
                     )
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     # If this post is a repost, get the original post data
                     reposted_post = None
@@ -2864,6 +2951,66 @@ def create_social_router(
                     feed_mode=feed_mode,
                 )
 
+    async def _federated_timeline(
+        limit: int, cursor: Optional[str], include_replies: bool, origin: Optional[str]
+    ) -> FederatedTimelineResponse:
+        from txwtf.core import fed_feed
+
+        async with map_txwtf_errors():
+            async with get_session(engine, user_id=SYSTEM_USER_ID) as session:
+                rows = await fed_feed.list_federated_posts(
+                    session,
+                    limit=limit + 1,
+                    cursor=cursor,
+                    include_replies=include_replies,
+                    origin=origin,
+                )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        return FederatedTimelineResponse(
+            posts=[
+                FederatedPostResponse(**fed_feed.federated_post_view(r)) for r in rows
+            ],
+            has_more=has_more,
+            next_cursor=(fed_feed.encode_cursor(rows[-1]) if has_more else None),
+        )
+
+    @router.get(
+        "/timeline/federated",
+        response_model=FederatedTimelineResponse,
+        summary="Get the federated timeline",
+    )
+    async def get_federated_timeline(
+        token_payload: Annotated[
+            dict, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
+        ] = None,
+        limit: int = Query(default=50, ge=1, le=100),
+        cursor: Optional[str] = None,
+        include_replies: bool = False,
+        origin: Optional[str] = Query(default=None, description="Only this peer"),
+    ) -> FederatedTimelineResponse:
+        """Public posts received from active peer domains, newest first.
+
+        Posts from peers that are not active (pending, suspended, blocked or
+        removed) are hidden, as are deleted ones; edits show the latest body.
+        """
+        return await _federated_timeline(limit, cursor, include_replies, origin)
+
+    @router.get(
+        "/timeline/federated/feed",
+        response_model=FederatedTimelineResponse,
+        summary="Get the federated timeline (no auth required)",
+    )
+    async def get_federated_feed(
+        limit: int = Query(default=50, ge=1, le=100),
+        cursor: Optional[str] = None,
+        include_replies: bool = False,
+        origin: Optional[str] = Query(default=None, description="Only this peer"),
+    ) -> FederatedTimelineResponse:
+        """The federated timeline without authentication, like
+        ``/timeline/public/feed`` for local posts."""
+        return await _federated_timeline(limit, cursor, include_replies, origin)
+
     @router.get(
         "/timeline/public",
         response_model=TimelineResponse,
@@ -2897,7 +3044,11 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session,
+                        post,
+                        token_payload["user_id"] if token_payload else None,
+                    )
 
                     # Check user repost status if logged in
                     user_reposted = False
@@ -3034,7 +3185,9 @@ def create_social_router(
                         else None
                     )
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     # If this post is a repost, get the original post data
                     reposted_post = None
@@ -3138,7 +3291,9 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     response_posts.append(
                         PostResponse(
@@ -3269,14 +3424,23 @@ def create_social_router(
                             author = await social._get_user_brief(
                                 session, pinned.user_id
                             )
-                            pinned_link_previews = await build_link_previews(
-                                session, pinned.id
+                            pinned_link_previews = await _link_previews_for(
+                                session, pinned, token_payload["user_id"]
+                            )
+                            # Same paid-content lock as the timeline posts.
+                            pinned_lv = await _lock_view(
+                                session, pinned, token_payload["user_id"]
+                            )
+                            pinned_attachments = (
+                                await social.get_post_attachments(session, pinned.id)
+                                if pinned_lv[2]
+                                else None
                             )
                             pinned_post_response = PostResponse(
                                 id=pinned.id,
                                 user_id=pinned.user_id,
-                                content=pinned.content,
-                                content_html=pinned.content_html,
+                                content=pinned_lv[0],
+                                content_html=pinned_lv[1],
                                 visibility=pinned.visibility.value,
                                 reply_to_id=pinned.reply_to_id,
                                 repost_id=pinned.repost_id,
@@ -3287,7 +3451,15 @@ def create_social_router(
                                 view_count=pinned.view_count,
                                 created_at=pinned.created_at,
                                 updated_at=pinned.updated_at,
+                                is_paid_content=pinned.is_paid_content,
+                                price_scrip=(
+                                    str(pinned.price_scrip)
+                                    if pinned.price_scrip is not None
+                                    else None
+                                ),
+                                is_locked=pinned_lv[3],
                                 author=author,
+                                attachments=pinned_attachments,
                                 link_previews=pinned_link_previews,
                             )
 
@@ -3295,7 +3467,9 @@ def create_social_router(
                 for post in posts:
                     author = await social._get_user_brief(session, post.user_id)
                     attachments = await social.get_post_attachments(session, post.id)
-                    link_previews = await build_link_previews(session, post.id)
+                    link_previews = await _link_previews_for(
+                        session, post, token_payload["user_id"]
+                    )
 
                     response_posts.append(
                         PostResponse(
@@ -3822,6 +3996,12 @@ def create_social_router(
                     limit=limit,
                     offset=offset,
                 )
+                read = await social.get_own_read_states(
+                    session=session,
+                    user_id=token_payload["user_id"],
+                    conversation_ids=[c.id for c in conversations],
+                )
+                flags = await dm_bridge.encryption_flags(session, conversations)
 
                 return [
                     ConversationResponse(
@@ -3835,6 +4015,9 @@ def create_social_router(
                         created_at=c.created_at,
                         default_message_ttl=c.default_message_ttl,
                         is_encrypted=bool(c.is_encrypted),
+                        unread_count=read.get(c.id, (None, None))[0],
+                        last_read_at=read.get(c.id, (None, None))[1],
+                        **flags[c.id],
                     )
                     for c in conversations
                 ]
@@ -3870,6 +4053,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.post(
@@ -3904,6 +4088,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.get(
@@ -3952,7 +4137,8 @@ def create_social_router(
                                     original_name=a["original_name"],
                                     mime_type=a["mime_type"],
                                     file_size=a["file_size"],
-                                    url=a["url"],
+                                    # None for a deleted or withheld file.
+                                    url=a["url"] or "",
                                 )
                                 for a in attachments
                             ]
@@ -4037,7 +4223,8 @@ def create_social_router(
                             original_name=a["original_name"],
                             mime_type=a["mime_type"],
                             file_size=a["file_size"],
-                            url=a["url"],
+                            # None for a deleted or withheld file.
+                            url=a["url"] or "",
                         )
                         for a in attachments
                     ]
@@ -4094,7 +4281,8 @@ def create_social_router(
                             original_name=a["original_name"],
                             mime_type=a["mime_type"],
                             file_size=a["file_size"],
-                            url=a["url"],
+                            # None for a deleted or withheld file.
+                            url=a["url"] or "",
                         )
                         for a in attachments
                     ]
@@ -4195,6 +4383,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.post(
@@ -4443,6 +4632,7 @@ def create_social_router(
                     created_at=conv.created_at,
                     default_message_ttl=conv.default_message_ttl,
                     is_encrypted=bool(conv.is_encrypted),
+                    **(await dm_bridge.encryption_flags(session, [conv]))[conv.id],
                 )
 
     @router.delete(
@@ -4483,6 +4673,33 @@ def create_social_router(
                 )
 
                 return {"message": "Conversation marked as read"}
+
+    @router.post(
+        "/dm/conversations/{conversation_id}/bridged",
+        summary="Mark a conversation as reaching a Direct Connect hub",
+    )
+    async def mark_bridged(
+        conversation_id: int,
+        token_payload: Annotated[
+            dict, Depends(JWTBearer(engine, jwt_secret, jwt_algorithm))
+        ] = None,
+    ) -> Dict[str, Any]:
+        """Mark a conversation as one a Direct Connect hub carries to its users,
+        who read it in plaintext, so it can't be end-to-end encrypted
+        (txwtf.core.dm_bridge). Any active participant may; set once, never
+        cleared, idempotent."""
+        async with map_txwtf_errors():
+            async with get_session(engine, user_id=token_payload["user_id"]) as session:
+                conv = await dm_bridge.mark_conversation_bridged(
+                    session,
+                    conversation_id=conversation_id,
+                    user_id=token_payload["user_id"],
+                )
+                return {
+                    "conversation_id": conv.id,
+                    "bridged": True,
+                    "bridged_at": conv.bridged_at,
+                }
 
     # ==========================================================================
     # File Upload Endpoints
@@ -5140,9 +5357,9 @@ def create_social_router(
 
                 # Authorization (mirror list_user_files): the caller may see a
                 # file only if they own it, it is globally shared, it is shared
-                # with a group they belong to, or it is attached to a post they
-                # can view. Otherwise behave as if it does not exist to avoid
-                # leaking metadata/storage URLs by id (IDOR).
+                # with a group they belong to, or its owner attached it to a
+                # post the caller can view. Otherwise behave as if it does not
+                # exist to avoid leaking metadata/storage URLs by id (IDOR).
                 current_user_id = token_payload["user_id"]
                 allowed = user_file.user_id == current_user_id or bool(
                     user_file.is_global
@@ -5158,10 +5375,17 @@ def create_social_router(
                     if grp_result.first() is not None:
                         allowed = True
                 if not allowed:
-                    from txwtf.core.model import PostAttachment
+                    from txwtf.core.model import Post, PostAttachment
 
-                    att_stmt = select(PostAttachment.post_id).where(
-                        PostAttachment.user_file_id == user_file.id
+                    # Only posts by the file's owner count: an attachment
+                    # someone else made does not share the owner's file.
+                    att_stmt = (
+                        select(PostAttachment.post_id)
+                        .join(Post, Post.id == PostAttachment.post_id)
+                        .where(
+                            PostAttachment.user_file_id == user_file.id,
+                            Post.user_id == user_file.user_id,
+                        )
                     )
                     att_result = await session.exec(att_stmt)
                     for pid in att_result.all():
@@ -5213,13 +5437,17 @@ def create_social_router(
                     ),
                 )
 
+    @router.head("/files/{file_id}/content", include_in_schema=False)
     @router.get(
         "/files/{file_id}/content",
         summary="Download a blob's raw bytes by id",
     )
     async def get_file_content(
         file_id: int,
+        request: Request,
         download: bool = False,
+        exp: Optional[str] = None,
+        sig: Optional[str] = None,
         token_payload: Annotated[
             dict, Depends(JWTBearerOptional(engine, jwt_secret, jwt_algorithm))
         ] = None,
@@ -5237,11 +5465,26 @@ def create_social_router(
         anonymously to render (e.g. on the logged-out login screen). For
         encrypted blobs this returns the opaque ciphertext.
 
+        A valid ``exp``/``sig`` pair (txwtf.core.upload_access) also grants
+        access, with or without a token. The API puts one on a private file's
+        URL when the storage backend's own URL would be public (an S3 or SFTP
+        public prefix). Such responses get the ``/uploads`` mount's headers, so
+        the bytes never render as a page on the app origin.
+
+        The bytes stream from the storage backend, never read whole. HEAD
+        answers the headers; one byte range gets 206 (an unsatisfiable one
+        416); ``If-None-Match`` on the ETag (the blob's sha256) gets 304, and
+        ``If-Range`` guards a range with it (txwtf.api.blob_response). The
+        authorization above is checked first, for every method.
+
         Args:
             file_id: The blob id.
             download: If True, serve with a Content-Disposition attachment so
                 browsers download rather than render inline.
+            exp: Signature expiry (unix time), from a signed URL.
+            sig: Signature, from a signed URL.
         """
+        from txwtf.core import upload_access
         from txwtf.core.model import UserFile
         from sqlmodel import select
 
@@ -5254,10 +5497,11 @@ def create_social_router(
                     required_perms=[PermissionCode.SocialFileReadAsUser],
                 )
             else:
-                # Anonymous read-only path for public global assets. Opened as
-                # the system user (like the other public endpoints).
+                # Anonymous read-only path for public global assets. It needs
+                # no permission, so it opens with no principal: anything that
+                # checks one is refused.
                 current_user_id = None
-                session_cm = get_session(engine, user_id=1)
+                session_cm = get_session(engine, user_id=None)
             async with session_cm as session:
                 user_file = (
                     await session.exec(
@@ -5270,7 +5514,10 @@ def create_social_router(
                 if user_file is None:
                     raise HTTPException(404, "File not found")
 
-                if current_user_id is None:
+                signed = upload_access.signature_valid(user_file.storage_key, exp, sig)
+                if signed:
+                    pass  # the signature is the authorization
+                elif current_user_id is None:
                     # Anonymous may read only public (non-private, global) assets.
                     if user_file.is_private or not user_file.is_global:
                         raise HTTPException(401, "Authentication required")
@@ -5283,13 +5530,6 @@ def create_social_router(
                     storage = get_storage_backend()
                 except RuntimeError:
                     raise HTTPException(500, "Storage backend not initialized")
-
-                try:
-                    data = await storage.retrieve(user_file.storage_key)
-                except FileNotFoundError:
-                    raise HTTPException(404, "File content not found")
-                except Exception:
-                    raise HTTPException(502, "Failed to retrieve file content")
 
                 safe_name = (user_file.original_name or "download").replace('"', "")
                 disposition = "attachment" if download else "inline"
@@ -5304,12 +5544,21 @@ def create_social_router(
                     "Content-Disposition": f'{disposition}; filename="{safe_name}"',
                     "Cache-Control": cache_control,
                 }
-                if user_file.checksum_sha256:
-                    headers["ETag"] = f'"{user_file.checksum_sha256}"'
-                return Response(
-                    content=data,
+                if signed:
+                    # A signed URL works as a plain link, so treat it like the
+                    # /uploads mount does (SecureUploadStaticFiles).
+                    headers["Content-Disposition"] = (
+                        f'attachment; filename="{safe_name}"'
+                    )
+                    headers["X-Content-Type-Options"] = "nosniff"
+                    headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+                storage_key = user_file.storage_key
+                return await blob_response(
+                    request,
+                    lambda: storage.open_reader(storage_key),
                     media_type=user_file.mime_type or "application/octet-stream",
                     headers=headers,
+                    etag=user_file.checksum_sha256 or None,
                 )
 
     @router.put(
@@ -6118,11 +6367,21 @@ def create_social_router(
 
                     author_avatar = await resolve_user_avatar_url(session, author)
 
+                # A paid post is shown as anonymous viewers see it: the
+                # placeholder, with no media and no link previews.
+                content, content_html, _, is_locked = await _lock_view(
+                    session, post, None
+                )
+
                 # Get first image/video attachment for featured image
                 featured_image = None
                 featured_video = None
 
-                attachments = await social.get_post_attachments(session, post_id)
+                attachments = (
+                    []
+                    if is_locked
+                    else await social.get_post_attachments(session, post_id)
+                )
                 for att in attachments:
                     mime_type = att.get("mime_type", "")
                     if mime_type.startswith("image/") and not featured_image:
@@ -6131,7 +6390,9 @@ def create_social_router(
                         featured_video = att.get("url")
 
                 # Get link previews for URLs in the post
-                link_previews = await build_link_previews(session, post_id)
+                link_previews = (
+                    [] if is_locked else await build_link_previews(session, post_id)
+                )
 
                 # Build the permalink URL
                 base_url = str(request.base_url).rstrip("/")
@@ -6147,9 +6408,9 @@ def create_social_router(
                 # tags or escaped entities in the preview description (#369).
                 import re as _re
 
-                content_text = post.content or ""
-                if not content_text and post.content_html:
-                    content_text = post.content_html
+                content_text = content or ""
+                if not content_text and content_html:
+                    content_text = content_html
                 content_text = _re.sub(r"<[^>]+>", " ", content_text)
                 content_text = _re.sub(r"\s+", " ", content_text).strip()
                 if len(content_text) > 200:
@@ -6161,7 +6422,7 @@ def create_social_router(
                 import html
 
                 safe_description = html.escape(meta_description)
-                safe_content = html.escape(post.content or "")
+                safe_content = html.escape(content or "")
                 safe_author_name = html.escape(author_name)
 
                 # Escape every user-derived URL before it is interpolated into
@@ -6210,19 +6471,6 @@ def create_social_router(
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{safe_author_name} on {safe_site_title}</title>
-    
-    <!-- ES Module Shims for import maps in older browsers -->
-    <script async src="https://unpkg.com/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
-    
-    <!-- Three.js import map for WebGL backgrounds -->
-    <script type="importmap">
-    {{
-        "imports": {{
-            "three": "https://unpkg.com/three@0.151.3/build/three.module.js",
-            "three/addons/": "https://unpkg.com/three@0.151.3/examples/jsm/"
-        }}
-    }}
-    </script>
     
     <!-- Basic Meta -->
     <meta name="description" content="{safe_description}">
@@ -6279,10 +6527,7 @@ def create_social_router(
             height: 100%;
             z-index: -1;
             overflow: hidden;
-        }}
-        #background-container canvas {{
-            width: 100%;
-            height: 100%;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
         }}
         .content-wrapper {{
             position: relative;
@@ -6473,7 +6718,7 @@ def create_social_router(
                 </div>
             </header>
             
-            <div class="post-content">{post.content_html or safe_content}</div>
+            <div class="post-content">{content_html or safe_content}</div>
             """
 
                 # Add media
@@ -6574,34 +6819,10 @@ def create_social_router(
         </main>
     </div>
     
-    <script type="module">
-        // Initialize WebGL background if supported
-        async function initBackground() {{
-            const container = document.getElementById('background-container');
-            
-            try {{
-                // Check WebGL support
-                const canvas = document.createElement('canvas');
-                const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-                
-                if (gl) {{
-                    // WebGL supported, load earth background
-                    const {{ default: EarthBackground }} = await import('/static/js/backgrounds/earth.js');
-                    const earth = new EarthBackground(container);
-                    await earth.init();
-                }}
-            }} catch (e) {{
-                console.log('WebGL background not available:', e);
-                // Fall back to gradient background
-                container.style.background = 'linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%)';
-            }}
-        }}
-        
+    <script>
         // If JavaScript is enabled and user is logged in, redirect to app
         if (localStorage.getItem('token')) {{
             window.location.href = {app_url_js};
-        }} else {{
-            initBackground();
         }}
     </script>
 </body>
@@ -6667,11 +6888,23 @@ def create_social_router(
 
                     author_avatar = await resolve_user_avatar_url(session, author)
 
+                # A paid post is shown as anonymous viewers see it: the
+                # placeholder, with no media and no link previews.
+                content, content_html, _, is_locked = await _lock_view(
+                    session, post, None
+                )
+
                 # Get attachments
-                attachments = await social.get_post_attachments(session, post_id)
+                attachments = (
+                    []
+                    if is_locked
+                    else await social.get_post_attachments(session, post_id)
+                )
 
                 # Get link previews
-                link_previews = await build_link_previews(session, post_id)
+                link_previews = (
+                    [] if is_locked else await build_link_previews(session, post_id)
+                )
 
                 # Build URLs
                 base_url = str(request.base_url).rstrip("/")
@@ -6894,7 +7127,7 @@ def create_social_router(
             </div>
         </header>
         
-        <div class="post-content">{post.content_html or html.escape(post.content or "")}</div>
+        <div class="post-content">{content_html or html.escape(content or "")}</div>
 """
 
                 # Add media attachments
@@ -7077,8 +7310,13 @@ def create_social_router(
                 width = min(maxwidth or 600, 600)
                 height = min(maxheight or 400, 400)
 
-                # Get featured image
-                attachments = await social.get_post_attachments(session, post_id)
+                # Get featured image (none while a paid post is locked)
+                _, _, _, is_locked = await _lock_view(session, post, None)
+                attachments = (
+                    []
+                    if is_locked
+                    else await social.get_post_attachments(session, post_id)
+                )
                 thumbnail = None
                 for att in attachments:
                     if att.get("mime_type", "").startswith("image/"):

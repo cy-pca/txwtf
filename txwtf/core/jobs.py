@@ -581,6 +581,148 @@ def get_content_retention_job_manager() -> Optional[ContentRetentionJobManager]:
     return _content_retention_job_manager
 
 
+# ==================== Guest Idle Removal Job ====================
+
+
+class GuestIdleJobManager(BaseJobManager):
+    """Removes guests unused for ``guests.idle_days`` (CALLS_AND_GUESTS.md).
+
+    The rows are the truth, so any worker may run it: a guest another worker
+    removed first is simply not found.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 3600,
+        initial_delay_seconds: int = 60,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="guest_idle",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core.guests import remove_idle_guests
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            removed = await remove_idle_guests(session)
+        if removed:
+            logger.info(
+                f"[{self._job_name}:{self._instance_id}] removed {removed} idle "
+                "guest(s)"
+            )
+        return {"removed": removed}
+
+
+_guest_idle_job_manager: Optional[GuestIdleJobManager] = None
+
+
+async def start_guest_idle_job(
+    engine: AsyncEngine, interval_seconds: int = 3600
+) -> GuestIdleJobManager:
+    """Start the global guest idle-removal job manager."""
+    global _guest_idle_job_manager
+
+    if _guest_idle_job_manager is not None:
+        await _guest_idle_job_manager.stop()
+    _guest_idle_job_manager = GuestIdleJobManager(
+        engine, interval_seconds=interval_seconds
+    )
+    await _guest_idle_job_manager.start()
+    return _guest_idle_job_manager
+
+
+async def stop_guest_idle_job() -> None:
+    """Stop the global guest idle-removal job manager."""
+    global _guest_idle_job_manager
+
+    if _guest_idle_job_manager is not None:
+        await _guest_idle_job_manager.stop()
+        _guest_idle_job_manager = None
+
+
+# ==================== Call Sweep Job ====================
+
+
+class CallSweepJobManager(BaseJobManager):
+    """Every 5 s: members who haven't answered within ``calls.ring_seconds``
+    are missed, and calls nobody accepted end ``no_answer``
+    (CALLS_AND_GUESTS.md, C1c). The rows are the truth, so any worker may
+    run it."""
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 5,
+        initial_delay_seconds: int = 5,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="call_sweep",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+            # Every 5 s: only failures go to the system log.
+            quiet=True,
+        )
+
+    #: How often the sweep also deletes call history past calls.history_days.
+    PRUNE_EVERY_SECONDS = 3600
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        import time
+
+        from txwtf.core.calls import prune_history, sweep
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            result = await sweep(session)
+            now = time.monotonic()
+            last = getattr(self, "_last_prune", None)
+            if last is None or now - last >= self.PRUNE_EVERY_SECONDS:
+                self._last_prune = now
+                result["pruned"] = await prune_history(session)
+        return result
+
+
+_call_sweep_job_manager: Optional[CallSweepJobManager] = None
+
+
+async def start_call_sweep_job(
+    engine: AsyncEngine, interval_seconds: int = 5
+) -> CallSweepJobManager:
+    """Start the global call sweep job manager."""
+    global _call_sweep_job_manager
+
+    if _call_sweep_job_manager is not None:
+        await _call_sweep_job_manager.stop()
+    _call_sweep_job_manager = CallSweepJobManager(
+        engine, interval_seconds=interval_seconds
+    )
+    await _call_sweep_job_manager.start()
+    return _call_sweep_job_manager
+
+
+async def stop_call_sweep_job() -> None:
+    """Stop the global call sweep job manager."""
+    global _call_sweep_job_manager
+
+    if _call_sweep_job_manager is not None:
+        await _call_sweep_job_manager.stop()
+        _call_sweep_job_manager = None
+
+
 # ==================== Monetization Payout Job ====================
 
 
@@ -1252,6 +1394,90 @@ def get_federation_outbox_job_manager() -> Optional[FederationOutboxJobManager]:
     return _federation_outbox_job_manager
 
 
+# ==================== Federation Feed Sync Job ====================
+
+
+class FederationSyncJobManager(BaseJobManager):
+    """Keeps feed subscriptions with peers and pulls what pushes missed.
+
+    Each tick, for every active peer above the trust floor: (re)sends our
+    subscription when the peer has not accepted one yet or it is a day old,
+    then pulls the public posts, edits and deletes we lack from the peer's
+    anti-entropy listing (:mod:`txwtf.core.fed_feed`). Runs only on the
+    leader.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 300,
+        initial_delay_seconds: int = 30,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="federation_sync",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+            job_started_event_code=None,
+            job_completed_event_code=None,
+            job_failed_event_code=None,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core import federation as fed
+        from txwtf.core import fed_feed
+
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            if not await fed.is_federation_enabled(session):
+                return {"ran": False, "reason": "federation_disabled"}
+            summary = await fed_feed.sync_all_peers(session)
+
+        if summary.get("subscribed") or summary.get("accepted"):
+            logger.info(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"peers={summary.get('peers')} "
+                f"subscribed={summary.get('subscribed')} "
+                f"accepted={summary.get('accepted')}"
+            )
+        summary.pop("results", None)
+        return {"ran": True, **summary}
+
+
+_federation_sync_job_manager: Optional[FederationSyncJobManager] = None
+
+
+async def start_federation_sync_job(
+    engine: AsyncEngine,
+    interval_seconds: int = 300,
+    initial_delay_seconds: int = 30,
+) -> FederationSyncJobManager:
+    """Start the global federation feed sync job."""
+    global _federation_sync_job_manager
+    if _federation_sync_job_manager is not None:
+        await _federation_sync_job_manager.stop()
+    _federation_sync_job_manager = FederationSyncJobManager(
+        engine,
+        interval_seconds=interval_seconds,
+        initial_delay_seconds=initial_delay_seconds,
+    )
+    await _federation_sync_job_manager.start()
+    return _federation_sync_job_manager
+
+
+async def stop_federation_sync_job() -> None:
+    """Stop the global federation feed sync job."""
+    global _federation_sync_job_manager
+    if _federation_sync_job_manager is not None:
+        await _federation_sync_job_manager.stop()
+        _federation_sync_job_manager = None
+
+
+def get_federation_sync_job_manager() -> Optional[FederationSyncJobManager]:
+    return _federation_sync_job_manager
+
+
 # ==================== Federation Reserve Reconciliation Job ====================
 
 
@@ -1408,4 +1634,147 @@ class EmojiImageCopyJobManager(BaseJobManager):
             "failed": failed,
             "skipped": len(report["skipped"]),
             "failures": [f":{e['name']}: {e['error']}" for e in report["failed"][:20]],
+        }
+
+
+class FreeIPASyncJobManager(BaseJobManager):
+    """
+    Makes FreeIPA match txwtf: the users, mapped groups, SSH keys and machine
+    rules txwtf owns there (txwtf/core/freeipa_sync.py,
+    docs/roadmap/FREEIPA_INTEGRATION.md).
+
+    Commits are reconciled a moment after they land (the change hooks); this
+    full run is the backstop for anything they missed, a change another
+    worker made, or a hand edit in FreeIPA to what txwtf manages. It
+    does nothing while ``freeipa.enabled`` is off. FreeIPA being unreachable
+    is reported in the run's data, not raised, so the job keeps its schedule.
+
+    The app's lifespan creates and stops it (``app._freeipa_sync_job``); there
+    is no module-level instance.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 900,
+        initial_delay_seconds: int = 60,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="freeipa_sync",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+        )
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core.freeipa_sync import reconcile
+
+        report = await reconcile(self._engine)
+        if report.ran and (report.errors or report.conflicts):
+            logger.warning(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"{len(report.errors)} error(s), {report.conflicts} conflict(s)"
+            )
+        elif not report.ran and report.reason not in (
+            "freeipa_disabled",
+            "freeipa_not_configured",
+        ):
+            logger.warning(
+                f"[{self._job_name}:{self._instance_id}] "
+                f"FreeIPA sync did not run: {report.reason}"
+            )
+        return report.as_dict()
+
+
+class TrafficRollupJobManager(BaseJobManager):
+    """
+    Rolls the traffic series up (TA2 of docs/roadmap/TRAFFIC_ANALYTICS.md).
+
+    Every minute, on the leader only: folds complete minutes of
+    ``traffic_point_10s`` into ``traffic_point_1m`` and complete hours of
+    ``traffic_point_1m`` into ``traffic_point_1h``, and samples
+    ``sessions.active`` (live, unexpired sessions) and
+    ``federation.peers.live`` as 10 s points. With a write-through request
+    log (SQLite) it first flushes the traffic counters, so an idle node still
+    writes its gauge samples once a minute. Each rollup keeps a watermark,
+    so a bucket is folded once even across restarts. Until it is done, each
+    run first folds a chunk of the request log from before the series began
+    into the minute and hour tiers (:func:`txwtf.core.traffic.backfill_from_request_logs`).
+    Once an hour it also purges each tier by its retention setting
+    (``traffic_10s``, ``traffic_1m``, ``traffic_1h``); the general retention
+    job isn't started by the app, and the 10 s tier must not grow unbounded.
+
+    The app's lifespan creates and stops it (``app._traffic_rollup_job``).
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        interval_seconds: int = 60,
+        initial_delay_seconds: int = 30,
+        enabled: bool = True,
+    ):
+        super().__init__(
+            engine=engine,
+            job_name="traffic_rollup",
+            interval_seconds=interval_seconds,
+            initial_delay_seconds=initial_delay_seconds,
+            enabled=enabled,
+        )
+        self.purge_interval_seconds = 3600
+        self._last_purge: Optional[datetime] = None
+        self._backfill_done = False
+
+    async def _purge(self) -> Dict[str, Any]:
+        from txwtf.core.retention import purge_old_data
+
+        now = datetime.now(timezone.utc)
+        if (
+            self._last_purge is not None
+            and (now - self._last_purge).total_seconds() < self.purge_interval_seconds
+        ):
+            return {}
+        self._last_purge = now
+        purged = {}
+        for data_type in ("traffic_10s", "traffic_1m", "traffic_1h"):
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+                result = await purge_old_data(session, data_type)
+            purged[data_type] = result.get("records_deleted", 0)
+        return purged
+
+    async def _execute_job(self) -> Dict[str, Any]:
+        from txwtf.core import traffic
+        from txwtf.core.request_log import get_request_log_writer
+
+        # A write-through writer (SQLite) flushes only after a request, so an
+        # idle node would sample no gauges (connections.live) and keep counts
+        # made outside requests (ws.messages, federation) in memory. Flush it
+        # once a tick, the current bucket included, so they're written.
+        writer = get_request_log_writer()
+        if writer is not None and writer.write_through:
+            await writer.flush(final=True)
+        backfill: Dict[str, Any] = {"rows": 0, "done": True}
+        if not self._backfill_done:
+            counters = traffic.get_traffic_counters()
+            async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+                backfill = await traffic.backfill_from_request_logs(
+                    session, groups=counters.groups if counters else ()
+                )
+            self._backfill_done = backfill["done"]
+        async with get_session(self._engine, user_id=SYSTEM_USER_ID) as session:
+            minutes = await traffic.rollup(session, "10s", "1m")
+            hours = await traffic.rollup(
+                session, "1m", "1h", margin=timedelta(minutes=2)
+            )
+            active = await traffic.sample_active_sessions(session)
+            peers = await traffic.sample_federation_peers(session)
+        return {
+            "backfill": backfill,
+            "minute_points": minutes,
+            "hour_points": hours,
+            "sessions_active": active,
+            "federation_peers_live": peers,
+            "purged": await self._purge(),
         }

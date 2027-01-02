@@ -52,6 +52,9 @@ limiting off.
 | `oauth_device_poll` | 60/min | 20/10s | Device-code polls at `/oauth/token` (RFC 8628) |
 | `auth_identifier` | 50/min | — | Password surfaces, **per targeted account**, failures only |
 | `auth_email` | 5/min | — | Endpoints that send mail or create accounts |
+| `guest_create` | 10/hour | — | New guest rows, **per client address**, charged by `/guest/login` only when it makes one (not by `/guest/login/hub`, whose caller is a hub's service account) |
+| `calls_start` | 10/min | — | Starting calls (`POST /calls`), **per account** |
+| `calls_start_guest` | 3/min | — | Starting calls, **per guest** |
 | `search` | 120/min | 20/10s | Interactive search (debounced typeahead) |
 | `expensive` | 60/min | 20/10s | Outbound fetches, media processing, external APIs |
 | `write` | 120/min | 20/10s | Authenticated mutations (default for non-GET) |
@@ -111,7 +114,10 @@ Highlights:
   `/oauth/authorize/login`, `/oauth/authorize/2fa`, `/oauth/token`,
   `/oauth/device_authorization`, `POST /oauth/device` (the user-code entry,
   which is what makes an 8-character code safe), `/user/password/reset/confirm`,
-  `/email/verify`, `/invite/validate/*`
+  `/email/verify`, `/invite/validate/*`, and guest sign-in: `/guest/challenge`,
+  `/guest/login` and `/guest/merge`. `/guest/login/hub` stays on `write`: it
+  takes no credential, its caller is a hub's signed-in service account, and a
+  hub signs all its NMDC clients in from one address
 - `oauth_device_poll`: `POST /oauth/token` whose form body is a
   `grant_type=urn:ietf:params:oauth:grant-type:device_code` poll. The only
   rule chosen by body rather than path: a device polls every 5 seconds for up
@@ -207,10 +213,11 @@ off instead of hammering:
 **This is the part that decides whether the limiter works at all.**
 
 Requests are charged to an address resolved by
-`txwtf.core.ratelimit.client_identity`. It deliberately does **not** use
-`txwtf.core.remote_addr`, which takes the *left-most* `X-Forwarded-For` entry.
-That entry is whatever the client sent, so a caller can rotate a forged header
-per request and evade every limit. It is also wrong for this repo's nginx
+`txwtf.core.ratelimit.client_identity`. The same function resolves the address
+in the request log, the country policy, and `txwtf.core.remote_addr` (session
+and last-login records, system logs). It never takes the *left-most*
+`X-Forwarded-For` entry: that entry is whatever the client sent, so a caller
+could rotate a forged header per request. It is also wrong for this repo's nginx
 configs, which use `$proxy_add_x_forwarded_for` — that **appends** the observed
 peer, making the real client the *right-most* entry.
 
@@ -222,9 +229,29 @@ The rule:
 2. If the peer **is** trusted, walk the forwarded chain right-to-left and take
    the first address that is not itself a trusted proxy.
 
-Trusted proxies default to loopback plus RFC1918/unique-local ranges — a
+Trusted proxies default to loopback and RFC1918/unique-local ranges — a
 sidecar or reverse proxy reaches the app from one of those; a public client
-does not. Override with `TXWTF_TRUSTED_PROXIES`.
+does not. Override with `TXWTF_TRUSTED_PROXIES`. IPv6 link-local (`fe80::/10`)
+is not a default: any neighbour on the proxy's network segment has such an
+address without routing, so trusting it would let that neighbour name any
+client. A proxy that reaches the app over link-local is listed explicitly. A peer
+that a dual-stack socket reports as an IPv4-mapped address (`::ffff:10.0.0.5`)
+is checked, and recorded, as its IPv4 address (`10.0.0.5`). A bracketed IPv6
+entry in the header (`[2001:db8::1]`, with or without a port) is read as the
+address inside the brackets.
+
+### IPv6 clients are grouped by /64
+
+Budgets are keyed by `txwtf.core.ratelimit.client_bucket`, not by the bare
+address. An IPv4 address is its own bucket. An IPv6 address shares a bucket
+with the rest of its /64 (`ip:2001:db8:1:2::/64`): a single host can use any
+address in its /64, and privacy addresses rotate within it, so per-address
+buckets would let one client reset every limit by changing address. This
+applies to the HTTP tiers, guest creation and the WebSocket handshake,
+connection and message budgets. The request log and session records still
+hold the full address.
+
+The same grouping counts distinct clients for the public statistics.
 
 Auth endpoints are additionally charged **per targeted account** on the
 `auth_identifier` tier — see [why it works the way it
@@ -239,7 +266,8 @@ target.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TXWTF_RATE_LIMIT_ENABLED` | *(on)* | `0`/`false` disables limiting; `1`/`true` force-enables it (including under tests) |
-| `TXWTF_TRUSTED_PROXIES` | loopback + RFC1918 | Comma-separated CIDRs whose `X-Forwarded-For` is believed |
+| `TXWTF_TRUSTED_PROXIES` | loopback + RFC1918 + ULA | Comma-separated CIDRs whose `X-Forwarded-For` is believed |
+| `TXWTF_RATE_LIMIT_EXEMPT_IPS` | *(empty)* | Comma-separated addresses (matched exactly) or CIDRs (matched by containment, e.g. a client's IPv6 `/64`) that bypass limiting. A CIDR must have no host bits set and be at least a /16 (IPv4) or a /32 (IPv6); any other is ignored, with a warning in the log |
 | `TXWTF_STORAGE_URL` | `/uploads` | Media mount; also determines which prefix gets the `asset` tier |
 | `TXWTF_CLUSTER_MODE` | *(off)* | When on (with `TXWTF_REDIS_URL`), counters are shared via Redis |
 

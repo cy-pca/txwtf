@@ -14,9 +14,11 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest import mock
 
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
+from sqlmodel import select
 
 from txwtf.api import create_app
 from txwtf.api.social import _blob_item_dict, _build_file_response
@@ -81,10 +83,25 @@ class TestUploadSigning(unittest.TestCase):
         presigned = "https://s3.example/b?X-Amz-Signature=1"
         self.assertEqual(f(presigned, "a/b.png", True), presigned)
         self.assertEqual(
-            f("https://cdn.example/a/b.png", "a/b.png", True),
+            f("https://cdn.example/a/b.png", "a/b.png", False),
             "https://cdn.example/a/b.png",
         )
         self.assertIsNone(f(None, "a/b.png", True))
+
+    def test_private_files_behind_a_public_prefix_go_through_the_app(self):
+        # An S3/SFTP public-prefix URL is fetchable by anyone who has it, and
+        # never expires, so a private file gets the app's signed content URL.
+        f = upload_access.upload_url_for
+        url = f("https://cdn.example/a/b.png", "a/b.png", True, file_id=7)
+        self.assertTrue(url.startswith("/social/files/7/content?exp="), url)
+        exp, sig = self._parts(url.split("?", 1)[1])
+        self.assertTrue(upload_access.signature_valid("a/b.png", exp, sig))
+        self.assertIsNone(f("https://cdn.example/a/b.png", "a/b.png", True))
+        upload_access.set_upload_signing_key(None)
+        self.assertEqual(
+            f("https://cdn.example/a/b.png", "a/b.png", True, file_id=7),
+            "/social/files/7/content",
+        )
 
     def test_file_responses_sign_private_urls(self):
         private = UserFile(
@@ -118,17 +135,19 @@ class TestPrivateUploadsMount(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._saved_key = upload_access._SIGNING_KEY
         self._tmp = tempfile.mkdtemp(prefix="txwtf-uploads-")
-        self._old_path = os.environ.get("TXWTF_STORAGE_PATH")
-        os.environ["TXWTF_STORAGE_PATH"] = self._tmp
+        # The tests seed files on disk, so they pin the filesystem backend
+        # (the SeaweedFS lane runs with TXWTF_STORAGE_BACKEND=s3).
+        self._env = mock.patch.dict(
+            os.environ,
+            {"TXWTF_STORAGE_BACKEND": "filesystem", "TXWTF_STORAGE_PATH": self._tmp},
+        )
+        self._env.start()
         self._app = create_app(jwt_secret="private-uploads-test-secret")
 
     async def asyncTearDown(self):
         if getattr(self._app, "_engine", None) is not None:
             await self._app._engine.dispose()
-        if self._old_path is None:
-            os.environ.pop("TXWTF_STORAGE_PATH", None)
-        else:
-            os.environ["TXWTF_STORAGE_PATH"] = self._old_path
+        self._env.stop()
         shutil.rmtree(self._tmp, ignore_errors=True)
         upload_access._SIGNING_KEY = self._saved_key
 
@@ -229,6 +248,42 @@ class TestPrivateUploadsMount(unittest.IsolatedAsyncioTestCase):
             key, _ = await self._seed(is_private=False, deleted=True)
             resp = await ac.get(f"/uploads/{key}")
             self.assertEqual(resp.status_code, 404, resp.text)
+
+    async def _file_id(self, key):
+        async with get_session(self._app._engine) as session:
+            uf = (
+                await session.exec(select(UserFile).where(UserFile.storage_key == key))
+            ).first()
+            return uf.id
+
+    async def test_content_endpoint_serves_a_private_file_with_a_signature(self):
+        async with self._client() as ac:
+            key, _ = await self._seed(is_private=True)
+            file_id = await self._file_id(key)
+            resp = await ac.get(f"/social/files/{file_id}/content")
+            self.assertEqual(resp.status_code, 401, resp.text)
+
+            query = upload_access.sign_storage_key(key)
+            resp = await ac.get(f"/social/files/{file_id}/content?{query}")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.content, b"bytes")
+            self.assertTrue(
+                resp.headers["content-disposition"].startswith("attachment")
+            )
+            self.assertEqual(resp.headers["x-content-type-options"], "nosniff")
+            self.assertIn("sandbox", resp.headers["content-security-policy"])
+
+    async def test_content_endpoint_refuses_another_files_signature(self):
+        async with self._client() as ac:
+            key, _ = await self._seed(is_private=True)
+            other, _ = await self._seed(is_private=True)
+            file_id = await self._file_id(key)
+            query = upload_access.sign_storage_key(other)
+            resp = await ac.get(f"/social/files/{file_id}/content?{query}")
+            self.assertEqual(resp.status_code, 401, resp.text)
+            exp = query.split("&")[0]
+            resp = await ac.get(f"/social/files/{file_id}/content?{exp}&sig={'0' * 32}")
+            self.assertEqual(resp.status_code, 401, resp.text)
 
     async def test_path_without_a_record_is_served(self):
         self._write("global/site-asset.png")

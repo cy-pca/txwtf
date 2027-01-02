@@ -37,7 +37,8 @@ with one exact pin per closure package; then run ``poetry lock`` and
 
 ``recipe-check`` compares a recipe's ``depends.runtime`` with the linux
 closure for ``--extras`` (``python312`` plus ``<name>-cp312`` for every
-package, this project's own path/git packages included); ``recipe-write``
+package, this project's own path/git packages included), allowing the
+cvcpkg-only ``CVCPKG_ONLY`` besides; ``recipe-write``
 rewrites the list between the ``# >>> poetry.lock`` and ``# <<< poetry.lock``
 marker comments.
 
@@ -79,6 +80,10 @@ INTERPRETER = "python312"
 # on 3.10 the lock resolves freely.
 PIN_PYTHON = ">=3.11"
 GROUP_HEADER = "[tool.poetry.group.cvcpkg.dependencies]"
+# Runtime dependencies that aren't Python packages on PyPI, so poetry.lock can't
+# name them: pycvc and the libcvc it is built against, pinned in the recipe to
+# deploy/libcvc.pins' version (docs/roadmap/LIBCVC_INTEGRATION.md, LC0).
+CVCPKG_ONLY = {"pycvc-cp312", "libcvc"}
 BEGIN, END = "# >>> poetry.lock", "# <<< poetry.lock"
 ENVS = {
     "linux": {
@@ -122,6 +127,13 @@ def recipe_versions(dirs):
             base = rfile.parent.name[: -len(ABI) - 1]
             version = str(y["recipe"]["upstream_version"])
             src = y.get("source") or {}
+            if src.get("type") == "package" and src.get("package"):
+                # Built from a shared source package (cvcpkg#375): its recipe pins the tarball.
+                for sd in reversed(dirs):
+                    sfile = Path(sd) / src["package"] / "recipe.yaml"
+                    if sfile.is_file():
+                        src = yaml.safe_load(sfile.read_text()).get("source") or {}
+                        break
             urls = [src.get("url") or ""]
             for art in (src.get("artifacts") or {}).values():
                 urls.append(art.get("url", "") if isinstance(art, dict) else str(art))
@@ -258,7 +270,7 @@ def recipe_check(path, closure):
     entries, own = deps_list(raw)
     have = [d["name"] if isinstance(d, dict) else d for d in entries]
     want = recipe_deps(closure, own)
-    extra = sorted(set(have) - set(want))
+    extra = sorted(set(have) - set(want) - CVCPKG_ONLY)
     missing = sorted(set(want) - set(have))
     for n in missing:
         print(f"MISSING   {n}: in the lock closure, not in {path}")

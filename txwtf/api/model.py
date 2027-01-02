@@ -60,6 +60,10 @@ class Login(SQLModel):
     username: str
     password: str
     expire_delta: Optional[timedelta] = timedelta(seconds=3600)
+    # The session token of a guest this client was signed in as
+    # (txwtf.core.guests). With guests.offer_merge_on_signin on, the response
+    # then carries guest_merge, and POST /guest/merge moves the guest over.
+    guest_token: Optional[str] = Field(default=None, max_length=4096)
 
     class Config:
         json_schema_extra = {
@@ -77,6 +81,9 @@ class LoginResponse(SQLModel):
     token: str
     session_uuid: str
     force_password_change: bool = False
+    # Present when the login sent a live guest's guest_token and merging is
+    # offered: {guest: {id, username, name}, conversations, blocks}.
+    guest_merge: Optional[Dict[str, Any]] = None
 
 
 class LoginChallengeResponse(SQLModel):
@@ -106,6 +113,8 @@ class OIDCLoginReq(SQLModel):
     # Same meaning as Login.expire_delta; capped at the refresh-token lifetime
     # (30 days) so a session cannot outlive the grant it was minted from.
     expire_delta: Optional[timedelta] = timedelta(seconds=3600)
+    # As Login.guest_token.
+    guest_token: Optional[str] = Field(default=None, max_length=4096)
 
     class Config:
         json_schema_extra = {"example": {"expire_delta": 3600}}
@@ -117,6 +126,8 @@ class LoginTwoFactorReq(SQLModel):
 
     challenge: str = Field(min_length=1, max_length=64)
     code: str = Field(min_length=1, max_length=16)
+    # As Login.guest_token.
+    guest_token: Optional[str] = Field(default=None, max_length=4096)
 
     class Config:
         json_schema_extra = {
@@ -457,6 +468,8 @@ class UserProfileResponse(SQLModel):
     post_count: Optional[int] = 0
     status: Optional[str] = "offline"
     is_admin: Optional[bool] = False
+    # A guest account (txwtf.core.guests), signed in with a device key.
+    is_guest: bool = False
     storage_limit: Optional[int] = None  # User's storage limit in bytes
     emblems: List[UserEmblemInfo] = []  # List of user emblems/badges
     groups: List[GroupMembershipInfo] = (
@@ -750,6 +763,78 @@ class UserDetailStatsResponse(SQLModel):
     transfer_count: int
     period_hours: int
     computed_at: str
+
+
+#
+# Traffic analytics (docs/roadmap/TRAFFIC_ANALYTICS.md, TA3)
+#
+
+
+class TrafficLiveResponse(SQLModel):
+    """The last complete minute, summed across nodes."""
+
+    start: str
+    end: str
+    window_seconds: int
+    requests: int
+    requests_per_second: float
+    requests_by_status_class: Dict[str, int] = {}
+    latency_ms_avg: Optional[float] = None
+    latency_ms_max: Optional[float] = None
+    latency_ms_p50: Optional[float] = None
+    latency_ms_p95: Optional[float] = None
+    latency_ms_p99: Optional[float] = None
+    bytes_in_per_second: float
+    bytes_out_per_second: float
+    logins: Dict[str, int] = {}
+    refusals: Dict[str, int] = {}
+    ws_sessions: Dict[str, int] = {}
+    clients: Dict[str, int] = {}
+    connections_live: float
+    connections_live_by_node: Dict[str, float] = {}
+    sessions_active: Optional[float] = None
+
+
+class TrafficSeriesPoint(SQLModel):
+    """One bucket of a series. ``value`` is what the series measures (see
+    ``kind``); count, sum, min and max are the raw aggregates, absent for a
+    per-node gauge."""
+
+    t: str
+    labels: Dict[str, str] = {}
+    value: Optional[float] = None
+    count: Optional[int] = None
+    sum: Optional[float] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+    p50: Optional[float] = None
+    p95: Optional[float] = None
+    p99: Optional[float] = None
+    hist: Optional[List[int]] = None
+
+
+class TrafficSeriesResponse(SQLModel):
+    name: str
+    kind: str
+    step: str
+    start: str
+    end: str
+    points: List[TrafficSeriesPoint] = []
+
+
+class TrafficTopEntry(SQLModel):
+    value: str
+    count: int
+    share: float
+
+
+class TrafficTopResponse(SQLModel):
+    by: str
+    hours: int
+    start: str
+    end: str
+    total: int
+    entries: List[TrafficTopEntry] = []
 
 
 #
@@ -1286,9 +1371,9 @@ class NotificationCountResponse(SQLModel):
 class BackgroundSettingsResponse(SQLModel):
     """Response schema for all background settings."""
 
-    mode: str = Field(description="Background mode: 'webgl', 'attachment', or 'theme'")
-    webgl_type: Optional[str] = Field(
-        default=None, description="WebGL background type (e.g., 'earth')"
+    mode: str = Field(
+        description="Background mode: 'theme' (the default gradient), "
+        "'attachment', or 'videos'"
     )
     attachment_id: Optional[int] = Field(
         default=None, description="UserFile ID for attachment background"
@@ -1336,6 +1421,13 @@ class UserStatusResponse(SQLModel):
         default=None, description="User-set status override (only visible to self)"
     )
     last_activity: Optional[datetime] = None
+    in_call: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the user is in a call: shown to the user and, under their "
+            "in_call setting 'mutuals', to their mutual follows; null otherwise"
+        ),
+    )
 
 
 # ==================== Email Settings ====================

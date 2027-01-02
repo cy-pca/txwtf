@@ -1,8 +1,9 @@
 # The Python environment of the host-side test lanes in ci.yaml (Unit Tests,
-# SQLite, MySQL), installed from cvcpkg.org instead of PyPI by
-# .github/actions/cvcpkg-test-env:
+# SQLite, MySQL, traffic, FreeIPA), installed from cvcpkg.org instead of PyPI
+# by .github/actions/cvcpkg-test-env:
 #
 #   cvcpkg install --from .github/cvcpkg-test-requirements.yaml --prefix P
+#   scripts/cvcpkg-pycvc.sh P P/bin/python3.12    # pycvc, deploy/libcvc.pins
 #
 # The lanes then run P/bin/python3.12 with the checkout (and clients/python)
 # on PYTHONPATH, so txwtf and txwtf-client are not in this list.
@@ -12,7 +13,7 @@
 # in ci.yaml: black, flake8, ruff and what only they pull in). It is written
 # and checked by scripts/cvcpkg_pins.py:
 #
-#   python scripts/cvcpkg_pins.py --extras s3,geo,sim,tui,mail,perf,kafka,sftp \
+#   python scripts/cvcpkg_pins.py --extras s3,geo,sim,mail,perf,kafka,sftp \
 #     --with dev --skip "$CVCPKG_TEST_SKIP" \
 #     --recipe .github/cvcpkg-test-requirements.yaml recipe-write
 #
@@ -99,9 +100,7 @@ components:
   - name: pyyaml-cp312
   - name: redis-cp312
   - name: requests-cp312
-  - name: restrictedpython-cp312
   - name: setuptools-cp312
-  - name: sexpdata-cp312
   - name: six-cp312
   - name: sniffio-cp312
   - name: sortedcontainers-cp312
@@ -112,10 +111,8 @@ components:
   - name: typing-extensions-cp312
   - name: typing-inspection-cp312
   - name: urllib3-cp312
-  - name: urwid-cp312
   - name: uvicorn-cp312
   - name: uvloop-cp312
-  - name: wcwidth-cp312
   - name: websockets-cp312
   - name: werkzeug-cp312
   - name: wrapt-cp312

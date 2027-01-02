@@ -11,7 +11,9 @@ Keying
 
 Requests are charged to the client address resolved by
 :func:`txwtf.core.ratelimit.client_identity` (trusted-proxy aware — see the
-note there about why ``remote_addr`` must not be used for this).
+note there on why the left-most ``X-Forwarded-For`` entry is never used),
+grouped by :func:`txwtf.core.ratelimit.client_bucket`: an IPv4 address is its
+own bucket, and an IPv6 address shares its /64's.
 
 Auth endpoints are *additionally* charged to the submitted identifier
 (username/email). A botnet with thousands of addresses defeats a purely
@@ -89,6 +91,15 @@ _RULES: List[Tuple[Pattern, str, Optional[Tuple[str, ...]]]] = [
     _rule(r"^/oauth/token$", "auth_strict", ("POST",)),
     # Exchanging an OIDC access token for an API session is a login.
     _rule(r"^/user/login/oidc$", "auth_strict", ("POST",)),
+    # Guest sign-in (CALLS_AND_GUESTS.md, C1a): each challenge is a sign-in
+    # attempt, each login checks a signature and may make a row (which
+    # guest_create limits as well), and a merge spends a guest's session.
+    # /guest/login/hub is not here: it takes no credential, its caller is a
+    # hub's own signed-in service account, and a hub signs in all of its NMDC
+    # clients from one address, so it stays on the ordinary write tier.
+    _rule(r"^/guest/challenge$", "auth_strict", ("POST",)),
+    _rule(r"^/guest/login$", "auth_strict", ("POST",)),
+    _rule(r"^/guest/merge$", "auth_strict", ("POST",)),
     # Starting a device sign-in authenticates the client (a hash for a
     # confidential or unknown one) and adds a live user code to the space an
     # attacker guesses in; checking a typed user code IS the guess. The budget
@@ -115,6 +126,11 @@ _RULES: List[Tuple[Pattern, str, Optional[Tuple[str, ...]]]] = [
     _rule(r"^/\.well-known/webfinger", "read", ("GET",)),
     # ---- signed server-to-server ----------------------------------------
     _rule(r"^/federation/", "federation_s2s"),
+    # ---- public traffic figures (no login; served from a cache) ---------
+    _rule(r"^/stats/public$", "public_stats", ("GET",)),
+    # ---- call-signing public keys (no login; a relay's timer and clients
+    # checking one another's call tokens read them) -----------------------
+    _rule(r"^/calls/keys$", "read", ("GET",)),
     # ---- interactive search (debounced typeahead needs burst headroom) ---
     _rule(r"^/search", "search", ("GET",)),
     # ---- outbound fetches / media processing / external APIs -------------
@@ -277,6 +293,46 @@ def _identifiers_from_body(body: bytes, content_type: str) -> List[str]:
     return found
 
 
+def _log_refusal(scope, method: str, path: str, identity: str, headers) -> None:
+    """Put a refused request in the request log (TA1).
+
+    The rate limiter answers before the request-logging middleware runs, so
+    without this a flood and its 429s never show up. Recording is a list
+    append on the batched writer (txwtf.core.request_log), and the writer's
+    queue is bounded, so logging a flood can't become its own cost.
+    """
+    try:
+        from txwtf.core.geo import country_code
+        from txwtf.core.request_log import (
+            client_region,
+            connection_tls,
+            record_request,
+        )
+
+        addr = None if identity == "unknown" else identity
+        try:
+            country = country_code(addr) if addr else None
+        except Exception:
+            country = None
+        user_agent = headers.get("user-agent")
+        referrer = headers.get("referer")
+        record_request(
+            endpoint=(path or "")[:256] or None,
+            method=method,
+            status_code=429,
+            response_time_ms=0.0,
+            _refusal="rate_limit",
+            _region=client_region(addr) if country else None,
+            _tls=connection_tls(scope),
+            remote_addr=addr[:256] if addr else None,
+            geo_country_code=country,
+            user_agent=user_agent[:512] if user_agent else None,
+            referrer=referrer[:512] if referrer else None,
+        )
+    except Exception as e:  # pragma: no cover - logging must not fail the 429
+        logger.debug("Could not log a refused request: %s", e)
+
+
 class RateLimitMiddleware:
     """Enforce the per-tier request budgets.
 
@@ -321,7 +377,7 @@ class RateLimitMiddleware:
         # Deployment-configured bypass, empty unless opted into. Checked
         # before any budget is consulted or charged so an exempt caller leaves
         # no trace in the buckets either.
-        if identity in rl.exempt_identities():
+        if rl.is_exempt(identity):
             await self.app(scope, receive, send)
             return
 
@@ -340,7 +396,8 @@ class RateLimitMiddleware:
 
         policy = rl.get_policy(tier)
 
-        decision = await rl.check_rate_limit(f"ip:{identity}", policy)
+        # An IPv6 client is charged by its /64 (rl.client_bucket).
+        decision = await rl.check_rate_limit(f"ip:{rl.client_bucket(identity)}", policy)
 
         # Per-account budgets are enforced here but CHARGED only after the
         # handler, and only on failure — see _charge_identifiers below.
@@ -388,6 +445,7 @@ class RateLimitMiddleware:
                 headers=decision.headers,
             )
             await response(scope, receive, send)
+            _log_refusal(scope, method, path, identity, headers)
             return
 
         extra = [
@@ -493,6 +551,8 @@ class WebSocketGuard:
         self.websocket = websocket
         self.user_id: Optional[int] = None
         self.identity = websocket_identity(websocket)
+        #: What address-keyed budgets are charged to: IPv6 by its /64.
+        self.bucket = rl.client_bucket(self.identity)
         self._held: List[str] = []
 
     async def check_handshake(self) -> bool:
@@ -500,7 +560,7 @@ class WebSocketGuard:
         if not rl.rate_limiting_enabled():
             return True
         decision = await rl.check_rate_limit(
-            f"ws:{self.identity}", rl.get_policy("ws_connect")
+            f"ws:{self.bucket}", rl.get_policy("ws_connect")
         )
         if not decision.allowed:
             await self._reject("Connection rate exceeded")
@@ -528,7 +588,7 @@ class WebSocketGuard:
         if user_id is not None:
             slots = [(f"wsconn:user:{user_id}", rl.WS_MAX_CONNECTIONS_PER_USER)]
         else:
-            slots = [(f"wsconn:ip:{self.identity}", rl.WS_MAX_CONNECTIONS_PER_CLIENT)]
+            slots = [(f"wsconn:ip:{self.bucket}", rl.WS_MAX_CONNECTIONS_PER_CLIENT)]
 
         for key, limit in slots:
             if not rl.acquire_slot(key, limit):
@@ -552,7 +612,7 @@ class WebSocketGuard:
         key = (
             f"wsmsg:user:{self.user_id}"
             if self.user_id is not None
-            else f"wsmsg:ip:{self.identity}"
+            else f"wsmsg:ip:{self.bucket}"
         )
         decision = await rl.check_rate_limit(key, rl.get_policy("ws_message"))
         if not decision.allowed:

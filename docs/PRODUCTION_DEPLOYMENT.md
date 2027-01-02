@@ -188,6 +188,8 @@ an unenforced S3 config stops the deploy instead of failing uploads later.
 | `TXWTF_STORAGE_S3_BUCKET` | `txwtf-uploads` | S3 bucket name for uploads |
 | `TXWTF_STORAGE_S3_REGION` | `us-east-1` | SigV4 region (SeaweedFS accepts any) |
 | `TXWTF_STORAGE_S3_PUBLIC_URL` | (empty) | Public URL for S3 if behind reverse proxy |
+| `TXWTF_STORAGE_S3_MAX_POOL_CONNECTIONS` | `32` | Connections per backend process for short S3 operations (HEAD, PUT, DELETE, small GETs) |
+| `TXWTF_STORAGE_S3_MAX_STREAM_CONNECTIONS` | `100` | Connections per backend process for streamed downloads; each one in progress holds a connection, and one past the limit waits for a free one |
 | `SEAWEEDFS_S3_CONFIG` | `./seaweedfs/s3.production.json` | S3 identities JSON mounted into SeaweedFS |
 | `SEAWEEDFS_S3_HOST_PORT` | `127.0.0.1:8333` | Host-side S3 bind address |
 
@@ -532,7 +534,8 @@ cd /root/txwtf
 ```
 
 Rollback does not run migrations or restore backups; if the bad commit ran a
-destructive migration, restore the backup `auto-deploy.sh` took first.
+destructive migration, restore the backup `auto-deploy.sh` took first, with
+the backend stopped ([Restore from Backup](#restore-from-backup)).
 
 ### Re-running or dispatching a deploy
 
@@ -1014,6 +1017,28 @@ Use the built-in restore commands:
 ./scripts/deploy-production.sh --restore-files backups/uploads/txwtf_uploads_YYYYMMDD_HHMMSS.tar.gz
 ```
 
+`--restore-db` replaces everything in the database with the backup's
+contents:
+
+- It first reads the whole backup. The file must decompress, and its last
+  lines must include pg_dump's `-- PostgreSQL database dump complete` line, so
+  a truncated backup is refused before anything changes.
+- It stops the backend, then empties the `public` schema and loads the dump in
+  one transaction. If any statement fails, the whole restore rolls back, the
+  database is unchanged, the command exits non-zero, and the backend is left
+  stopped.
+- After a successful restore, it starts the backend again.
+- The schema is made again as a new PostgreSQL 15+ database has it. Extensions
+  in `public` come back from the dump's `CREATE EXTENSION` lines.
+- Only `public` is reset, and that's the only schema TX.WTF uses. A database
+  with another schema makes the dump's `CREATE SCHEMA` fail, so the restore is
+  rolled back.
+
+Restore with the backend stopped however you do it: a running backend reads
+and writes the database while it is half restored, and serves the settings it
+held before the restore until it reloads them (a settings reconcile runs
+every `TXWTF_SETTINGS_RECONCILE_SECONDS`, 30 s by default).
+
 Or manually:
 
 ```bash
@@ -1026,13 +1051,32 @@ docker compose -f docker-compose.production.yml --env-file .env.production up -d
 # Wait for it to be healthy
 sleep 10
 
-# Restore the backup
+# Check that the backup is whole: this prints the line only if it is
+gunzip -c backups/postgres/txwtf_YYYYMMDD_HHMMSS.sql.gz | tail -n 5 | \
+  grep -x -- '-- PostgreSQL database dump complete'
+
+# Replace the database's contents with the backup, in one transaction
 gunzip -c backups/postgres/txwtf_YYYYMMDD_HHMMSS.sql.gz | \
-  docker exec -i txwtf-prod-postgres psql -U txwtf -d txwtf
+  docker exec -i txwtf-prod-postgres psql -X --single-transaction -v ON_ERROR_STOP=1 \
+    -U txwtf -d txwtf \
+    -c 'DROP SCHEMA public CASCADE' \
+    -c 'CREATE SCHEMA public AUTHORIZATION pg_database_owner' \
+    -c 'GRANT USAGE ON SCHEMA public TO PUBLIC' \
+    -f -
 
 # Restart everything
 ./scripts/deploy-production.sh
 ```
+
+Keep the schema reset and `ON_ERROR_STOP`. The backups have no `DROP`
+statements, so a dump piped into a database that has its tables fails on
+every `CREATE`, and the `COPY`s that don't collide add the backup's rows to
+the current ones. psql still exits 0.
+
+Run the restore with the database container's own `psql`, as above and as the
+scripts do. pg_dump from PostgreSQL 16.10 and 17.6 on starts a plain dump with
+a `\restrict` meta-command and ends it with `\unrestrict`, and an older `psql`
+doesn't know them.
 
 ---
 
@@ -1062,6 +1106,19 @@ sed -i 's/^TXWTF_RELEASE=.*/TXWTF_RELEASE=v0.3.0/' .env.production
 # Rebuild and deploy at the new tag
 ./scripts/deploy-production.sh --build
 ```
+
+The web app is its own package, `txwtf-spa` (cy-pca/txwtf-spa;
+docs/roadmap/SPA_SPLIT.md). `deploy/txwtf-spa.version` holds the txwtf-spa release
+this commit runs with, and `Dockerfile.production` builds that release into the
+image; the entrypoint points `TXWTF_WEB_DIR` at it. To build another release in,
+pass it as a build argument:
+
+```bash
+docker build -f Dockerfile.production --build-arg TXWTF_SPA_VERSION=<version> .
+```
+
+Deploy scripts that build the image from a checkout (cy-pca/ops `auto-deploy.sh`)
+pass the pin explicitly, so it moves with the backend commit.
 
 You can also pin per-invocation without editing the env file:
 
