@@ -13,13 +13,16 @@
 #          libcurl can't load once `ssl` is imported, since both are libssl.so.3.
 # PYTHON   an existing interpreter instead (a container's /usr/local/bin/python),
 #          when its OpenSSL is 3.2 or later. The import check below says if not.
+#          It may be PREFIX/bin/python3.12 itself, as in CI's host lanes, which
+#          install their whole test environment into PREFIX.
 #
 # Either way a .pth file in its site-packages appends PREFIX's site-packages to
 # sys.path, after its own: its packages win, and pycvc and numpy come from
-# PREFIX. The versions are deploy/libcvc.pins'. ARISRVX=1 installs arisrvx too
-# (PREFIX/bin/arisrvx), and ari (PREFIX/bin/ari), the client that runs
-# share/txwtf/server.ari's tests against it (tests/test_arisrvx.py). Needs the
-# cvcpkg CLI at $CVCPKG (default: cvcpkg on PATH).
+# PREFIX (PREFIX's own interpreter needs none). The versions are
+# deploy/libcvc.pins'. ARISRVX=1 installs arisrvx too (PREFIX/bin/arisrvx), and
+# ari (PREFIX/bin/ari), the client that runs share/txwtf/server.ari's tests
+# against it (tests/test_arisrvx.py). Needs the cvcpkg CLI at $CVCPKG (default:
+# cvcpkg on PATH).
 set -euo pipefail
 
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: $0 PREFIX [VENV | PYTHON]" >&2; exit 2; }
@@ -67,7 +70,7 @@ else
 fi
 
 purelib="$("$python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-printf '%s\n' "$site" > "$purelib/cvcpkg-pycvc.pth"
+[ "$purelib" -ef "$site" ] || printf '%s\n' "$site" > "$purelib/cvcpkg-pycvc.pth"
 # ssl first, as pytest's plugins and the app import it, so a host whose OpenSSL
 # is too old for pycvc fails here rather than at the app's first import.
 "$python" -c '
